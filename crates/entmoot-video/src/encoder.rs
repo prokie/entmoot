@@ -140,6 +140,11 @@ pub trait VideoEncoder: Send {
     /// emit an IDR keyframe on the next frame.
     fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), VideoError>;
 
+    /// Changes the encoded frame size (even, `16..=7680` × `16..=4320`), e.g. after the captured
+    /// window was resized. The next frame starts a new IDR GOP at the new size; frames of any
+    /// other size are scaled to it.
+    fn set_dimensions(&mut self, width: u32, height: u32) -> Result<(), VideoError>;
+
     /// Encodes one input [`VideoFrame`] (BGRA, RGBA, NV12, YUV420P, or YUV444P) and appends any
     /// emitted [`EncodedVideoPacket`]s into `out`.
     fn encode(
@@ -636,6 +641,32 @@ impl VideoEncoder for FfmpegVideoEncoder {
             ffmpeg_name = self.ffmpeg_name,
             bitrate_kbps = clamped,
             "reopened video encoder to apply updated bitrate"
+        );
+        Ok(())
+    }
+
+    fn set_dimensions(&mut self, width: u32, height: u32) -> Result<(), VideoError> {
+        if (width, height) == (self.cfg.width, self.cfg.height) {
+            return Ok(());
+        }
+        let new_cfg = VideoEncoderConfig {
+            width,
+            height,
+            ..self.cfg
+        };
+        new_cfg.validate()?;
+
+        // No backend changes frame size in place: start a fresh encoder and IDR GOP.
+        let mut reopened = Self::try_open_candidate(new_cfg, &self.candidate)?;
+        reopened.next_frame_idx = self.next_frame_idx;
+        reopened.force_keyframe = true;
+        *self = reopened;
+        info!(
+            codec = ?self.cfg.codec,
+            ffmpeg_name = self.ffmpeg_name,
+            width,
+            height,
+            "reopened video encoder at new frame size"
         );
         Ok(())
     }

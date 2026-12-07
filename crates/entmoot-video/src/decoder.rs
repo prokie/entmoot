@@ -274,19 +274,35 @@ impl FfmpegVideoDecoder {
         })
     }
 
-    fn drain_frames(&mut self, out: &mut Vec<VideoFrame>) -> Result<(), VideoError> {
+    /// Appends every frame the decoder has ready to `out`.
+    ///
+    /// Returns `true` if a hardware frame was larger than the GPU frame pool it was decoded into
+    /// (FFmpeg's AV1 decoder keeps its first pool across a resolution change). Such frames hold
+    /// garbage and copying them would read past their buffers, so they are dropped, and the
+    /// caller should reopen the decoder.
+    fn drain_frames(&mut self, out: &mut Vec<VideoFrame>) -> Result<bool, VideoError> {
+        let mut stale_pool = false;
         loop {
             self.raw_frame.unref();
             // SAFETY: Valid open decoder context and allocated `AVFrame`.
             let rc =
                 unsafe { raw::avcodec_receive_frame(self.ctx.as_ptr(), self.raw_frame.as_ptr()) };
             if rc == AVERROR_EAGAIN || rc == AVERROR_EOF {
-                return Ok(());
+                return Ok(stale_pool);
             }
             check_av(rc, "avcodec_receive_frame")?;
 
             let raw_ref = self.raw_frame.as_ref();
             let raw_fmt = raw_ref.format;
+            if !raw_ref.hw_frames_ctx.is_null() {
+                // SAFETY: A hardware frame's `hw_frames_ctx` buffer holds its `AVHWFramesContext`.
+                let pool =
+                    unsafe { &*((*raw_ref.hw_frames_ctx).data as *const raw::AVHWFramesContext) };
+                if raw_ref.width > pool.width || raw_ref.height > pool.height {
+                    stale_pool = true;
+                    continue;
+                }
+            }
             let pts_us = raw_ref.pts.max(0) as u64;
             // Preserve the true cropped display dimensions from `raw_frame` (e.g. 1920x1080)
             // rather than the 16px-aligned GPU surface height (e.g. 1920x1088) returned on
@@ -377,10 +393,33 @@ impl VideoDecoder for FfmpegVideoDecoder {
 
         // SAFETY: Valid open decoder context and populated packet.
         let send_rc = unsafe { raw::avcodec_send_packet(self.ctx.as_ptr(), self.packet.as_ptr()) };
-        self.packet.unref();
         check_av(send_rc, "avcodec_send_packet")?;
 
-        self.drain_frames(out)
+        if self.drain_frames(out)? {
+            // A resolution change only starts at a keyframe, so a fresh decoder can take this
+            // same packet.
+            info!(
+                codec = ?self.codec,
+                backend = %self.backend,
+                "hardware decoder kept its frame pool across a resolution change; reopening"
+            );
+            let display_override = self.display_override;
+            let mut fresh = Self::try_open_hw(self.codec)?;
+            fresh.display_override = display_override;
+            // SAFETY: Valid open decoder context; `self.packet` still holds this packet.
+            let rc = unsafe { raw::avcodec_send_packet(fresh.ctx.as_ptr(), self.packet.as_ptr()) };
+            self.packet.unref();
+            *self = fresh;
+            check_av(rc, "avcodec_send_packet(reopened)")?;
+            if self.drain_frames(out)? {
+                warn!(
+                    codec = ?self.codec,
+                    "reopened hardware decoder still produced frames larger than its frame pool"
+                );
+            }
+        }
+        self.packet.unref();
+        Ok(())
     }
 
     fn flush(&mut self, out: &mut Vec<VideoFrame>) -> Result<(), VideoError> {
@@ -389,7 +428,7 @@ impl VideoDecoder for FfmpegVideoDecoder {
         if rc != AVERROR_EOF {
             check_av(rc, "avcodec_send_packet(flush)")?;
         }
-        self.drain_frames(out)
+        self.drain_frames(out).map(|_| ())
     }
 
     fn reset(&mut self) {

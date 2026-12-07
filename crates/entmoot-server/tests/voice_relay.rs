@@ -9,6 +9,23 @@ use entmoot_server::config::ServerConfig;
 use tempfile::tempdir;
 use tokio::time::timeout;
 
+async fn expect_active_speakers(session: &mut ClientSession, expected: &[String]) {
+    let ev = match timeout(Duration::from_secs(2), session.next_event())
+        .await
+        .expect("timed out waiting for ActiveSpeakers")
+        .expect("event stream closed unexpectedly")
+    {
+        ServerEvent::VoiceRoom(ev) => ev,
+        other => panic!("expected VoiceRoom event, got {other:?}"),
+    };
+    match ev.event {
+        Some(voice_room_event::Event::ActiveSpeakers(speakers)) => {
+            assert_eq!(speakers.user_ids, expected);
+        }
+        other => panic!("expected ActiveSpeakers, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn two_client_quic_voice_room_and_datagram_relay() {
     let dir = tempdir().unwrap();
@@ -162,7 +179,21 @@ async fn two_client_quic_voice_room_and_datagram_relay() {
             .is_err()
     );
 
-    // 6. Alice leaves voice; Bob receives LeftUserId.
+    // 6. Alice speaks: deafened Bob still learns who is talking, and the set empties after the
+    //    SFU's hold time.
+    let speech_hdr = AudioPacketHeader {
+        flags: AudioPacketHeader::FLAG_STEREO | AudioPacketHeader::FLAG_SPEECH,
+        seq: 4,
+        ..sent_hdr
+    };
+    alice.send_audio_datagram(speech_hdr, b"speech").unwrap();
+    let alice_speaking = vec![alice.self_user().id.clone()];
+    expect_active_speakers(&mut bob, &alice_speaking).await;
+    expect_active_speakers(&mut alice, &alice_speaking).await;
+    expect_active_speakers(&mut bob, &[]).await;
+    expect_active_speakers(&mut alice, &[]).await;
+
+    // 7. Alice leaves voice; Bob receives LeftUserId.
     alice.leave_voice().await.unwrap();
     let ev = match timeout(Duration::from_secs(2), bob.next_event())
         .await

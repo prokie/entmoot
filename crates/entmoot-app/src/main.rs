@@ -193,6 +193,8 @@ struct ConnectedServerState {
     active_voice_channel: Option<String>,
     assigned_track_id: Option<u32>,
     voice_participants: Vec<VoiceParticipant>,
+    /// User IDs the SFU reports as speaking in the joined voice channel.
+    active_speakers: Vec<String>,
     /// Streams live in the joined voice channel, including our own.
     video_streams: Vec<VideoStreamInfo>,
     /// Streams being watched, in the order they were opened, with their decoded-frame slots.
@@ -821,6 +823,7 @@ impl EntmootApp {
                     active_voice_channel: None,
                     assigned_track_id: None,
                     voice_participants: Vec::new(),
+                    active_speakers: Vec::new(),
                     video_streams: Vec::new(),
                     watched_streams: Vec::new(),
                     screen_share: ScreenShareState::Idle,
@@ -863,11 +866,13 @@ impl EntmootApp {
                 assigned_track_id,
                 participants,
                 active_streams,
+                active_speakers,
             } => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.active_voice_channel = Some(channel_id);
                     conn.assigned_track_id = Some(assigned_track_id);
                     conn.voice_participants = participants;
+                    conn.active_speakers = active_speakers;
                     conn.active_stage = ActiveStage::VoiceStage;
                     conn.reset_video();
                     conn.video_streams = active_streams;
@@ -883,12 +888,18 @@ impl EntmootApp {
                     conn.voice_participants = participants;
                 }
             }
+            ClientUpdate::ActiveSpeakersUpdated(speakers) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.active_speakers = speakers;
+                }
+            }
             ClientUpdate::VoiceLeft => {
                 let mut mark_read = None;
                 if let Some(conn) = self.connected.as_mut() {
                     conn.active_voice_channel = None;
                     conn.assigned_track_id = None;
                     conn.voice_participants.clear();
+                    conn.active_speakers.clear();
                     conn.reset_video();
                     conn.active_stage = ActiveStage::TextChat;
                     if let Some(ch_id) = conn.selected_text_channel.clone() {
@@ -2712,13 +2723,19 @@ impl EntmootApp {
 
     fn is_participant_speaking(&self, participant: &VoiceParticipant, is_self: bool) -> bool {
         if is_self {
-            !self.self_muted && self.telemetry.local_speaking
-        } else {
-            self.telemetry
+            return !self.self_muted && self.telemetry.local_speaking;
+        }
+        // The SFU's view also works while deafened, when no remote audio reaches the mixer.
+        let sfu_speaking = self
+            .connected
+            .as_ref()
+            .is_some_and(|conn| conn.active_speakers.contains(&participant.user_id));
+        sfu_speaking
+            || self
+                .telemetry
                 .remote_tracks
                 .get(&participant.voice_track_id)
                 .is_some_and(|t| t.activity.speaking)
-        }
     }
 }
 

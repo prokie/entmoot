@@ -27,6 +27,7 @@ pub struct RunningServer {
     endpoint: quinn::Endpoint,
     shutdown_tx: watch::Sender<bool>,
     accept_task: JoinHandle<()>,
+    active_speaker_task: JoinHandle<()>,
 }
 
 impl RunningServer {
@@ -50,6 +51,7 @@ impl RunningServer {
         let _ = self.shutdown_tx.send(true);
         self.endpoint.close(0u32.into(), b"server shutdown");
         let _ = self.accept_task.await;
+        self.active_speaker_task.abort();
     }
 }
 
@@ -91,12 +93,14 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
 
     let (chat_tx, _) = broadcast::channel(512);
     let auth_timeout = Duration::from_millis(config.auth_timeout_ms.max(100));
+    let sfu = SfuRegistry::new();
+    let active_speaker_task = sfu.spawn_active_speaker_task();
     let state = Arc::new(ServerState {
         server_name: config.server_name,
         fingerprint,
         db: db.clone(),
         roster: OnlineRoster::default(),
-        sfu: SfuRegistry::new(),
+        sfu,
         chat_tx,
         next_connection_id: AtomicU64::new(1),
         auth_timeout,
@@ -137,5 +141,6 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         endpoint,
         shutdown_tx,
         accept_task,
+        active_speaker_task,
     })
 }

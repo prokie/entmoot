@@ -363,10 +363,15 @@ pub struct AttachedStreamAudio {
 pub struct VideoPublishStartParams {
     /// SFU-assigned video track ID returned by `StartVideoStreamResponse`.
     pub video_track_id: u32,
-    /// Active encoded frame width.
+    /// Initial encoded frame width.
     pub width: u32,
-    /// Active encoded frame height.
+    /// Initial encoded frame height.
     pub height: u32,
+    /// Bounding box the encoded size is fitted into when the capture size changes, with the
+    /// aspect ratio kept (`0` × `0` encodes at the capture size).
+    pub max_width: u32,
+    /// See [`Self::max_width`].
+    pub max_height: u32,
     /// Target framerate (`1..=240`).
     pub fps_num: u32,
     /// Initial target bitrate in kbps.
@@ -387,8 +392,12 @@ struct SharedPublishState {
     track_id: u32,
     codec: VideoCodecId,
     backend_label: String,
-    width: u32,
-    height: u32,
+    /// Current encoded size; changes when the captured window is resized.
+    width: AtomicU32,
+    height: AtomicU32,
+    /// Bounding box for the encoded size (`0` × `0`: the capture size).
+    max_width: u32,
+    max_height: u32,
     target_fps: u32,
     stop_flag: AtomicBool,
     pli_requested: AtomicBool,
@@ -427,8 +436,8 @@ impl VideoPublishControl {
             track_id: self.shared.track_id,
             codec: self.shared.codec,
             backend_label: self.shared.backend_label.clone(),
-            width: self.shared.width,
-            height: self.shared.height,
+            width: self.shared.width.load(Ordering::Relaxed),
+            height: self.shared.height.load(Ordering::Relaxed),
             target_fps: self.shared.target_fps,
             bitrate_kbps: self.shared.bitrate_kbps.load(Ordering::Relaxed),
             frames_sent: self.shared.frames_sent.load(Ordering::Relaxed),
@@ -468,8 +477,10 @@ impl VideoPublishEngine {
             track_id: params.video_track_id,
             codec,
             backend_label: backend_label.clone(),
-            width: params.width,
-            height: params.height,
+            width: AtomicU32::new(params.width),
+            height: AtomicU32::new(params.height),
+            max_width: params.max_width,
+            max_height: params.max_height,
             target_fps: fps_num,
             stop_flag: AtomicBool::new(false),
             pli_requested: AtomicBool::new(true),
@@ -482,7 +493,7 @@ impl VideoPublishEngine {
         });
 
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<PublishCmd>();
-        let (pkt_tx, pkt_rx) = tokio_mpsc::channel::<EncodedVideoPacket>(64);
+        let (pkt_tx, pkt_rx) = tokio_mpsc::channel::<PublishedPacket>(64);
 
         // 1. Optional paired 48 kHz stereo Opus screen/game audio thread (bypasses voice DSP).
         let audio_thread = if let Some(attached) = params.attached_audio {
@@ -609,6 +620,65 @@ impl Drop for VideoPublishEngine {
     }
 }
 
+/// An encoded packet on its way to the network task, with the frame size it was encoded at (for
+/// the header of the GOP it starts).
+struct PublishedPacket {
+    packet: EncodedVideoPacket,
+    width: u32,
+    height: u32,
+}
+
+/// How long a new capture size must hold before the encoder switches to it.
+const RESIZE_SETTLE: Duration = Duration::from_millis(250);
+
+/// Decides when the encoder should switch to a new frame size. It waits until the wanted size
+/// has held for [`RESIZE_SETTLE`], so dragging a window edge doesn't reopen the encoder (and
+/// send a keyframe) on every frame; until then frames are scaled to the current size.
+struct ResizeDebouncer {
+    current: (u32, u32),
+    /// Wanted size that differs from `current`, and when it was first seen.
+    candidate: Option<((u32, u32), Instant)>,
+    /// Size the encoder refused, not retried until a different size is wanted.
+    rejected: Option<(u32, u32)>,
+}
+
+impl ResizeDebouncer {
+    fn new(current: (u32, u32)) -> Self {
+        Self {
+            current,
+            candidate: None,
+            rejected: None,
+        }
+    }
+
+    /// Records the encoded size the newest captured frame calls for.
+    fn observe(&mut self, wanted: (u32, u32), now: Instant) {
+        if wanted == self.current || Some(wanted) == self.rejected {
+            self.candidate = None;
+        } else if self.candidate.is_none_or(|(size, _)| size != wanted) {
+            self.candidate = Some((wanted, now));
+        }
+    }
+
+    /// The size to switch to, once it has held for [`RESIZE_SETTLE`].
+    fn due(&self, now: Instant) -> Option<(u32, u32)> {
+        self.candidate
+            .filter(|(_, since)| now.duration_since(*since) >= RESIZE_SETTLE)
+            .map(|(size, _)| size)
+    }
+
+    fn applied(&mut self, size: (u32, u32)) {
+        self.current = size;
+        self.candidate = None;
+        self.rejected = None;
+    }
+
+    fn rejected(&mut self, size: (u32, u32)) {
+        self.rejected = Some(size);
+        self.candidate = None;
+    }
+}
+
 /// Hands captured frames to the preview worker, at most once per [`PREVIEW_MIN_INTERVAL`] and
 /// never blocking: a frame is skipped while the worker is still busy with the previous one.
 struct PreviewFeed {
@@ -678,7 +748,7 @@ fn run_video_encode_loop(
     mut encoder: Box<dyn VideoEncoder>,
     fps_num: u32,
     cmd_rx: std_mpsc::Receiver<PublishCmd>,
-    pkt_tx: tokio_mpsc::Sender<EncodedVideoPacket>,
+    pkt_tx: tokio_mpsc::Sender<PublishedPacket>,
     shared: Arc<SharedPublishState>,
     mut preview: Option<PreviewFeed>,
 ) {
@@ -695,6 +765,10 @@ fn run_video_encode_loop(
     // Shared with the preview worker, which may still hold it briefly.
     let mut last_encoded: Option<(Arc<VideoFrame>, Instant)> = None;
     let mut encoded_out: Vec<EncodedVideoPacket> = Vec::with_capacity(4);
+    let mut resize = ResizeDebouncer::new((
+        shared.width.load(Ordering::Relaxed),
+        shared.height.load(Ordering::Relaxed),
+    ));
 
     while !shared.stop_flag.load(Ordering::Acquire) {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -721,6 +795,15 @@ fn run_video_encode_loop(
                 shared
                     .capture_dropped_frames
                     .store(capture.dropped_frames(), Ordering::Relaxed);
+                resize.observe(
+                    compute_encode_dimensions(
+                        frame.width,
+                        frame.height,
+                        shared.max_width,
+                        shared.max_height,
+                    ),
+                    Instant::now(),
+                );
                 pending = Some((frame, Instant::now()));
             }
             CaptureRecv::Timeout => {}
@@ -730,6 +813,34 @@ fn run_video_encode_loop(
                     "screen capture source closed; stopping video encode loop"
                 );
                 break;
+            }
+        }
+
+        if let Some((width, height)) = resize.due(Instant::now()) {
+            match encoder.set_dimensions(width, height) {
+                Ok(()) => {
+                    // Stored before the first frame at the new size is encoded, so its GOP
+                    // header carries the new size.
+                    shared.width.store(width, Ordering::Release);
+                    shared.height.store(height, Ordering::Release);
+                    resize.applied((width, height));
+                    // Re-encodes the last frame at the new size even if the screen is static.
+                    shared.pli_requested.store(true, Ordering::Release);
+                    info!(
+                        track_id = shared.track_id,
+                        width, height, "screen share source resized; encoding at new size"
+                    );
+                }
+                Err(e) => {
+                    resize.rejected((width, height));
+                    warn!(
+                        track_id = shared.track_id,
+                        width,
+                        height,
+                        error = %e,
+                        "video encoder can't switch to the resized capture size; scaling frames"
+                    );
+                }
             }
         }
 
@@ -769,8 +880,13 @@ fn run_video_encode_loop(
         match encode_result {
             Ok(()) => {
                 last_encode_at = Some(Instant::now());
-                for pkt in encoded_out.drain(..) {
-                    match pkt_tx.try_send(pkt) {
+                let (width, height) = resize.current;
+                for packet in encoded_out.drain(..) {
+                    match pkt_tx.try_send(PublishedPacket {
+                        packet,
+                        width,
+                        height,
+                    }) {
                         Ok(()) => {}
                         Err(tokio_mpsc::error::TrySendError::Full(_)) => {
                             // Uplink queue backed up: drop delta and ask for a fresh IDR once
@@ -800,7 +916,7 @@ fn run_video_encode_loop(
 
 async fn run_video_publish_net(
     transport: VideoStreamTransport,
-    mut pkt_rx: tokio_mpsc::Receiver<EncodedVideoPacket>,
+    mut pkt_rx: tokio_mpsc::Receiver<PublishedPacket>,
     chroma_444: bool,
     shared: Arc<SharedPublishState>,
 ) {
@@ -814,7 +930,12 @@ async fn run_video_publish_net(
             0
         };
 
-    while let Some(pkt) = pkt_rx.recv().await {
+    while let Some(PublishedPacket {
+        packet: pkt,
+        width,
+        height,
+    }) = pkt_rx.recv().await
+    {
         if shared.stop_flag.load(Ordering::Acquire) {
             break;
         }
@@ -836,8 +957,8 @@ async fn run_video_publish_net(
                 flags: gop_flags,
                 track_id: shared.track_id,
                 gop_id,
-                width: shared.width.min(u32::from(u16::MAX)) as u16,
-                height: shared.height.min(u32::from(u16::MAX)) as u16,
+                width: width.min(u32::from(u16::MAX)) as u16,
+                height: height.min(u32::from(u16::MAX)) as u16,
                 fps_num: shared.target_fps.min(u32::from(u16::MAX)) as u16,
             };
 
@@ -1384,10 +1505,47 @@ mod tests {
     struct NoopCaptureStop;
     impl CaptureStopHandle for NoopCaptureStop {}
 
-    /// Records `(pts_us, forced_keyframe)` for every frame it is asked to encode.
+    /// Records `(pts_us, forced_keyframe)` for every frame it is asked to encode, and every size
+    /// it is switched to.
     struct RecordingEncoder {
         seen: Arc<Mutex<Vec<(u64, bool)>>>,
+        resized_to: Arc<Mutex<Vec<(u32, u32)>>>,
         force_keyframe: bool,
+    }
+
+    fn test_shared_state(width: u32, height: u32, max: (u32, u32)) -> Arc<SharedPublishState> {
+        Arc::new(SharedPublishState {
+            track_id: 7,
+            codec: VideoCodecId::H264,
+            backend_label: "recording".into(),
+            width: AtomicU32::new(width),
+            height: AtomicU32::new(height),
+            max_width: max.0,
+            max_height: max.1,
+            target_fps: 10,
+            stop_flag: AtomicBool::new(false),
+            pli_requested: AtomicBool::new(false),
+            bitrate_kbps: AtomicU32::new(1_000),
+            frames_sent: AtomicU64::new(0),
+            keyframes_sent: AtomicU64::new(0),
+            bytes_sent: AtomicU64::new(0),
+            capture_dropped_frames: AtomicU64::new(0),
+            audio_packets_sent: AtomicU64::new(0),
+        })
+    }
+
+    fn synthetic_capture(slot: &LatestCaptureSlot, width: u32, height: u32) -> ScreenCaptureStream {
+        ScreenCaptureStream::from_slot(
+            CaptureSessionInfo {
+                width,
+                height,
+                source_label: "Synthetic".into(),
+                process_id: None,
+                restore_token: None,
+            },
+            slot.clone(),
+            Box::new(NoopCaptureStop),
+        )
     }
 
     impl VideoEncoder for RecordingEncoder {
@@ -1404,6 +1562,11 @@ mod tests {
             self.force_keyframe = true;
         }
         fn set_bitrate_kbps(&mut self, _bitrate_kbps: u32) -> Result<(), VideoError> {
+            Ok(())
+        }
+        fn set_dimensions(&mut self, width: u32, height: u32) -> Result<(), VideoError> {
+            self.resized_to.lock().unwrap().push((width, height));
+            self.force_keyframe = true;
             Ok(())
         }
         fn encode(
@@ -1439,38 +1602,14 @@ mod tests {
     #[test]
     fn encode_loop_encodes_held_back_frame_and_reencodes_static_screen_on_pli() {
         let slot = LatestCaptureSlot::new();
-        let capture = ScreenCaptureStream::from_slot(
-            CaptureSessionInfo {
-                width: 16,
-                height: 16,
-                source_label: "Synthetic".into(),
-                process_id: None,
-                restore_token: None,
-            },
-            slot.clone(),
-            Box::new(NoopCaptureStop),
-        );
+        let capture = synthetic_capture(&slot, 16, 16);
         let seen = Arc::new(Mutex::new(Vec::new()));
         let encoder = Box::new(RecordingEncoder {
             seen: Arc::clone(&seen),
+            resized_to: Arc::default(),
             force_keyframe: false,
         });
-        let shared = Arc::new(SharedPublishState {
-            track_id: 7,
-            codec: VideoCodecId::H264,
-            backend_label: "recording".into(),
-            width: 16,
-            height: 16,
-            target_fps: 10,
-            stop_flag: AtomicBool::new(false),
-            pli_requested: AtomicBool::new(false),
-            bitrate_kbps: AtomicU32::new(1_000),
-            frames_sent: AtomicU64::new(0),
-            keyframes_sent: AtomicU64::new(0),
-            bytes_sent: AtomicU64::new(0),
-            capture_dropped_frames: AtomicU64::new(0),
-            audio_packets_sent: AtomicU64::new(0),
-        });
+        let shared = test_shared_state(16, 16, (0, 0));
         let (_cmd_tx, cmd_rx) = std_mpsc::channel();
         let (pkt_tx, _pkt_rx) = tokio_mpsc::channel(64);
         let loop_shared = Arc::clone(&shared);
@@ -1506,6 +1645,103 @@ mod tests {
 
         shared.stop_flag.store(true, Ordering::Release);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn resize_debouncer_waits_for_size_to_settle() {
+        let t0 = Instant::now();
+        let mut resize = ResizeDebouncer::new((1280, 720));
+
+        // Dragging: the wanted size keeps changing, so nothing is due.
+        resize.observe((1300, 720), t0);
+        resize.observe((1320, 720), t0 + Duration::from_millis(100));
+        resize.observe((1340, 720), t0 + Duration::from_millis(200));
+        assert_eq!(resize.due(t0 + Duration::from_millis(300)), None);
+
+        // Released: due once the last size has held for `RESIZE_SETTLE`.
+        assert_eq!(
+            resize.due(t0 + Duration::from_millis(200) + RESIZE_SETTLE),
+            Some((1340, 720))
+        );
+        resize.applied((1340, 720));
+        assert_eq!(resize.due(t0 + Duration::from_secs(10)), None);
+
+        // Dragged back to the current size before settling: nothing to do.
+        resize.observe((1400, 720), t0);
+        resize.observe((1340, 720), t0 + Duration::from_millis(50));
+        assert_eq!(resize.due(t0 + Duration::from_secs(10)), None);
+
+        // A refused size isn't retried, but a different one is.
+        resize.observe((5000, 720), t0);
+        resize.rejected((5000, 720));
+        resize.observe((5000, 720), t0 + Duration::from_millis(10));
+        assert_eq!(resize.due(t0 + Duration::from_secs(10)), None);
+        resize.observe((1500, 720), t0);
+        assert_eq!(resize.due(t0 + RESIZE_SETTLE), Some((1500, 720)));
+    }
+
+    #[test]
+    fn encode_loop_switches_encoder_size_after_capture_resize() {
+        let slot = LatestCaptureSlot::new();
+        let capture = synthetic_capture(&slot, 64, 32);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let resized_to = Arc::new(Mutex::new(Vec::new()));
+        let encoder = Box::new(RecordingEncoder {
+            seen: Arc::clone(&seen),
+            resized_to: Arc::clone(&resized_to),
+            force_keyframe: false,
+        });
+        // Capped at 64x64: a 128x32 window must encode at 64x16 to keep its aspect ratio.
+        let shared = test_shared_state(64, 32, (64, 64));
+        let (_cmd_tx, cmd_rx) = std_mpsc::channel();
+        let (pkt_tx, mut pkt_rx) = tokio_mpsc::channel(64);
+        let loop_shared = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            run_video_encode_loop(capture, encoder, 10, cmd_rx, pkt_tx, loop_shared, None);
+        });
+
+        slot.push(VideoFrame::new_bgra(64, 32, 1_000));
+        assert_eq!(wait_for_len(&seen, 1).len(), 1);
+
+        // The window is resized, then the screen goes static.
+        slot.push(VideoFrame::new_bgra(128, 32, 2_000));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while resized_to.lock().unwrap().is_empty() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*resized_to.lock().unwrap(), vec![(64, 16)]);
+        assert_eq!(shared.width.load(Ordering::Acquire), 64);
+        assert_eq!(shared.height.load(Ordering::Acquire), 16);
+
+        // The static frame is re-encoded at the new size as a keyframe.
+        let after = wait_for_len(&seen, 3);
+        assert!(
+            after.len() >= 3,
+            "resized static screen was never re-encoded"
+        );
+        shared.stop_flag.store(true, Ordering::Release);
+        handle.join().unwrap();
+
+        let mut packets = Vec::new();
+        while let Ok(p) = pkt_rx.try_recv() {
+            packets.push(p);
+        }
+        let first_after_resize = packets
+            .iter()
+            .position(|p| p.packet.is_keyframe && (p.width, p.height) == (64, 16))
+            .expect("no keyframe was published at the new size");
+        assert!(
+            packets[first_after_resize..]
+                .iter()
+                .all(|p| (p.width, p.height) == (64, 16)),
+            "packets after the resize must carry the new size"
+        );
+        assert!(
+            packets[..first_after_resize]
+                .iter()
+                .all(|p| (p.width, p.height) == (64, 32)),
+            "packets before the resize must keep the old size"
+        );
     }
 
     #[test]

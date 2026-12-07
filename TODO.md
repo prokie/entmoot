@@ -3,8 +3,8 @@
 Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 
 ## Phase 1 — Voice MVP
-- [ ] SFU active-speaker events (speaking state is currently computed only on each client).
-- [ ] X11 global Push-to-Talk fallback when not on Wayland (only the `GlobalShortcuts` portal and an in-app fallback exist today).
+- [x] SFU active-speaker events: senders flag speech frames (`FLAG_SPEECH`), and the SFU sends the room's speaker set when it changes, so speaking rings also work while deafened.
+- [x] X11 global Push-to-Talk on X11 sessions (polls key and mouse-button state, falling back to the `GlobalShortcuts` portal). Tested against Xvfb, not yet on a real X11 desktop.
 - [ ] Milestone: hop in voice with friends and A/B test audio quality against Discord.
 
 ## Phase 2 — Studio Audio DSP & Diagnostics
@@ -32,15 +32,15 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [x] Linux capture: `ashpd` ScreenCast portal + PipeWire frames (CPU buffers; DMA-BUF zero-copy is Phase 5's Stage 2), with PipeWire per-app audio sources.
 - [x] Stereo screen/game audio track (Opus `OPUS_APPLICATION_AUDIO`, 256–320 kbps) sent with the stream and mixed with voice ducking.
 - [ ] Test NVENC and QuickSync on real hardware (VA-API, AMF with D3D11VA decode, and the software encoders are verified).
-- [ ] Verify Windows capture on Windows: Windows Graphics Capture with HWND → PID lookup and WASAPI process loopback are written but have never been compiled or run.
+- [x] Verify Windows capture on Windows: Windows Graphics Capture of monitors and windows (with HWND → PID lookup), WASAPI process loopback and system audio, checked on Windows 11 with the `capture_probe` and `app_audio_probe` examples.
 - [ ] Linux "System Audio" without Entmoot's own playback (e.g. a virtual sink linked to every app stream except Entmoot's). It is disabled on Linux until then, because the sink monitor would echo the voice call to viewers.
 - [ ] Codec negotiation: the server should relay viewers' `ClientCapabilities` (probed and advertised, but ignored today) so the publisher can pass them to `best_codec_for_viewers` (it currently only prefers hardware encoders).
 - [x] Minimal stream UI in `entmoot-app`: Share Screen / Stop Sharing, the voice channel's stream list with Watch / Stop Watching, and a video tile with stats per watched stream.
 - [x] Self-preview of your own share: capture frames downscaled to at most 720p at about 30 fps on a separate worker, converted only while the preview is on screen.
-- [ ] Stream UI polish: app-audio picker, quality preset picker and custom bitrate slider, and an include-audio toggle when watching (always on today).
+- [ ] Stream UI polish: monitor/window picker on Windows (the app always shares the first monitor, without audio), app-audio picker (sources without a window title show as `Process <pid>`), quality preset picker and custom bitrate slider, and an include-audio toggle when watching (always on today).
 - [ ] Sync stream audio to video PTS on the viewer.
 - [ ] Save the ScreenCast portal restore token so the source picker isn't shown on every share.
-- [ ] Handle captured window resizes: encode dimensions are fixed at start (frames get stretched), and the WGC frame pool is never recreated.
+- [x] Handle captured window resizes: the WGC frame pool is recreated, and the publisher reopens the encoder at the new size once it has been stable for 250 ms (viewers' decoders follow).
 - [ ] Publisher congestion control: lower the bitrate when the uplink queue fills instead of only requesting keyframes.
 - [ ] Keep video from delaying voice: a separate media connection on the same UDP port, or SFU egress pacing with priority queues.
 - [x] `wgpu` NV12 → RGB (BT.709 limited range) shader widget in Iced (`entmoot-app/src/video_tile.rs`), fed by the `VideoFrameSlot` outside Elm messages; textures are re-uploaded only on a new generation.

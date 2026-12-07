@@ -4,18 +4,20 @@
 //! reference-counted [`bytes::Bytes`] buffers without decoding or transcoding media payloads.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use entmoot_proto::media::{AudioPacketHeader, VideoGopHeader};
 use entmoot_proto::wire::{
-    VideoCodec, VideoStreamInfo, VideoStreamKind, VoiceParticipant, VoiceRoomEvent,
+    ActiveSpeakers, VideoCodec, VideoStreamInfo, VideoStreamKind, VoiceParticipant, VoiceRoomEvent,
     voice_room_event,
 };
 use thiserror::Error;
 use tokio::sync::{RwLock, mpsc};
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 /// Minimum interval between forwarded PLI keyframe requests for the same video track.
@@ -23,6 +25,13 @@ const PLI_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Sentinel value stored in [`VideoSubscriber::dropped_gop`] when no GOP is currently skipped.
 const NO_DROPPED_GOP: u64 = u64::MAX;
+
+/// How long a participant stays an active speaker after their last voice frame flagged
+/// [`AudioPacketHeader::FLAG_SPEECH`], bridging the short pauses between words.
+const SPEAKER_HOLD: Duration = Duration::from_millis(300);
+
+/// Interval between the active-speaker sweeps run by [`SfuRegistry::spawn_active_speaker_task`].
+pub const ACTIVE_SPEAKER_SWEEP_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Errors produced when enqueueing an outgoing media datagram onto a peer transport.
 #[derive(Debug, Error)]
@@ -153,6 +162,8 @@ pub struct JoinVoiceOutcome {
     pub participants: Vec<VoiceParticipant>,
     /// All screen/webcam video streams currently active in the room.
     pub active_streams: Vec<VideoStreamInfo>,
+    /// Sorted user IDs of the participants speaking at join time.
+    pub active_speaker_user_ids: Vec<String>,
 }
 
 /// Per-packet/frame fanout accounting returned by SFU forwarding methods.
@@ -196,6 +207,10 @@ struct VoicePeer {
     sink: Arc<dyn DatagramSink>,
     events_tx: mpsc::Sender<VoiceRoomEvent>,
     video_tx: mpsc::Sender<ViewerVideoMessage>,
+    /// [`SfuRegistry::now_ms`] of the last voice frame flagged as speech (`0` = none yet).
+    last_speech_ms: AtomicU64,
+    /// Whether the latest active-speaker sweep counted this peer as speaking.
+    speaking: AtomicBool,
 }
 
 impl VoicePeer {
@@ -298,6 +313,8 @@ impl SfuRegistry {
             sink: peer.sink,
             events_tx: peer.events_tx,
             video_tx: peer.video_tx,
+            last_speech_ms: AtomicU64::new(0),
+            speaking: AtomicBool::new(false),
         };
         let joined_wire = voice_peer.to_wire();
 
@@ -322,6 +339,8 @@ impl SfuRegistry {
             room.streams.values().map(|s| s.info.clone()).collect();
         active_streams.sort_by_key(|s| s.video_track_id);
 
+        let active_speaker_user_ids = active_speaker_ids(room);
+
         inner.user_room.insert(user_id.clone(), channel_id.clone());
 
         info!(
@@ -339,6 +358,7 @@ impl SfuRegistry {
             assigned_voice_track_id: voice_track_id,
             participants,
             active_streams,
+            active_speaker_user_ids,
         }
     }
 
@@ -999,6 +1019,11 @@ impl SfuRegistry {
                     ..ForwardStats::default()
                 };
             }
+            if header.flags & AudioPacketHeader::FLAG_SPEECH != 0 {
+                sender
+                    .last_speech_ms
+                    .store(self.now_ms(), Ordering::Relaxed);
+            }
 
             let mut stats = ForwardStats::default();
             for peer in room.peers.values() {
@@ -1049,6 +1074,48 @@ impl SfuRegistry {
             rejected: true,
             ..ForwardStats::default()
         }
+    }
+
+    /// Recomputes who is speaking in every room and sends [`ActiveSpeakers`] to all participants
+    /// of each room whose speaker set changed since the previous sweep.
+    pub async fn sweep_active_speakers(&self) {
+        self.sweep_active_speakers_at(self.now_ms()).await;
+    }
+
+    async fn sweep_active_speakers_at(&self, now_ms: u64) {
+        let hold_ms = SPEAKER_HOLD.as_millis() as u64;
+        let inner = self.inner.read().await;
+        for (channel_id, room) in &inner.rooms {
+            let mut changed = false;
+            for peer in room.peers.values() {
+                let last = peer.last_speech_ms.load(Ordering::Relaxed);
+                let speaking =
+                    !peer.self_muted && last != 0 && now_ms.saturating_sub(last) < hold_ms;
+                if peer.speaking.swap(speaking, Ordering::Relaxed) != speaking {
+                    changed = true;
+                }
+            }
+            if changed {
+                broadcast_active_speakers(room, channel_id);
+            }
+        }
+    }
+
+    /// Spawns a task that calls [`Self::sweep_active_speakers`] every
+    /// [`ACTIVE_SPEAKER_SWEEP_INTERVAL`] until the registry is dropped.
+    pub fn spawn_active_speaker_task(self: &Arc<Self>) -> JoinHandle<()> {
+        let registry: Weak<Self> = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(ACTIVE_SPEAKER_SWEEP_INTERVAL);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let Some(registry) = registry.upgrade() else {
+                    break;
+                };
+                registry.sweep_active_speakers().await;
+            }
+        })
     }
 
     fn now_ms(&self) -> u64 {
@@ -1151,14 +1218,17 @@ fn remove_peer_from_room(rooms: &mut HashMap<String, VoiceRoom>, channel_id: &st
             teardown_video_stream(room, channel_id, track_id);
         }
 
-        // 3. Remove peer and emit LeftUserId.
-        if room.peers.remove(user_id).is_some() {
+        // 3. Remove peer and emit LeftUserId, plus the shrunken speaker set if they were speaking.
+        if let Some(removed) = room.peers.remove(user_id) {
             let left_event = VoiceRoomEvent {
                 channel_id: channel_id.to_string(),
                 event: Some(voice_room_event::Event::LeftUserId(user_id.to_string())),
             };
             for remaining in room.peers.values() {
                 send_room_event(&remaining.events_tx, &remaining.user_id, left_event.clone());
+            }
+            if removed.speaking.load(Ordering::Relaxed) {
+                broadcast_active_speakers(room, channel_id);
             }
         }
         room.peers.is_empty()
@@ -1168,6 +1238,30 @@ fn remove_peer_from_room(rooms: &mut HashMap<String, VoiceRoom>, channel_id: &st
 
     if remove_room {
         rooms.remove(channel_id);
+    }
+}
+
+/// Sorted user IDs of the peers the latest active-speaker sweep counted as speaking.
+fn active_speaker_ids(room: &VoiceRoom) -> Vec<String> {
+    let mut ids: Vec<String> = room
+        .peers
+        .values()
+        .filter(|p| p.speaking.load(Ordering::Relaxed))
+        .map(|p| p.user_id.clone())
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+fn broadcast_active_speakers(room: &VoiceRoom, channel_id: &str) {
+    let event = VoiceRoomEvent {
+        channel_id: channel_id.to_string(),
+        event: Some(voice_room_event::Event::ActiveSpeakers(ActiveSpeakers {
+            user_ids: active_speaker_ids(room),
+        })),
+    };
+    for peer in room.peers.values() {
+        send_room_event(&peer.events_tx, &peer.user_id, event.clone());
     }
 }
 
@@ -1344,6 +1438,114 @@ mod tests {
         sfu.leave_voice("u2", 2).await;
         sfu.leave_voice("u3", 3).await;
         assert_eq!(sfu.room_count().await, 0);
+    }
+
+    fn join_peer(
+        user_id: &str,
+        connection_id: u64,
+    ) -> (
+        JoinVoicePeer,
+        mpsc::Receiver<VoiceRoomEvent>,
+        mpsc::Receiver<ViewerVideoMessage>,
+    ) {
+        let (events_tx, events_rx) = mpsc::channel(64);
+        let (video_tx, video_rx) = mpsc::channel(16);
+        let peer = JoinVoicePeer {
+            connection_id,
+            user_id: user_id.into(),
+            display_name: user_id.into(),
+            self_muted: false,
+            self_deafened: false,
+            sink: Arc::new(MockSink::default()),
+            events_tx,
+            video_tx,
+        };
+        (peer, events_rx, video_rx)
+    }
+
+    /// Drains queued events and returns the speaker sets of the `ActiveSpeakers` ones, in order.
+    fn speaker_events(rx: &mut mpsc::Receiver<VoiceRoomEvent>) -> Vec<Vec<String>> {
+        let mut sets = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let Some(voice_room_event::Event::ActiveSpeakers(s)) = ev.event {
+                sets.push(s.user_ids);
+            }
+        }
+        sets
+    }
+
+    #[tokio::test]
+    async fn active_speakers_follow_speech_flags_hold_mute_and_leave() {
+        let sfu = SfuRegistry::new();
+        let (alice_peer, mut alice_ev, _alice_vrx) = join_peer("alice", 1);
+        let (bob_peer, mut bob_ev, _bob_vrx) = join_peer("bob", 2);
+        let alice = sfu.join_voice("lounge", alice_peer).await;
+        let bob = sfu.join_voice("lounge", bob_peer).await;
+        assert!(bob.active_speaker_user_ids.is_empty());
+
+        // Frames without the speech flag (e.g. Open Mic background noise) are not speech.
+        let quiet = build_audio_packet(alice.assigned_voice_track_id, 0, 1, b"noise");
+        assert!(!sfu.forward_audio_datagram("alice", 1, quiet).await.rejected);
+        sfu.sweep_active_speakers().await;
+        assert!(speaker_events(&mut bob_ev).is_empty());
+
+        let speech = |seq| {
+            build_audio_packet(
+                alice.assigned_voice_track_id,
+                AudioPacketHeader::FLAG_SPEECH,
+                seq,
+                b"speech",
+            )
+        };
+        assert!(
+            !sfu.forward_audio_datagram("alice", 1, speech(2))
+                .await
+                .rejected
+        );
+        sfu.sweep_active_speakers().await;
+        assert_eq!(speaker_events(&mut bob_ev), vec![vec!["alice".to_string()]]);
+        assert_eq!(
+            speaker_events(&mut alice_ev),
+            vec![vec!["alice".to_string()]]
+        );
+
+        // An unchanged set is not re-sent, and late joiners get it in their join snapshot.
+        sfu.sweep_active_speakers().await;
+        assert!(speaker_events(&mut bob_ev).is_empty());
+        let (carol_peer, mut carol_ev, _carol_vrx) = join_peer("carol", 3);
+        let carol = sfu.join_voice("lounge", carol_peer).await;
+        assert_eq!(carol.active_speaker_user_ids, vec!["alice".to_string()]);
+
+        // The speaker is dropped once the hold time passes without speech.
+        let later = sfu.now_ms() + SPEAKER_HOLD.as_millis() as u64 + 1;
+        sfu.sweep_active_speakers_at(later).await;
+        assert_eq!(speaker_events(&mut bob_ev), vec![Vec::<String>::new()]);
+        assert_eq!(speaker_events(&mut carol_ev), vec![Vec::<String>::new()]);
+
+        // Muting ends speaking immediately, without waiting for the hold time.
+        assert!(
+            !sfu.forward_audio_datagram("alice", 1, speech(3))
+                .await
+                .rejected
+        );
+        sfu.sweep_active_speakers().await;
+        assert_eq!(speaker_events(&mut bob_ev), vec![vec!["alice".to_string()]]);
+        sfu.set_voice_state("alice", 1, true, false).await.unwrap();
+        sfu.sweep_active_speakers().await;
+        assert_eq!(speaker_events(&mut bob_ev), vec![Vec::<String>::new()]);
+
+        // Leaving while speaking sends the shrunken set right away.
+        sfu.set_voice_state("alice", 1, false, false).await.unwrap();
+        assert!(
+            !sfu.forward_audio_datagram("alice", 1, speech(4))
+                .await
+                .rejected
+        );
+        sfu.sweep_active_speakers().await;
+        assert_eq!(speaker_events(&mut bob_ev), vec![vec!["alice".to_string()]]);
+        sfu.leave_voice("alice", 1).await;
+        assert_eq!(speaker_events(&mut bob_ev), vec![Vec::<String>::new()]);
+        assert_eq!(speaker_events(&mut carol_ev).last(), Some(&Vec::new()));
     }
 
     #[tokio::test]

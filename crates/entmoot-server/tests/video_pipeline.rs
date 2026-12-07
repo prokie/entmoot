@@ -164,6 +164,8 @@ async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audi
             video_track_id: stream_info.video_track_id,
             width,
             height,
+            max_width: width,
+            max_height: height,
             fps_num: 60,
             bitrate_kbps: 2_500,
             chroma_444: false,

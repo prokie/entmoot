@@ -2,8 +2,13 @@
 //!
 //! - **Linux Wayland**: Uses XDG Desktop Portal `GlobalShortcuts` (`ashpd 0.14`) so global PTT
 //!   works across KDE Plasma, GNOME, and Hyprland without insecure X11 key sniffing.
+//! - **Linux X11**: Polls the X server's key and pointer state on a lightweight thread (see
+//!   `x11`), falling back to the portal if that fails.
 //! - **Windows**: Polls Win32 `GetAsyncKeyState` on a lightweight thread so PTT works reliably
 //!   even inside fullscreen DirectX/Vulkan games without installing global hooks.
+
+#[cfg(target_os = "linux")]
+mod x11;
 
 use std::fmt;
 use std::sync::Arc;
@@ -108,7 +113,7 @@ pub enum PttStatus {
 /// Running OS global Push-to-Talk listener; dropping it releases the hotkey session/thread.
 pub struct GlobalPttListener {
     #[cfg(target_os = "linux")]
-    task: tokio::task::JoinHandle<()>,
+    linux: LinuxPtt,
     #[cfg(target_os = "windows")]
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(target_os = "windows")]
@@ -124,7 +129,7 @@ impl GlobalPttListener {
     ) -> (Option<Self>, PttStatus) {
         #[cfg(target_os = "linux")]
         {
-            start_linux_portal(key, on_state).await
+            start_linux(key, on_state).await
         }
         #[cfg(target_os = "windows")]
         {
@@ -145,9 +150,10 @@ impl GlobalPttListener {
 
 impl Drop for GlobalPttListener {
     fn drop(&mut self) {
+        // The X11 poller stops its thread in its own `Drop`.
         #[cfg(target_os = "linux")]
-        {
-            self.task.abort();
+        if let LinuxPtt::Portal(task) = &self.linux {
+            task.abort();
             info!("stopped Linux GlobalShortcuts PTT listener");
         }
         #[cfg(target_os = "windows")]
@@ -159,6 +165,62 @@ impl Drop for GlobalPttListener {
             }
             info!("stopped Windows Win32 PTT listener");
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum LinuxPtt {
+    /// `GlobalShortcuts` portal subscription task.
+    Portal(tokio::task::JoinHandle<()>),
+    /// X11 key and pointer state poller, held only to keep it running.
+    X11 { _poller: x11::X11PttPoller },
+}
+
+/// True in an X11 session. X11 clients can't see global input under Wayland (via XWayland).
+#[cfg(target_os = "linux")]
+fn is_x11_session() -> bool {
+    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    set("DISPLAY") && !set("WAYLAND_DISPLAY")
+}
+
+/// Uses the X11 poller in X11 sessions and the `GlobalShortcuts` portal otherwise, or when the
+/// X11 poller fails.
+#[cfg(target_os = "linux")]
+async fn start_linux(
+    key: PttKey,
+    on_state: Arc<dyn Fn(bool) + Send + Sync>,
+) -> (Option<GlobalPttListener>, PttStatus) {
+    if !is_x11_session() {
+        return start_linux_portal(key, on_state).await;
+    }
+
+    let x11_on_state = Arc::clone(&on_state);
+    let x11_error = match tokio::task::spawn_blocking(move || {
+        x11::X11PttPoller::start(key, x11_on_state)
+    })
+    .await
+    {
+        Ok(Ok((poller, binding))) => {
+            return (
+                Some(GlobalPttListener {
+                    linux: LinuxPtt::X11 { _poller: poller },
+                }),
+                PttStatus::Active { binding },
+            );
+        }
+        Ok(Err(e)) => e.to_string(),
+        Err(e) => format!("X11 PTT setup task failed: {e}"),
+    };
+    warn!(error = %x11_error, "X11 global PTT unavailable; trying the GlobalShortcuts portal");
+
+    match start_linux_portal(key, on_state).await {
+        (listener, PttStatus::FallbackInApp { reason }) => (
+            listener,
+            PttStatus::FallbackInApp {
+                reason: format!("X11: {x11_error}. {reason}"),
+            },
+        ),
+        started => started,
     }
 }
 
@@ -224,7 +286,9 @@ async fn start_linux_portal(
             });
 
             (
-                Some(GlobalPttListener { task }),
+                Some(GlobalPttListener {
+                    linux: LinuxPtt::Portal(task),
+                }),
                 PttStatus::Active {
                     binding: format!("Wayland Portal: {trigger_desc}"),
                 },

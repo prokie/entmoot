@@ -31,5 +31,7 @@ pub use io::{
 };
 pub use jitter::{JitterBuffer, JitterBufferConfig, JitterStats, PopResult};
 pub use mic_test::{LocalMicTest, LocalMicTestHandle, MicTestError, MicTestSnapshot};
-pub use mixer::{AudioMixer, MAX_TRACK_VOLUME, SoftLimiter, TrackActivity, TrackControl};
+pub use mixer::{
+    AudioMixer, MAX_TRACK_VOLUME, SPEAKING_RMS_THRESHOLD, SoftLimiter, TrackActivity, TrackControl,
+};
 pub use vad::{GateDecision, InputMode, VoiceActivityGate};

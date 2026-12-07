@@ -389,6 +389,104 @@ mod tests {
         run_roundtrip_check(true);
     }
 
+    /// A resized capture reopens the encoder mid-stream; the viewer's single decoder must follow
+    /// the new size from the next keyframe on.
+    fn run_resize_check(prefer_hardware: bool) {
+        for codec in [VideoCodecId::H264, VideoCodecId::Hevc, VideoCodecId::Av1] {
+            let cfg = VideoEncoderConfig {
+                codec,
+                width: 320,
+                height: 180,
+                fps_num: 60,
+                bitrate_kbps: 2_000,
+                gop_secs: 2,
+                chroma_444: false,
+                prefer_hardware,
+            };
+            let Ok(mut enc) = FfmpegVideoEncoder::open(cfg) else {
+                continue;
+            };
+            let Ok(mut dec) = FfmpegVideoDecoder::open(codec, prefer_hardware) else {
+                continue;
+            };
+            let label = enc.backend_label();
+
+            let mut decoded = Vec::new();
+            let mut sources = Vec::new();
+            let mut packets = Vec::new();
+            for (i, (w, h)) in [(320, 180); 3]
+                .into_iter()
+                .chain([(480, 270); 3])
+                .enumerate()
+            {
+                if i == 3 {
+                    enc.set_dimensions(w, h).unwrap();
+                }
+                packets.clear();
+                let source = synthetic_bgra_frame(w, h, i as u32);
+                enc.encode(&source, &mut packets).unwrap();
+                sources.push(source);
+                for pkt in &packets {
+                    if pkt.is_keyframe {
+                        // As the viewer does with each GOP header.
+                        dec.set_display_dimensions(w, h);
+                    }
+                    dec.decode(&pkt.data, pkt.pts_us, &mut decoded).unwrap();
+                }
+            }
+
+            assert_eq!(
+                decoded.len(),
+                6,
+                "{codec:?} ({label}) lost frames over the resize"
+            );
+            let sizes: Vec<_> = decoded.iter().map(|f| (f.width, f.height)).collect();
+            assert_eq!(
+                sizes,
+                [[(320, 180); 3], [(480, 270); 3]].concat(),
+                "{codec:?} ({label} -> {}) decoded sizes",
+                dec.backend_label()
+            );
+            // A frame decoded into a stale, smaller frame pool has the right size but garbage
+            // content.
+            for (i, (src, out)) in sources.iter().zip(&decoded).enumerate() {
+                let err = mean_luma_error(src, out);
+                assert!(
+                    err < 12.0,
+                    "{codec:?} ({label} -> {}) frame {i} doesn't match its source (mean luma error {err:.1})",
+                    dec.backend_label()
+                );
+            }
+        }
+    }
+
+    /// Mean absolute difference between a BGRA source's BT.709 limited-range luma and a decoded
+    /// NV12 frame's Y plane.
+    fn mean_luma_error(src: &VideoFrame, nv12: &VideoFrame) -> f64 {
+        let (w, h) = (src.width as usize, src.height as usize);
+        let mut total = 0.0;
+        for y in 0..h {
+            for x in 0..w {
+                let px = &src.planes[0][y * src.strides[0] + x * 4..];
+                let (b, g, r) = (f64::from(px[0]), f64::from(px[1]), f64::from(px[2]));
+                let expected = 16.0 + (0.2126 * r + 0.7152 * g + 0.0722 * b) * 219.0 / 255.0;
+                let got = f64::from(nv12.planes[0][y * nv12.strides[0] + x]);
+                total += (expected - got).abs();
+            }
+        }
+        total / (w * h) as f64
+    }
+
+    #[test]
+    fn hardware_encoder_resize_is_followed_by_decoder() {
+        run_resize_check(true);
+    }
+
+    #[test]
+    fn software_encoder_resize_is_followed_by_decoder() {
+        run_resize_check(false);
+    }
+
     #[test]
     fn software_encode_decode_roundtrip_zero_delay_and_pli() {
         run_roundtrip_check(false);

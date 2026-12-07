@@ -4,14 +4,17 @@
 //! Windows toolchain before release.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
 use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
+use windows::Graphics::Capture::{
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
+};
 use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -19,6 +22,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
@@ -29,10 +33,10 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsWindowVisible,
+    EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
-use windows::core::{BOOL, HSTRING, Interface, Ref};
+use windows::core::{BOOL, Interface, Ref};
 
 use super::{
     CaptureConfig, CaptureError, CaptureSessionInfo, CaptureSourceKind, CaptureStopHandle,
@@ -97,7 +101,7 @@ pub fn list_capture_targets() -> Result<Vec<CaptureTargetInfo>, CaptureError> {
 
     unsafe extern "system" fn enum_window_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let list = unsafe { &mut *(lparam.0 as *mut Vec<CaptureTargetInfo>) };
-        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if !unsafe { is_shareable_window(hwnd) } {
             return BOOL(1);
         }
         let len = unsafe { GetWindowTextLengthW(hwnd) };
@@ -144,6 +148,39 @@ pub fn list_capture_targets() -> Result<Vec<CaptureTargetInfo>, CaptureError> {
     }
 
     Ok(targets)
+}
+
+/// Whether `hwnd` is a window a user would pick to share, by roughly the rules the Alt+Tab
+/// switcher uses: visible, not cloaked (suspended UWP apps such as a closed Settings window, or
+/// windows on another virtual desktop), not a tool window, and not the desktop itself.
+///
+/// # Safety
+/// `hwnd` must be a window handle from `EnumWindows`.
+unsafe fn is_shareable_window(hwnd: HWND) -> bool {
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return false;
+    }
+    let mut cloaked = 0u32;
+    let cloaked_ok = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok();
+    if cloaked_ok && cloaked != 0 {
+        return false;
+    }
+    let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+    if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
+        return false;
+    }
+    let mut class = [0u16; 32];
+    let class_len = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    // The desktop ("Program Manager"); monitors are offered for that.
+    String::from_utf16_lossy(&class[..class_len]) != "Progman"
 }
 
 /// Starts a Windows Graphics Capture (WGC) session for the selected monitor or window target.
@@ -294,7 +331,13 @@ fn run_wgc_loop(
         let cb_stop = Arc::clone(&stop_flag);
         let cb_device = d3d_device.clone();
         let cb_ctx = d3d_ctx.clone();
-        let staging_cache = std::sync::Mutex::new(Option::<(u32, u32, ID3D11Texture2D)>::None);
+        let staging_cache = Mutex::new(Option::<(u32, u32, ID3D11Texture2D)>::None);
+        // Size the frame pool's surfaces are (or are about to be) allocated at.
+        let pool_size = Mutex::new(size);
+        // New target size for the capture thread to reallocate the frame pool at. The callback
+        // can't do it: the WinRT device it would need isn't `Send`.
+        let pending_resize = Arc::new(Mutex::new(Option::<SizeInt32>::None));
+        let cb_pending_resize = Arc::clone(&pending_resize);
 
         let _token = frame_pool
             .FrameArrived(&TypedEventHandler::new(
@@ -306,79 +349,34 @@ fn run_wgc_loop(
                     let Ok(frame) = pool.TryGetNextFrame() else {
                         return Ok(());
                     };
-                    let Ok(surface) = frame.Surface() else {
+                    let Ok(content) = frame.ContentSize() else {
                         return Ok(());
                     };
-                    let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else {
-                        return Ok(());
-                    };
-                    let Ok(src_tex) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else {
-                        return Ok(());
-                    };
-
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    unsafe { src_tex.GetDesc(&mut desc) };
-                    let Some((w, h)) = normalize_even_dimensions(desc.Width, desc.Height) else {
-                        return Ok(());
-                    };
-
-                    let Ok(mut cache) = staging_cache.lock() else {
-                        return Ok(());
-                    };
-                    let needs_new = cache
-                        .as_ref()
-                        .is_none_or(|(cw, ch, _)| *cw != desc.Width || *ch != desc.Height);
-                    if needs_new {
-                        let mut staging_desc = desc;
-                        staging_desc.Usage = D3D11_USAGE_STAGING;
-                        staging_desc.BindFlags = 0;
-                        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-                        staging_desc.MiscFlags = 0;
-                        let mut tex: Option<ID3D11Texture2D> = None;
-                        if unsafe { cb_device.CreateTexture2D(&staging_desc, None, Some(&mut tex)) }
-                            .is_err()
-                        {
-                            return Ok(());
+                    // A resized target keeps arriving in surfaces of the old size, cropped or
+                    // padded, until the pool is reallocated. Meanwhile frames are cropped to
+                    // their content.
+                    let resized = pool_size.lock().is_ok_and(|mut current| {
+                        let changed =
+                            current.Width != content.Width || current.Height != content.Height;
+                        if changed && content.Width > 0 && content.Height > 0 {
+                            *current = content;
+                            true
+                        } else {
+                            false
                         }
-                        if let Some(tex) = tex {
-                            *cache = Some((desc.Width, desc.Height, tex));
-                        }
+                    });
+                    if resized && let Ok(mut pending) = cb_pending_resize.lock() {
+                        *pending = Some(content);
                     }
-
-                    let Some((_, _, ref staging)) = *cache else {
-                        return Ok(());
-                    };
-                    unsafe { cb_ctx.CopyResource(staging, &src_tex) };
-
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    if unsafe { cb_ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
-                        .is_ok()
-                    {
-                        let row_bytes = w as usize * 4;
-                        let src_pitch = mapped.RowPitch as usize;
-                        let mut bgra = vec![0u8; row_bytes * h as usize];
-                        if src_pitch >= row_bytes && !mapped.pData.is_null() {
-                            for y in 0..h as usize {
-                                // SAFETY: Mapped staging texture contains at least `h * src_pitch` bytes.
-                                let src_row = unsafe {
-                                    std::slice::from_raw_parts(
-                                        mapped.pData.cast::<u8>().add(y * src_pitch),
-                                        row_bytes,
-                                    )
-                                };
-                                bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
-                            }
-                            cb_slot.push(VideoFrame {
-                                width: w,
-                                height: h,
-                                format: PixelFormat::Bgra,
-                                pts_us: started_at.elapsed().as_micros() as u64,
-                                planes: vec![bgra],
-                                strides: vec![row_bytes],
-                            });
-                        }
-                        unsafe { cb_ctx.Unmap(staging, 0) };
-                    }
+                    copy_frame_to_slot(
+                        &frame,
+                        content,
+                        &cb_device,
+                        &cb_ctx,
+                        &staging_cache,
+                        &cb_slot,
+                        started_at,
+                    );
                     Ok(())
                 },
             ))
@@ -387,19 +385,20 @@ fn run_wgc_loop(
         session
             .StartCapture()
             .map_err(|e| format!("StartCapture failed: {e}"))?;
-        let _ = HSTRING::new();
         Ok((
             frame_pool,
             session,
+            winrt_device,
+            pending_resize,
             size.Width.max(2) as u32,
             size.Height.max(2) as u32,
         ))
     })();
 
-    let (frame_pool, session, width, height) = match init {
-        Ok(v) => {
-            let _ = ready_tx.send(Ok((v.2, v.3)));
-            v
+    let (frame_pool, session, winrt_device, pending_resize) = match init {
+        Ok((pool, session, device, pending, width, height)) => {
+            let _ = ready_tx.send(Ok((width, height)));
+            (pool, session, device, pending)
         }
         Err(e) => {
             warn!(error = %e, "Windows Graphics Capture init failed");
@@ -411,10 +410,109 @@ fn run_wgc_loop(
 
     while !stop_flag.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(20));
+        let resize = pending_resize.lock().ok().and_then(|mut p| p.take());
+        if let Some(size) = resize {
+            info!(
+                width = size.Width,
+                height = size.Height,
+                "capture target resized; recreating WGC frame pool"
+            );
+            if let Err(e) = frame_pool.Recreate(
+                &winrt_device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                size,
+            ) {
+                warn!(error = %e, "failed to recreate WGC frame pool after resize");
+            }
+        }
     }
 
     let _ = session.Close();
     let _ = frame_pool.Close();
     slot.close();
-    let _ = (width, height);
+}
+
+/// Copies a captured WGC frame through a CPU-readable staging texture into `slot`, cropped to
+/// the target's `content` size (the surface can be larger while the frame pool catches up with
+/// a resize).
+fn copy_frame_to_slot(
+    frame: &Direct3D11CaptureFrame,
+    content: SizeInt32,
+    device: &ID3D11Device,
+    ctx: &ID3D11DeviceContext,
+    staging_cache: &Mutex<Option<(u32, u32, ID3D11Texture2D)>>,
+    slot: &LatestCaptureSlot,
+    started_at: Instant,
+) {
+    let Ok(surface) = frame.Surface() else {
+        return;
+    };
+    let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else {
+        return;
+    };
+    let Ok(src_tex) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else {
+        return;
+    };
+
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { src_tex.GetDesc(&mut desc) };
+    let visible_w = desc.Width.min(content.Width.max(0) as u32);
+    let visible_h = desc.Height.min(content.Height.max(0) as u32);
+    let Some((w, h)) = normalize_even_dimensions(visible_w, visible_h) else {
+        return;
+    };
+
+    let Ok(mut cache) = staging_cache.lock() else {
+        return;
+    };
+    let needs_new = cache
+        .as_ref()
+        .is_none_or(|(cw, ch, _)| *cw != desc.Width || *ch != desc.Height);
+    if needs_new {
+        let mut staging_desc = desc;
+        staging_desc.Usage = D3D11_USAGE_STAGING;
+        staging_desc.BindFlags = 0;
+        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        staging_desc.MiscFlags = 0;
+        let mut tex: Option<ID3D11Texture2D> = None;
+        if unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut tex)) }.is_err() {
+            return;
+        }
+        if let Some(tex) = tex {
+            *cache = Some((desc.Width, desc.Height, tex));
+        }
+    }
+
+    let Some((_, _, ref staging)) = *cache else {
+        return;
+    };
+    unsafe { ctx.CopyResource(staging, &src_tex) };
+
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    if unsafe { ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.is_err() {
+        return;
+    }
+    let row_bytes = w as usize * 4;
+    let src_pitch = mapped.RowPitch as usize;
+    if src_pitch >= row_bytes && !mapped.pData.is_null() {
+        let mut bgra = vec![0u8; row_bytes * h as usize];
+        for y in 0..h as usize {
+            // SAFETY: The mapped staging texture holds `desc.Height >= h` rows of `src_pitch`
+            // bytes, and `row_bytes <= src_pitch`.
+            let src_row = unsafe {
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * src_pitch), row_bytes)
+            };
+            bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
+        }
+        slot.push(VideoFrame {
+            width: w,
+            height: h,
+            format: PixelFormat::Bgra,
+            pts_us: started_at.elapsed().as_micros() as u64,
+            planes: vec![bgra],
+            strides: vec![row_bytes],
+        });
+    }
+    unsafe { ctx.Unmap(staging, 0) };
 }

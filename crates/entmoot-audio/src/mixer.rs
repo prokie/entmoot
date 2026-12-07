@@ -17,8 +17,9 @@ pub const MAX_TRACK_VOLUME: f32 = 2.0;
 const LIMITER_KNEE_THRESHOLD: f32 = 0.891_250_9;
 /// Hard asymptotic ceiling slightly below `0 dBFS` to prevent DAC inter-sample clipping.
 const LIMITER_CEILING: f32 = 0.985;
-/// Voice RMS threshold above which a participant is marked as actively speaking.
-const SPEAKING_RMS_THRESHOLD: f32 = 0.015;
+/// Voice RMS threshold above which a participant is marked as actively speaking. Senders use
+/// the same threshold to flag speech frames for the SFU's active-speaker events.
+pub const SPEAKING_RMS_THRESHOLD: f32 = 0.015;
 /// Number of consecutive quiet frames to hold the speaking indicator before clearing it.
 const SPEAKING_HOLD_FRAMES: u8 = 10;
 

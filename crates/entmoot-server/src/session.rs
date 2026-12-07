@@ -609,6 +609,7 @@ async fn control_loop(
                             assigned_voice_track_id: outcome.assigned_voice_track_id,
                             participants: outcome.participants,
                             active_streams: outcome.active_streams,
+                            active_speaker_user_ids: outcome.active_speaker_user_ids,
                         })
                     }
                     Ok(Some(_)) => {

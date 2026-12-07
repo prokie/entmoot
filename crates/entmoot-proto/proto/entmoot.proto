@@ -185,6 +185,8 @@ message JoinVoiceResponse {
   uint32 assigned_voice_track_id = 2;
   repeated VoiceParticipant participants = 3;
   repeated VideoStreamInfo active_streams = 4;
+  // Participants speaking at join time; later changes arrive as `VoiceRoomEvent.active_speakers`.
+  repeated string active_speaker_user_ids = 5;
 }
 
 message LeaveVoiceRequest {}
@@ -252,6 +254,12 @@ message UnsubscribeVideoRequest {
 
 message UnsubscribeVideoResponse {}
 
+// Everyone in the room who is speaking right now, sent whenever the set changes.
+message ActiveSpeakers {
+  // Sorted user IDs; empty when nobody is speaking.
+  repeated string user_ids = 1;
+}
+
 message VoiceRoomEvent {
   string channel_id = 1;
   oneof event {
@@ -261,6 +269,7 @@ message VoiceRoomEvent {
     VideoStreamInfo stream_started = 5;
     uint32 stream_stopped_track_id = 6;
     uint32 keyframe_requested_track_id = 7;
+    ActiveSpeakers active_speakers = 8;
   }
 }
 

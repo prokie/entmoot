@@ -256,9 +256,13 @@ pub enum ClientUpdate {
         participants: Vec<VoiceParticipant>,
         /// Currently active screen/webcam streams in the joined voice room.
         active_streams: Vec<VideoStreamInfo>,
+        /// User IDs the SFU reported as speaking at join time.
+        active_speakers: Vec<String>,
     },
     /// Participant joined, left, or updated mute/deafen state in the active voice room.
     VoiceParticipantsUpdated(Vec<VoiceParticipant>),
+    /// The SFU's set of participants speaking in the active voice room changed (sorted user IDs).
+    ActiveSpeakersUpdated(Vec<String>),
     /// Active video streams in the joined voice room changed (started or stopped).
     VideoStreamsUpdated(Vec<VideoStreamInfo>),
     /// Left the active voice channel.
@@ -943,6 +947,7 @@ impl ActorState {
                                         assigned_track_id: resp.assigned_voice_track_id,
                                         participants: resp.participants,
                                         active_streams: resp.active_streams,
+                                        active_speakers: resp.active_speaker_user_ids,
                                     })
                                     .await;
                             }
@@ -1662,6 +1667,8 @@ impl ActorState {
                 video_track_id: stream_info.video_track_id,
                 width: encode_w,
                 height: encode_h,
+                max_width: done.config.target_width,
+                max_height: done.config.target_height,
                 fps_num,
                 bitrate_kbps,
                 chroma_444: done.config.chroma_444,
@@ -1813,6 +1820,12 @@ impl ActorState {
                 let _ = self
                     .update_tx
                     .send(ClientUpdate::VideoStreamsUpdated(streams))
+                    .await;
+            }
+            Some(voice_room_event::Event::ActiveSpeakers(speakers)) => {
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::ActiveSpeakersUpdated(speakers.user_ids))
                     .await;
             }
             Some(voice_room_event::Event::KeyframeRequestedTrackId(track_id)) => {

@@ -61,6 +61,8 @@ impl TryFrom<u8> for VideoCodecId {
 ///   - flag bit 0 (`0x01`): stereo
 ///   - flag bit 1 (`0x02`): screen/game audio (0 = voice mic)
 ///   - flag bit 2 (`0x04`): DTX / silence marker
+///   - flag bit 3 (`0x08`): the sender detected speech in this frame (drives the SFU's
+///     active-speaker events; receivers ignore it)
 /// - byte 1: `AudioCodecId`
 /// - bytes 2..6: `track_id: u32`
 /// - bytes 6..10: `seq: u32`
@@ -79,6 +81,7 @@ impl AudioPacketHeader {
     pub const FLAG_STEREO: u8 = 0x01;
     pub const FLAG_SCREEN_AUDIO: u8 = 0x02;
     pub const FLAG_DTX: u8 = 0x04;
+    pub const FLAG_SPEECH: u8 = 0x08;
 
     pub fn encode(&self, dst: &mut impl BufMut) {
         let ver_flags = (MEDIA_HEADER_VERSION << 4) | (self.flags & 0x0F);

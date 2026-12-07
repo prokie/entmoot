@@ -11,8 +11,8 @@ use bytes::Bytes;
 use entmoot_audio::{
     AudioBackend, AudioError, AudioIoError, AudioMixer, AudioProfile, CaptureStream,
     DSP_SUBFRAME_SAMPLES, FrameDurationMode, InputMode, JitterBufferConfig, JitterStats,
-    MAX_OPUS_PACKET_BYTES, OpusVoiceEncoder, PlaybackStream, StreamConfig, StreamTelemetry,
-    TrackActivity, VoiceActivityGate, VoiceDspChain, VoiceDspConfig,
+    MAX_OPUS_PACKET_BYTES, OpusVoiceEncoder, PlaybackStream, SPEAKING_RMS_THRESHOLD, StreamConfig,
+    StreamTelemetry, TrackActivity, VoiceActivityGate, VoiceDspChain, VoiceDspConfig,
 };
 use entmoot_proto::media::AudioPacketHeader;
 use thiserror::Error;
@@ -494,8 +494,12 @@ fn run_tx_loop(mut ctx: TxLoopContext) {
             .encoder
             .encode_frame(&mic_pcm, &mut opus_buf[..max_payload])
         {
-            Ok(info) => {
+            Ok(mut info) => {
                 dtx_tail_remaining = if info.is_dtx { 0 } else { 2 };
+                // Open Mic transmits continuously, so tell the SFU which frames hold speech.
+                if !info.is_dtx && decision.rms_level >= SPEAKING_RMS_THRESHOLD {
+                    info.header.flags |= AudioPacketHeader::FLAG_SPEECH;
+                }
                 match ctx
                     .transport
                     .send_audio_datagram(info.header, &opus_buf[..info.payload_len])
