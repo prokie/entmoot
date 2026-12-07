@@ -31,7 +31,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [x] Client video pipeline in `entmoot-client-core`: `ClientCommand`s to start/stop/watch streams, stream and keyframe-request events, and publisher (capture → encode → GOP streams) and viewer (GOP streams → decode → `VideoFrameSlot`) tasks.
 - [x] Linux capture: `ashpd` ScreenCast portal + PipeWire frames (CPU buffers; DMA-BUF zero-copy is Phase 5's Stage 2), with PipeWire per-app audio sources.
 - [x] Stereo screen/game audio track (Opus `OPUS_APPLICATION_AUDIO`, 256–320 kbps) sent with the stream and mixed with voice ducking.
-- [ ] Test NVENC, AMF and QuickSync on real hardware (only VA-API and the software encoders are verified).
+- [ ] Test NVENC and QuickSync on real hardware (VA-API, AMF with D3D11VA decode, and the software encoders are verified).
 - [ ] Verify Windows capture on Windows: Windows Graphics Capture with HWND → PID lookup and WASAPI process loopback are written but have never been compiled or run.
 - [ ] Linux "System Audio" without Entmoot's own playback (e.g. a virtual sink linked to every app stream except Entmoot's). It is disabled on Linux until then, because the sink monitor would echo the voice call to viewers.
 - [ ] Codec negotiation: the server should relay viewers' `ClientCapabilities` (probed and advertised, but ignored today) so the publisher can pass them to `best_codec_for_viewers` (it currently only prefers hardware encoders).
