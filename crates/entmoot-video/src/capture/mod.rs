@@ -1,0 +1,357 @@
+//! OS-native screen & window capture abstraction with latest-frame handoff.
+//!
+//! - **Linux (Wayland & X11)**: XDG Desktop Portal `ScreenCast` (`ashpd`) + PipeWire video stream
+//!   delivering BGRA/BGRx/RGBA/RGBx/NV12 frames.
+//! - **Windows**: Windows Graphics Capture (WGC) over D3D11 (`Monitor` and `Window` targets with
+//!   HWND → PID lookup for paired WASAPI Process Loopback audio).
+//! - **Tests / Benchmarks**: In-memory [`LatestCaptureSlot`] + [`ScreenCaptureStream::from_slot`]
+//!   so pipelines can be exercised end-to-end without an interactive display portal.
+
+#[cfg(target_os = "linux")]
+pub mod linux_portal;
+
+#[cfg(target_os = "windows")]
+pub mod windows_wgc;
+
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+use thiserror::Error;
+
+use crate::VideoFrame;
+
+/// Category of an OS screen-capture target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CaptureSourceKind {
+    /// Entire physical or virtual display monitor.
+    Monitor,
+    /// Specific application window.
+    Window,
+}
+
+/// Metadata describing a selectable OS capture target (primarily populated on Windows WGC; on
+/// Linux the XDG Desktop Portal presents its own native Wayland/X11 source picker dialog).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureTargetInfo {
+    /// Backend-specific target identifier passed via [`CaptureConfig::source_id`].
+    pub id: String,
+    /// Human-readable display or window title.
+    pub name: String,
+    /// Whether this target is a monitor or an application window.
+    pub kind: CaptureSourceKind,
+    /// Target width in pixels (best-effort snapshot at enumeration time).
+    pub width: u32,
+    /// Target height in pixels (best-effort snapshot at enumeration time).
+    pub height: u32,
+    /// Owning process ID for window targets (enables auto-selecting paired per-app audio).
+    pub process_id: Option<u32>,
+}
+
+/// Configuration for starting an OS screen or window capture session.
+#[derive(Debug, Clone)]
+pub struct CaptureConfig {
+    /// Desired capture frame rate (e.g. `30`, `60`, `120`).
+    pub target_fps: u32,
+    /// Whether the OS mouse cursor should be composited into captured frames.
+    pub include_cursor: bool,
+    /// Optional target ID from [`list_capture_targets`] (used on Windows WGC; ignored on Linux
+    /// where the XDG Desktop Portal presents the native picker).
+    pub source_id: Option<String>,
+    /// Optional XDG Desktop Portal restore token for resuming a prior Linux selection.
+    pub restore_token: Option<String>,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            target_fps: 60,
+            include_cursor: true,
+            source_id: None,
+            restore_token: None,
+        }
+    }
+}
+
+/// Metadata reported once a screen capture session has started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureSessionInfo {
+    /// Initial negotiated capture width in pixels (guaranteed even and `>= 2`).
+    pub width: u32,
+    /// Initial negotiated capture height in pixels (guaranteed even and `>= 2`).
+    pub height: u32,
+    /// Human-readable description of the captured display or window.
+    pub source_label: String,
+    /// Owning process ID when capturing a single window on platforms that expose it.
+    pub process_id: Option<u32>,
+    /// Optional portal restore token returned by XDG Desktop Portal.
+    pub restore_token: Option<String>,
+}
+
+/// Errors returned while enumerating capture targets or opening an OS screen capture stream.
+#[derive(Debug, Error)]
+pub enum CaptureError {
+    /// User dismissed or cancelled the OS screen/window picker dialog.
+    #[error("screen capture selection was cancelled by the user")]
+    Cancelled,
+    /// Desktop portal negotiation failed (e.g. missing `xdg-desktop-portal`).
+    #[error("desktop portal error: {0}")]
+    Portal(String),
+    /// Native compositor, PipeWire, or WGC capture backend failed.
+    #[error("screen capture backend error: {0}")]
+    Backend(String),
+    /// Current target OS does not have a native screen capture backend implemented.
+    #[error("screen capture is not supported on this platform")]
+    UnsupportedPlatform,
+}
+
+/// Outcome of waiting for the newest captured frame on [`ScreenCaptureStream::recv_frame_timeout`].
+#[derive(Debug)]
+pub enum CaptureRecv {
+    /// Fresh frame delivered by the OS capture backend.
+    Frame(VideoFrame),
+    /// No new frame arrived before the timeout (normal on damage-driven compositors when static).
+    Timeout,
+    /// Underlying capture stream stopped (window closed, portal revoked, or backend error).
+    Closed,
+}
+
+/// Internal lifecycle guard that stops the OS capture thread and portal session on drop.
+pub trait CaptureStopHandle: Send {}
+
+struct LatestSlotState {
+    latest: Option<VideoFrame>,
+    closed: bool,
+    dropped_frames: u64,
+}
+
+/// Single-slot latest-frame handoff between an OS capture thread and the video encoder thread.
+///
+/// Overwriting an unread frame drops the stale frame (outside the mutex) so live screen streaming
+/// never builds up capture queue latency.
+#[derive(Clone)]
+pub struct LatestCaptureSlot {
+    inner: Arc<(Mutex<LatestSlotState>, Condvar)>,
+}
+
+impl Default for LatestCaptureSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LatestCaptureSlot {
+    /// Creates an empty open [`LatestCaptureSlot`].
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new((
+                Mutex::new(LatestSlotState {
+                    latest: None,
+                    closed: false,
+                    dropped_frames: 0,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    /// Publishes the newest captured frame, displacing any older unread frame without holding the
+    /// lock during deallocation.
+    pub fn push(&self, frame: VideoFrame) {
+        let displaced = {
+            let Ok(mut guard) = self.inner.0.lock() else {
+                return;
+            };
+            if guard.closed {
+                return;
+            }
+            let prev = guard.latest.replace(frame);
+            if prev.is_some() {
+                guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+            }
+            self.inner.1.notify_one();
+            prev
+        };
+        drop(displaced);
+    }
+
+    /// Marks the capture stream closed and wakes any waiting encoder thread.
+    pub fn close(&self) {
+        if let Ok(mut guard) = self.inner.0.lock() {
+            guard.closed = true;
+            self.inner.1.notify_all();
+        }
+    }
+
+    /// Waits up to `timeout` for the newest captured frame.
+    pub fn recv_timeout(&self, timeout: Duration) -> CaptureRecv {
+        let Ok(mut guard) = self.inner.0.lock() else {
+            return CaptureRecv::Closed;
+        };
+        if let Some(frame) = guard.latest.take() {
+            return CaptureRecv::Frame(frame);
+        }
+        if guard.closed {
+            return CaptureRecv::Closed;
+        }
+        let Ok((mut guard, _)) = self.inner.1.wait_timeout(guard, timeout) else {
+            return CaptureRecv::Closed;
+        };
+        if let Some(frame) = guard.latest.take() {
+            CaptureRecv::Frame(frame)
+        } else if guard.closed {
+            CaptureRecv::Closed
+        } else {
+            CaptureRecv::Timeout
+        }
+    }
+
+    /// Number of captured frames overwritten before the encoder could consume them.
+    pub fn dropped_frames(&self) -> u64 {
+        self.inner
+            .0
+            .lock()
+            .map(|g| g.dropped_frames)
+            .unwrap_or_default()
+    }
+}
+
+/// Active screen or window capture session delivering [`VideoFrame`]s.
+///
+/// Dropping [`ScreenCaptureStream`] cleanly stops the OS capture worker and releases any active
+/// portal session.
+pub struct ScreenCaptureStream {
+    info: CaptureSessionInfo,
+    slot: LatestCaptureSlot,
+    _stop: Box<dyn CaptureStopHandle>,
+}
+
+impl ScreenCaptureStream {
+    /// Constructs a [`ScreenCaptureStream`] from an already-initialized [`LatestCaptureSlot`] and
+    /// stop guard (also used for synthetic capture streams in tests and benchmarks).
+    pub fn from_slot(
+        info: CaptureSessionInfo,
+        slot: LatestCaptureSlot,
+        stop: Box<dyn CaptureStopHandle>,
+    ) -> Self {
+        Self {
+            info,
+            slot,
+            _stop: stop,
+        }
+    }
+
+    /// Returns metadata about the active capture source (dimensions, label, optional PID).
+    pub fn info(&self) -> &CaptureSessionInfo {
+        &self.info
+    }
+
+    /// Waits up to `timeout` for the newest captured frame.
+    pub fn recv_frame_timeout(&self, timeout: Duration) -> CaptureRecv {
+        self.slot.recv_timeout(timeout)
+    }
+
+    /// Cumulative number of captured frames overwritten before the encoder consumed them.
+    pub fn dropped_frames(&self) -> u64 {
+        self.slot.dropped_frames()
+    }
+
+    /// Stops the capture stream immediately.
+    pub fn stop(self) {
+        self.slot.close();
+        drop(self);
+    }
+}
+
+/// Rounds raw compositor dimensions down to valid even `>= 2` dimensions for YUV 4:2:0 encoding.
+pub(crate) fn normalize_even_dimensions(width: u32, height: u32) -> Option<(u32, u32)> {
+    let w = width & !1;
+    let h = height & !1;
+    if w >= 2 && h >= 2 { Some((w, h)) } else { None }
+}
+
+/// Enumerates selectable capture targets on platforms with direct target selection (Windows WGC).
+///
+/// On Linux, returns an empty list because the XDG Desktop Portal displays the native Wayland/X11
+/// screen & window picker when [`start_screen_capture`] is called.
+pub fn list_capture_targets() -> Result<Vec<CaptureTargetInfo>, CaptureError> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Vec::new())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_wgc::list_capture_targets()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Err(CaptureError::UnsupportedPlatform)
+    }
+}
+
+/// Starts a native OS screen or window capture session.
+pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStream, CaptureError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_portal::start_screen_capture(cfg).await
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_wgc::start_screen_capture(cfg)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = cfg;
+        Err(CaptureError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyStop;
+    impl CaptureStopHandle for DummyStop {}
+
+    #[test]
+    fn latest_capture_slot_drops_stale_frame_and_delivers_newest() {
+        let slot = LatestCaptureSlot::new();
+        let f1 = VideoFrame::new_bgra(16, 16, 100);
+        let f2 = VideoFrame::new_bgra(16, 16, 200);
+        slot.push(f1);
+        slot.push(f2);
+        assert_eq!(slot.dropped_frames(), 1);
+
+        match slot.recv_timeout(Duration::from_millis(50)) {
+            CaptureRecv::Frame(frame) => assert_eq!(frame.pts_us, 200),
+            other => panic!("expected newest frame, got {other:?}"),
+        }
+
+        let stream = ScreenCaptureStream::from_slot(
+            CaptureSessionInfo {
+                width: 16,
+                height: 16,
+                source_label: "Synthetic".into(),
+                process_id: None,
+                restore_token: None,
+            },
+            slot.clone(),
+            Box::new(DummyStop),
+        );
+        assert!(matches!(
+            stream.recv_frame_timeout(Duration::from_millis(5)),
+            CaptureRecv::Timeout
+        ));
+        slot.close();
+        assert!(matches!(
+            stream.recv_frame_timeout(Duration::from_millis(5)),
+            CaptureRecv::Closed
+        ));
+    }
+
+    #[test]
+    fn normalize_even_dimensions_truncates_odd_window_sizes() {
+        assert_eq!(normalize_even_dimensions(1201, 799), Some((1200, 798)));
+        assert_eq!(normalize_even_dimensions(1920, 1080), Some((1920, 1080)));
+        assert_eq!(normalize_even_dimensions(1, 100), None);
+    }
+}

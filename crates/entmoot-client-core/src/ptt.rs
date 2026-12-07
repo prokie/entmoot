@@ -1,0 +1,301 @@
+//! Cross-platform global Push-to-Talk hotkey listener.
+//!
+//! - **Linux Wayland**: Uses XDG Desktop Portal `GlobalShortcuts` (`ashpd 0.14`) so global PTT
+//!   works across KDE Plasma, GNOME, and Hyprland without insecure X11 key sniffing.
+//! - **Windows**: Polls Win32 `GetAsyncKeyState` on a lightweight thread so PTT works reliably
+//!   even inside fullscreen DirectX/Vulkan games without installing global hooks.
+
+use std::fmt;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tracing::{info, warn};
+
+/// User-selectable Push-to-Talk trigger key preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PttKey {
+    /// Right Control key.
+    #[default]
+    RightControl,
+    /// Right Alt / AltGr key.
+    RightAlt,
+    /// Backtick / Grave accent key.
+    Grave,
+    /// Caps Lock key.
+    CapsLock,
+    /// Mouse side button 4 (Back).
+    Mouse4,
+    /// Mouse side button 5 (Forward).
+    Mouse5,
+}
+
+impl PttKey {
+    /// All supported PTT key presets in display order.
+    pub const ALL: &'static [Self] = &[
+        Self::RightControl,
+        Self::RightAlt,
+        Self::Grave,
+        Self::CapsLock,
+        Self::Mouse4,
+        Self::Mouse5,
+    ];
+
+    /// Human-readable label shown in Settings dropdowns.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::RightControl => "Right Ctrl",
+            Self::RightAlt => "Right Alt",
+            Self::Grave => "` (Grave / Tilde)",
+            Self::CapsLock => "Caps Lock",
+            Self::Mouse4 => "Mouse 4 (Back)",
+            Self::Mouse5 => "Mouse 5 (Forward)",
+        }
+    }
+
+    /// Preferred XDG Shortcuts specification hint sent to the Wayland GlobalShortcuts portal.
+    #[cfg(target_os = "linux")]
+    pub const fn wayland_preferred_trigger(self) -> &'static str {
+        match self {
+            Self::RightControl => "Control_R",
+            Self::RightAlt => "Alt_R",
+            Self::Grave => "grave",
+            Self::CapsLock => "Caps_Lock",
+            Self::Mouse4 | Self::Mouse5 => "CTRL+ALT+SPACE",
+        }
+    }
+
+    /// Win32 Virtual-Key code polled via `GetAsyncKeyState`.
+    #[cfg(target_os = "windows")]
+    pub const fn windows_vk(self) -> i32 {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            VK_CAPITAL, VK_OEM_3, VK_RCONTROL, VK_RMENU, VK_XBUTTON1, VK_XBUTTON2,
+        };
+        match self {
+            Self::RightControl => VK_RCONTROL as i32,
+            Self::RightAlt => VK_RMENU as i32,
+            Self::Grave => VK_OEM_3 as i32,
+            Self::CapsLock => VK_CAPITAL as i32,
+            Self::Mouse4 => VK_XBUTTON1 as i32,
+            Self::Mouse5 => VK_XBUTTON2 as i32,
+        }
+    }
+}
+
+impl fmt::Display for PttKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Live status of the OS global Push-to-Talk hotkey integration.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PttStatus {
+    /// Push-to-Talk mode is not currently selected.
+    #[default]
+    Inactive,
+    /// Global OS hotkey is bound and actively monitoring key press/release.
+    Active {
+        /// Human-readable description of the active binding (e.g. from Wayland portal or Win32).
+        binding: String,
+    },
+    /// OS global shortcut portal is unavailable; UI falls back to in-window hold-to-talk.
+    FallbackInApp {
+        /// Diagnostic explanation for Settings display.
+        reason: String,
+    },
+}
+
+/// Running OS global Push-to-Talk listener; dropping it releases the hotkey session/thread.
+pub struct GlobalPttListener {
+    #[cfg(target_os = "linux")]
+    task: tokio::task::JoinHandle<()>,
+    #[cfg(target_os = "windows")]
+    stop_flag: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "windows")]
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GlobalPttListener {
+    /// Attempts to register a global OS Push-to-Talk hotkey for `key`, invoking `on_state(true)`
+    /// on key down and `on_state(false)` on key up.
+    pub async fn start(
+        key: PttKey,
+        on_state: Arc<dyn Fn(bool) + Send + Sync>,
+    ) -> (Option<Self>, PttStatus) {
+        #[cfg(target_os = "linux")]
+        {
+            start_linux_portal(key, on_state).await
+        }
+        #[cfg(target_os = "windows")]
+        {
+            start_windows_poller(key, on_state)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (key, on_state);
+            (
+                None,
+                PttStatus::FallbackInApp {
+                    reason: "Global PTT is only implemented on Linux (Wayland) and Windows".into(),
+                },
+            )
+        }
+    }
+}
+
+impl Drop for GlobalPttListener {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.task.abort();
+            info!("stopped Linux GlobalShortcuts PTT listener");
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.stop_flag
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+            info!("stopped Windows Win32 PTT listener");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn start_linux_portal(
+    key: PttKey,
+    on_state: Arc<dyn Fn(bool) + Send + Sync>,
+) -> (Option<GlobalPttListener>, PttStatus) {
+    use ashpd::desktop::CreateSessionOptions;
+    use ashpd::desktop::global_shortcuts::{BindShortcutsOptions, GlobalShortcuts, NewShortcut};
+    use futures_util::StreamExt;
+
+    const SHORTCUT_ID: &str = "push-to-talk";
+
+    let setup = async {
+        let proxy = GlobalShortcuts::new().await?;
+        let session = proxy
+            .create_session(CreateSessionOptions::default())
+            .await?;
+        let shortcut = NewShortcut::new(SHORTCUT_ID, "Entmoot Push-to-Talk")
+            .preferred_trigger(key.wayland_preferred_trigger());
+        let bound = proxy
+            .bind_shortcuts(&session, &[shortcut], None, BindShortcutsOptions::default())
+            .await?
+            .response()?;
+        let trigger_desc = bound
+            .shortcuts()
+            .iter()
+            .find(|s| s.id() == SHORTCUT_ID)
+            .map(|s| s.trigger_description().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| key.label().to_string());
+
+        let activated = proxy.receive_activated().await?;
+        let deactivated = proxy.receive_deactivated().await?;
+        Ok::<_, ashpd::Error>((proxy, session, trigger_desc, activated, deactivated))
+    }
+    .await;
+
+    match setup {
+        Ok((proxy, session, trigger_desc, mut activated, mut deactivated)) => {
+            info!(binding = %trigger_desc, "bound Wayland GlobalShortcuts PTT hotkey");
+            let task = tokio::spawn(async move {
+                // Keep `proxy` and `session` alive for the lifetime of the shortcut subscription.
+                let _keep_alive = (proxy, session);
+                loop {
+                    tokio::select! {
+                        ev = activated.next() => {
+                            let Some(ev) = ev else { break; };
+                            if ev.shortcut_id() == SHORTCUT_ID {
+                                on_state(true);
+                            }
+                        }
+                        ev = deactivated.next() => {
+                            let Some(ev) = ev else { break; };
+                            if ev.shortcut_id() == SHORTCUT_ID {
+                                on_state(false);
+                            }
+                        }
+                    }
+                }
+                on_state(false);
+            });
+
+            (
+                Some(GlobalPttListener { task }),
+                PttStatus::Active {
+                    binding: format!("Wayland Portal: {trigger_desc}"),
+                },
+            )
+        }
+        Err(e) => {
+            warn!(error = %e, "Wayland GlobalShortcuts portal unavailable; using in-app PTT fallback");
+            (
+                None,
+                PttStatus::FallbackInApp {
+                    reason: format!(
+                        "Portal unavailable ({e}); hold PTT button or Right Ctrl in app"
+                    ),
+                },
+            )
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn start_windows_poller(
+    key: PttKey,
+    on_state: Arc<dyn Fn(bool) + Send + Sync>,
+) -> (Option<GlobalPttListener>, PttStatus) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop_flag);
+    let vk = key.windows_vk();
+
+    let thread = std::thread::Builder::new()
+        .name("entmoot-win32-ptt".to_string())
+        .spawn(move || {
+            let mut was_pressed = false;
+            while !worker_stop.load(Ordering::Relaxed) {
+                // SAFETY: `GetAsyncKeyState` is a stateless Win32 query taking a VK code.
+                let state = unsafe { GetAsyncKeyState(vk) };
+                let pressed = (state as u16 & 0x8000) != 0;
+                if pressed != was_pressed {
+                    was_pressed = pressed;
+                    on_state(pressed);
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            if was_pressed {
+                on_state(false);
+            }
+        });
+
+    match thread {
+        Ok(handle) => {
+            let binding = format!("Win32 Global: {}", key.label());
+            info!(%binding, "started Windows global PTT poller");
+            (
+                Some(GlobalPttListener {
+                    stop_flag,
+                    thread: Some(handle),
+                }),
+                PttStatus::Active { binding },
+            )
+        }
+        Err(e) => {
+            warn!(error = %e, "failed to spawn Win32 PTT thread");
+            (
+                None,
+                PttStatus::FallbackInApp {
+                    reason: format!("Win32 poller failed: {e}"),
+                },
+            )
+        }
+    }
+}

@@ -1,0 +1,5 @@
+[env]
+# Build aws-lc-sys from its bundled C sources rather than auto-detecting a dynamic system
+# `/usr/lib/aws-lc/libcrypto.so`, which collides with OpenSSL's `/usr/lib/libcrypto.so`
+# whenever pkg-config crates (PipeWire, Opus, FFmpeg) prepend `-L /usr/lib`.
+AWS_LC_SYS_USE_SYSTEM = "0"

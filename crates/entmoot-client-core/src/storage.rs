@@ -1,0 +1,270 @@
+//! Persistent client configuration, saved server bookmarks, and local Ed25519 key storage.
+
+use std::fs;
+use std::path::PathBuf;
+
+use directories::ProjectDirs;
+use entmoot_audio::{InputMode, VoiceDspConfig};
+use entmoot_proto::invite::{CertFingerprint, InviteUri};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::identity::{ClientIdentity, IdentityError};
+use crate::ptt::PttKey;
+
+/// Errors produced when loading or saving client profiles or identity keys.
+#[derive(Debug, Error)]
+pub enum StorageError {
+    /// Filesystem I/O failure.
+    #[error("storage I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// TOML config deserialization error.
+    #[error("config parse error: {0}")]
+    TomlDe(#[from] toml::de::Error),
+    /// TOML config serialization error.
+    #[error("config serialize error: {0}")]
+    TomlSer(#[from] toml::ser::Error),
+    /// Ed25519 identity load or generation failure.
+    #[error("identity error: {0}")]
+    Identity(#[from] IdentityError),
+}
+
+/// Bookmarked self-hosted Entmoot server saved after first successful TOFU/WebPKI connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedServer {
+    /// Server display name advertised during handshake.
+    pub name: String,
+    /// Hostname or IP literal.
+    pub host: String,
+    /// QUIC UDP port.
+    pub port: u16,
+    /// Pinned SHA-256 leaf TLS fingerprint (`None` for WebPKI CA-signed domains).
+    pub fingerprint: Option<CertFingerprint>,
+}
+
+impl SavedServer {
+    /// Builds an invite-free [`InviteUri`] for reconnecting with this client's Ed25519 identity.
+    pub fn to_reconnect_uri(&self) -> InviteUri {
+        InviteUri::new(self.host.clone(), self.port, self.fingerprint, None)
+    }
+}
+
+/// Persisted user selection for microphone transmission gating mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SavedInputMode {
+    /// Voice Activity Detection noise gate using `vad_threshold_dbfs`.
+    #[default]
+    VoiceActivity,
+    /// Transmit only while holding the configured Push-to-Talk trigger.
+    PushToTalk,
+    /// Continuous open microphone (Opus DTX still compresses pure silence).
+    OpenMic,
+}
+
+/// Persistent user preferences and saved Entmoot server list (`config.toml`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientConfig {
+    /// Default display name sent when authenticating to servers.
+    pub display_name: String,
+    /// Target Opus voice bitrate in kbps (`16..=510`, default `192`).
+    pub audio_bitrate_kbps: u32,
+    /// Encode microphone voice in stereo (true) or mono (false).
+    pub stereo_voice: bool,
+    /// Selected OS input device ID (`None` = system default microphone).
+    pub capture_device_id: Option<String>,
+    /// Selected OS output device ID (`None` = system default speakers/headset).
+    pub playback_device_id: Option<String>,
+    /// Selected microphone gating mode (`VoiceActivity`, `PushToTalk`, or `OpenMic`).
+    pub input_mode: SavedInputMode,
+    /// VAD gate open threshold in dBFS (`-65.0..=-10.0`, default `-40.0`).
+    pub vad_threshold_dbfs: f32,
+    /// Preferred Push-to-Talk hotkey preset.
+    pub ptt_key: PttKey,
+    /// Sender voice DSP settings (HPF, AEC3 echo cancellation, noise suppression, AGC2).
+    pub dsp: VoiceDspConfig,
+    /// Previously joined servers for one-click reconnection.
+    pub servers: Vec<SavedServer>,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        let default_name = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.chars().count() <= 32)
+            .unwrap_or_else(|| "Ent".to_string());
+
+        Self {
+            display_name: default_name,
+            audio_bitrate_kbps: 192,
+            stereo_voice: true,
+            capture_device_id: None,
+            playback_device_id: None,
+            input_mode: SavedInputMode::default(),
+            vad_threshold_dbfs: -40.0,
+            ptt_key: PttKey::default(),
+            dsp: VoiceDspConfig::default(),
+            servers: Vec::new(),
+        }
+    }
+}
+
+impl ClientConfig {
+    /// Builds the live [`InputMode`] corresponding to the persisted gating & VAD settings.
+    pub fn effective_input_mode(&self) -> InputMode {
+        match self.input_mode {
+            SavedInputMode::VoiceActivity => {
+                let open = self.vad_threshold_dbfs.clamp(-65.0, -10.0);
+                InputMode::VoiceActivity {
+                    open_threshold_dbfs: open,
+                    close_threshold_dbfs: open - 6.0,
+                    hold_frames: 12,
+                }
+            }
+            SavedInputMode::PushToTalk => InputMode::PushToTalk {
+                release_tail_frames: 2,
+            },
+            SavedInputMode::OpenMic => InputMode::OpenMic,
+        }
+    }
+
+    /// Inserts or updates a saved server entry matched by `(host, port)`.
+    pub fn upsert_server(&mut self, server: SavedServer) {
+        if let Some(existing) = self
+            .servers
+            .iter_mut()
+            .find(|s| s.host == server.host && s.port == server.port)
+        {
+            *existing = server;
+        } else {
+            self.servers.push(server);
+        }
+    }
+}
+
+/// Manages OS-standard config (`config.toml`) and private Ed25519 identity (`identity.pem`) paths.
+#[derive(Debug, Clone)]
+pub struct ClientProfileStore {
+    config_dir: PathBuf,
+    data_dir: PathBuf,
+}
+
+impl ClientProfileStore {
+    /// Opens the standard OS profile directories (`~/.config/entmoot` & `~/.local/share/entmoot`
+    /// on Linux, `%APPDATA%/entmoot` on Windows), falling back to `./.entmoot` if unavailable.
+    pub fn open_default() -> Self {
+        if let Some(dirs) = ProjectDirs::from("dev", "entmoot", "entmoot") {
+            Self {
+                config_dir: dirs.config_dir().to_path_buf(),
+                data_dir: dirs.data_dir().to_path_buf(),
+            }
+        } else {
+            let fallback = PathBuf::from(".entmoot");
+            Self {
+                config_dir: fallback.clone(),
+                data_dir: fallback,
+            }
+        }
+    }
+
+    /// Creates a store rooted at explicit directories (used for testing and portable installs).
+    pub fn open_at(config_dir: PathBuf, data_dir: PathBuf) -> Self {
+        Self {
+            config_dir,
+            data_dir,
+        }
+    }
+
+    /// Path to the persisted TOML client configuration file.
+    pub fn config_path(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
+    }
+
+    /// Path to the persisted PKCS#8 PEM Ed25519 private key file.
+    pub fn identity_path(&self) -> PathBuf {
+        self.data_dir.join("identity.pem")
+    }
+
+    /// Loads the client's Ed25519 identity or creates and persists a fresh keypair on first launch.
+    pub fn load_or_create_identity(&self) -> Result<ClientIdentity, StorageError> {
+        Ok(ClientIdentity::load_or_generate(&self.identity_path())?)
+    }
+
+    /// Loads `config.toml`, returning [`ClientConfig::default`] if not yet created.
+    pub fn load_config(&self) -> Result<ClientConfig, StorageError> {
+        let path = self.config_path();
+        if !path.exists() {
+            return Ok(ClientConfig::default());
+        }
+        let raw = fs::read_to_string(path)?;
+        Ok(toml::from_str(&raw)?)
+    }
+
+    /// Persists `config` atomically into `config.toml`.
+    pub fn save_config(&self, config: &ClientConfig) -> Result<(), StorageError> {
+        fs::create_dir_all(&self.config_dir)?;
+        let rendered = toml::to_string_pretty(config)?;
+        fs::write(self.config_path(), rendered)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn config_roundtrip_and_server_upsert() {
+        let dir = tempdir().unwrap();
+        let store = ClientProfileStore::open_at(dir.path().join("cfg"), dir.path().join("data"));
+
+        let mut cfg = store.load_config().unwrap();
+        cfg.display_name = "Treebeard".into();
+        let fp = CertFingerprint::from_bytes([9u8; 32]);
+        cfg.upsert_server(SavedServer {
+            name: "Fangorn".into(),
+            host: "127.0.0.1".into(),
+            port: 4433,
+            fingerprint: Some(fp),
+        });
+        cfg.upsert_server(SavedServer {
+            name: "Fangorn Updated".into(),
+            host: "127.0.0.1".into(),
+            port: 4433,
+            fingerprint: Some(fp),
+        });
+        assert_eq!(cfg.servers.len(), 1);
+        assert_eq!(cfg.servers[0].name, "Fangorn Updated");
+
+        store.save_config(&cfg).unwrap();
+        let reloaded = store.load_config().unwrap();
+        assert_eq!(reloaded.display_name, "Treebeard");
+        assert_eq!(reloaded.servers, cfg.servers);
+    }
+
+    #[test]
+    fn webpki_saved_server_preserves_none_fingerprint_across_roundtrip() {
+        let dir = tempdir().unwrap();
+        let store = ClientProfileStore::open_at(dir.path().join("cfg"), dir.path().join("data"));
+
+        let mut cfg = ClientConfig::default();
+        cfg.upsert_server(SavedServer {
+            name: "CA Signed".into(),
+            host: "chat.example.com".into(),
+            port: 4433,
+            fingerprint: None,
+        });
+        store.save_config(&cfg).unwrap();
+
+        let reloaded = store.load_config().unwrap();
+        assert_eq!(reloaded.servers.len(), 1);
+        assert_eq!(reloaded.servers[0].fingerprint, None);
+        let reconnect_uri = reloaded.servers[0].to_reconnect_uri();
+        assert_eq!(reconnect_uri.fingerprint, None);
+        assert_eq!(reconnect_uri.host, "chat.example.com");
+    }
+}

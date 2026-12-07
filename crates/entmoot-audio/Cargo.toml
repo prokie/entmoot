@@ -1,0 +1,32 @@
+[package]
+name = "entmoot-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Compiles bundled libopus via CMake (useful for static release builds without system libopus).
+bundled-opus = ["opusic-sys/bundled"]
+
+[dependencies]
+bytes.workspace = true
+entmoot-proto.workspace = true
+nnnoiseless.workspace = true
+opusic-sys.workspace = true
+rtrb.workspace = true
+serde.workspace = true
+sonora.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+pipewire.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+opusic-sys = { workspace = true, features = ["bundled"] }
+wasapi.workspace = true
+
+[dev-dependencies]
+tracing-subscriber.workspace = true

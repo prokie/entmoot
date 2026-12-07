@@ -1,0 +1,886 @@
+//! Low-latency hardware & software video encoding via `libavcodec` behind the [`VideoEncoder`]
+//! trait boundary.
+
+use std::collections::VecDeque;
+use std::ffi::{CString, c_int};
+use std::ptr;
+
+use bytes::Bytes;
+use entmoot_proto::media::VideoCodecId;
+use tracing::{debug, info, warn};
+
+use crate::ffi::{
+    AVERROR_EAGAIN, AVERROR_EOF, AvBufferRef, AvCodecContext, AvDictionary, AvFrame, AvPacket,
+    check_av, init_ffmpeg_logging, pixel_format_to_av, raw,
+};
+use crate::probe::EncoderBackendKind;
+use crate::swscale::{SwsConverter, SwsPlanes, SwsPlanesMut};
+use crate::{EncodedVideoPacket, PixelFormat, VideoError, VideoFrame};
+
+/// Configuration for opening a [`VideoEncoder`] session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoEncoderConfig {
+    /// Target bitstream codec (`Av1`, `Hevc`, or `H264`).
+    pub codec: VideoCodecId,
+    /// Encoded frame width in pixels (must be even, `16..=7680`).
+    pub width: u32,
+    /// Encoded frame height in pixels (must be even, `16..=4320`).
+    pub height: u32,
+    /// Target framerate numerator (e.g. `60` or `120`).
+    pub fps_num: u32,
+    /// Target average bitrate in kbps (e.g. `12_000` for 1080p60, `22_000` for 1440p60).
+    pub bitrate_kbps: u32,
+    /// Keyframe interval in seconds (default `2` seconds).
+    pub gop_secs: u32,
+    /// Request 4:4:4 chroma subsampling for razor-sharp desktop text where supported.
+    pub chroma_444: bool,
+    /// Prefer GPU hardware encoding (NVENC / VA-API / AMF / QSV) before falling back to CPU.
+    pub prefer_hardware: bool,
+}
+
+impl VideoEncoderConfig {
+    /// 1080p @ 60 fps, 12 Mbps low-latency preset.
+    pub const fn preset_1080p60(codec: VideoCodecId) -> Self {
+        Self {
+            codec,
+            width: 1920,
+            height: 1080,
+            fps_num: 60,
+            bitrate_kbps: 12_000,
+            gop_secs: 2,
+            chroma_444: false,
+            prefer_hardware: true,
+        }
+    }
+
+    /// 1440p @ 60 fps, 22 Mbps high-clarity fiber preset.
+    pub const fn preset_1440p60(codec: VideoCodecId) -> Self {
+        Self {
+            codec,
+            width: 2560,
+            height: 1440,
+            fps_num: 60,
+            bitrate_kbps: 22_000,
+            gop_secs: 2,
+            chroma_444: false,
+            prefer_hardware: true,
+        }
+    }
+
+    /// 4K (2160p) @ 60 fps, 35 Mbps fiber preset.
+    pub const fn preset_4k60(codec: VideoCodecId) -> Self {
+        Self {
+            codec,
+            width: 3840,
+            height: 2160,
+            fps_num: 60,
+            bitrate_kbps: 35_000,
+            gop_secs: 2,
+            chroma_444: false,
+            prefer_hardware: true,
+        }
+    }
+
+    /// 1440p @ 120 fps, 35 Mbps competitive gaming preset.
+    pub const fn preset_1440p120(codec: VideoCodecId) -> Self {
+        Self {
+            codec,
+            width: 2560,
+            height: 1440,
+            fps_num: 120,
+            bitrate_kbps: 35_000,
+            gop_secs: 2,
+            chroma_444: false,
+            prefer_hardware: true,
+        }
+    }
+
+    fn validate(self) -> Result<(), VideoError> {
+        if !(16..=7680).contains(&self.width)
+            || !(16..=4320).contains(&self.height)
+            || !self.width.is_multiple_of(2)
+            || !self.height.is_multiple_of(2)
+        {
+            return Err(VideoError::InvalidDimensions {
+                width: self.width,
+                height: self.height,
+            });
+        }
+        if !(1..=240).contains(&self.fps_num) {
+            return Err(VideoError::InvalidConfig("fps_num must be 1..=240"));
+        }
+        if !(200..=150_000).contains(&self.bitrate_kbps) {
+            return Err(VideoError::InvalidConfig(
+                "bitrate_kbps must be 200..=150_000",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Abstract low-latency video encoder seam (Stage 1: FFmpeg `libavcodec`; Stage 2: Vulkan Video).
+pub trait VideoEncoder: Send {
+    /// Bitstream codec produced by this encoder.
+    fn codec(&self) -> VideoCodecId;
+
+    /// Human-readable backend identifier (e.g. `"hevc_vaapi (VA-API)"`).
+    fn backend_label(&self) -> String;
+
+    /// True if running on dedicated GPU hardware.
+    fn is_hardware(&self) -> bool;
+
+    /// Forces the very next submitted frame to be encoded as an IDR keyframe (PLI response).
+    fn request_keyframe(&mut self);
+
+    /// Adjusts target encoding bitrate at runtime (`200..=150_000` kbps).
+    ///
+    /// Backends that support dynamic in-place bitrate updates (`libx264`, NVENC) adjust
+    /// immediately; backends that ignore post-open `bit_rate` writes (VA-API, `libx265`,
+    /// `libsvtav1`, AMF, QuickSync) transparently reopen the encoder at the new bitrate and
+    /// emit an IDR keyframe on the next frame.
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), VideoError>;
+
+    /// Encodes one input [`VideoFrame`] (BGRA, RGBA, NV12, YUV420P, or YUV444P) and appends any
+    /// emitted [`EncodedVideoPacket`]s into `out`.
+    fn encode(
+        &mut self,
+        frame: &VideoFrame,
+        out: &mut Vec<EncodedVideoPacket>,
+    ) -> Result<(), VideoError>;
+
+    /// Flushes any delayed packets out of the encoder pipeline at stream shutdown.
+    fn flush(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<(), VideoError>;
+}
+
+#[derive(Clone, Copy)]
+struct EncoderCandidate {
+    ffmpeg_name: &'static str,
+    backend: EncoderBackendKind,
+    sw_pix_fmt: raw::AVPixelFormat,
+    uses_vaapi_frames: bool,
+}
+
+fn encoder_candidates(
+    codec: VideoCodecId,
+    chroma_444: bool,
+    prefer_hardware: bool,
+) -> Vec<EncoderCandidate> {
+    let sw_fmt = if chroma_444 {
+        raw::AVPixelFormat_AV_PIX_FMT_YUV444P
+    } else {
+        raw::AVPixelFormat_AV_PIX_FMT_YUV420P
+    };
+    let nvenc_fmt = if chroma_444 {
+        raw::AVPixelFormat_AV_PIX_FMT_YUV444P
+    } else {
+        raw::AVPixelFormat_AV_PIX_FMT_NV12
+    };
+
+    let mut hw = Vec::new();
+    let mut sw = Vec::new();
+
+    match codec {
+        VideoCodecId::Av1 => {
+            if !chroma_444 {
+                hw.push(EncoderCandidate {
+                    ffmpeg_name: "av1_nvenc",
+                    backend: EncoderBackendKind::Nvenc,
+                    sw_pix_fmt: raw::AVPixelFormat_AV_PIX_FMT_NV12,
+                    uses_vaapi_frames: false,
+                });
+                #[cfg(target_os = "linux")]
+                hw.push(EncoderCandidate {
+                    ffmpeg_name: "av1_vaapi",
+                    backend: EncoderBackendKind::Vaapi,
+                    sw_pix_fmt: raw::AVPixelFormat_AV_PIX_FMT_NV12,
+                    uses_vaapi_frames: true,
+                });
+                hw.push(EncoderCandidate {
+                    ffmpeg_name: "av1_amf",
+                    backend: EncoderBackendKind::Amf,
+                    sw_pix_fmt: raw::AVPixelFormat_AV_PIX_FMT_NV12,
+                    uses_vaapi_frames: false,
+                });
+                hw.push(EncoderCandidate {
+                    ffmpeg_name: "av1_qsv",
+                    backend: EncoderBackendKind::Qsv,
+                    sw_pix_fmt: raw::AVPixelFormat_AV_PIX_FMT_NV12,
+                    uses_vaapi_frames: false,
+                });
+            }
+            sw.push(EncoderCandidate {
+                ffmpeg_name: "libsvtav1",
+                backend: EncoderBackendKind::Software,
+                sw_pix_fmt: raw::AVPixelFormat_AV_PIX_FMT_YUV420P,
+                uses_vaapi_frames: false,
+            });
+        }
+        VideoCodecId::Hevc => {
+            hw.push(EncoderCandidate {
+                ffmpeg_name: "hevc_nvenc",
+                backend: EncoderBackendKind::Nvenc,
+                sw_pix_fmt: nvenc_fmt,
+                uses_vaapi_frames: false,
+            });
+            if !chroma_444 {
+                #[cfg(target_os = "linux")]
+                hw.push(EncoderCandidate {
+                    ffmpeg_name: "hevc_vaapi",
+                    backend: EncoderBackendKind::Vaapi,
+                    sw_pix_fmt: raw::AVPixelFormat_AV_PIX_FMT_NV12,
+                    uses_vaapi_frames: true,
+                });
+                hw.push(EncoderCandidate {
+                    ffmpeg_name: "hevc_amf",
+                    backend: EncoderBackendKind::Amf,
+                    sw_pix_fmt: raw::AVPixelFormat_AV_PIX_FMT_NV12,
+                    uses_vaapi_frames: false,
+                });
+                hw.push(EncoderCandidate {
+                    ffmpeg_name: "hevc_qsv",
+                    backend: EncoderBackendKind::Qsv,
+                    sw_pix_fmt: raw::AVPixelFormat_AV_PIX_FMT_NV12,
+                    uses_vaapi_frames: false,
+                });
+            }
+            sw.push(EncoderCandidate {
+                ffmpeg_name: "libx265",
+                backend: EncoderBackendKind::Software,
+                sw_pix_fmt: sw_fmt,
+                uses_vaapi_frames: false,
+            });
+        }
+        VideoCodecId::H264 => {
+            hw.push(EncoderCandidate {
+                ffmpeg_name: "h264_nvenc",
+                backend: EncoderBackendKind::Nvenc,
+                sw_pix_fmt: nvenc_fmt,
+                uses_vaapi_frames: false,
+            });
+            if !chroma_444 {
+                #[cfg(target_os = "linux")]
+                hw.push(EncoderCandidate {
+                    ffmpeg_name: "h264_vaapi",
+                    backend: EncoderBackendKind::Vaapi,
+                    sw_pix_fmt: raw::AVPixelFormat_AV_PIX_FMT_NV12,
+                    uses_vaapi_frames: true,
+                });
+                hw.push(EncoderCandidate {
+                    ffmpeg_name: "h264_amf",
+                    backend: EncoderBackendKind::Amf,
+                    sw_pix_fmt: raw::AVPixelFormat_AV_PIX_FMT_NV12,
+                    uses_vaapi_frames: false,
+                });
+                hw.push(EncoderCandidate {
+                    ffmpeg_name: "h264_qsv",
+                    backend: EncoderBackendKind::Qsv,
+                    sw_pix_fmt: raw::AVPixelFormat_AV_PIX_FMT_NV12,
+                    uses_vaapi_frames: false,
+                });
+            }
+            sw.push(EncoderCandidate {
+                ffmpeg_name: "libx264",
+                backend: EncoderBackendKind::Software,
+                sw_pix_fmt: sw_fmt,
+                uses_vaapi_frames: false,
+            });
+        }
+    }
+
+    if prefer_hardware {
+        hw.extend(sw);
+        hw
+    } else {
+        sw
+    }
+}
+
+/// FFmpeg `libavcodec` video encoder supporting NVENC, VA-API, AMF, QuickSync, and CPU fallbacks
+/// (`libsvtav1`, `libx265`, `libx264`).
+pub struct FfmpegVideoEncoder {
+    cfg: VideoEncoderConfig,
+    candidate: EncoderCandidate,
+    backend: EncoderBackendKind,
+    ffmpeg_name: &'static str,
+    ctx: AvCodecContext,
+    _hw_device_ctx: Option<AvBufferRef>,
+    hw_frames_ctx: Option<AvBufferRef>,
+    sw_pix_fmt: raw::AVPixelFormat,
+    sw_frame: AvFrame,
+    hw_frame: Option<AvFrame>,
+    packet: AvPacket,
+    sws: SwsConverter,
+    next_frame_idx: i64,
+    pending_pts_us: VecDeque<u64>,
+    force_keyframe: bool,
+    unrecognized_options: Vec<String>,
+}
+
+impl FfmpegVideoEncoder {
+    /// Opens the best available encoder matching `cfg`, probing hardware backends first when
+    /// `cfg.prefer_hardware` is true and falling back cleanly to CPU software encoding.
+    pub fn open(cfg: VideoEncoderConfig) -> Result<Self, VideoError> {
+        init_ffmpeg_logging();
+        cfg.validate()?;
+
+        let candidates = encoder_candidates(cfg.codec, cfg.chroma_444, cfg.prefer_hardware);
+        let mut last_err = None;
+
+        for candidate in candidates {
+            match Self::try_open_candidate(cfg, &candidate) {
+                Ok(enc) => {
+                    info!(
+                        codec = ?cfg.codec,
+                        backend = %enc.backend,
+                        ffmpeg_name = enc.ffmpeg_name,
+                        width = cfg.width,
+                        height = cfg.height,
+                        fps = cfg.fps_num,
+                        bitrate_kbps = cfg.bitrate_kbps,
+                        chroma_444 = cfg.chroma_444,
+                        "opened video encoder"
+                    );
+                    return Ok(enc);
+                }
+                Err(e) => {
+                    debug!(
+                        codec = ?cfg.codec,
+                        candidate = candidate.ffmpeg_name,
+                        error = %e,
+                        "encoder candidate unavailable; trying fallback"
+                    );
+                    last_err = Some(e);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or(VideoError::NoEncoderAvailable(cfg.codec)))
+    }
+
+    /// Returns the selected acceleration backend kind.
+    pub const fn backend_kind(&self) -> EncoderBackendKind {
+        self.backend
+    }
+
+    /// Returns the exact FFmpeg codec name (e.g. `"hevc_vaapi"` or `"libx264"`).
+    pub const fn ffmpeg_name(&self) -> &'static str {
+        self.ffmpeg_name
+    }
+
+    /// Returns any FFmpeg option keys that were left unconsumed when opening this encoder.
+    pub fn unrecognized_options(&self) -> &[String] {
+        &self.unrecognized_options
+    }
+
+    fn try_open_candidate(
+        cfg: VideoEncoderConfig,
+        cand: &EncoderCandidate,
+    ) -> Result<Self, VideoError> {
+        let c_name =
+            CString::new(cand.ffmpeg_name).map_err(|_| VideoError::InvalidConfig("codec name"))?;
+        // SAFETY: `c_name` is a valid null-terminated string.
+        let codec_ptr = unsafe { raw::avcodec_find_encoder_by_name(c_name.as_ptr()) };
+        if codec_ptr.is_null() {
+            return Err(VideoError::NoEncoderAvailable(cfg.codec));
+        }
+
+        let mut ctx = AvCodecContext::alloc(codec_ptr)?;
+        let gop_frames = (cfg.fps_num * cfg.gop_secs.max(1)) as c_int;
+        let bit_rate = i64::from(cfg.bitrate_kbps) * 1_000;
+
+        {
+            let raw_ctx = ctx.as_mut();
+            raw_ctx.width = cfg.width as c_int;
+            raw_ctx.height = cfg.height as c_int;
+            raw_ctx.time_base = raw::AVRational {
+                num: 1,
+                den: cfg.fps_num as c_int,
+            };
+            raw_ctx.framerate = raw::AVRational {
+                num: cfg.fps_num as c_int,
+                den: 1,
+            };
+            raw_ctx.gop_size = gop_frames;
+            raw_ctx.max_b_frames = 0;
+            raw_ctx.bit_rate = bit_rate;
+            raw_ctx.rc_max_rate = bit_rate;
+            raw_ctx.rc_buffer_size = (bit_rate / 2).clamp(256_000, i64::from(c_int::MAX)) as c_int;
+            raw_ctx.colorspace = raw::AVColorSpace_AVCOL_SPC_BT709;
+            raw_ctx.color_range = raw::AVColorRange_AVCOL_RANGE_MPEG;
+            raw_ctx.pix_fmt = if cand.uses_vaapi_frames {
+                raw::AVPixelFormat_AV_PIX_FMT_VAAPI
+            } else {
+                cand.sw_pix_fmt
+            };
+        }
+
+        let mut hw_device_ctx = None;
+        let mut hw_frames_ctx = None;
+
+        if cand.uses_vaapi_frames {
+            let dev = AvBufferRef::create_hw_device(
+                raw::AVHWDeviceType_AV_HWDEVICE_TYPE_VAAPI,
+                Some("/dev/dri/renderD128"),
+            )
+            .or_else(|_| {
+                AvBufferRef::create_hw_device(raw::AVHWDeviceType_AV_HWDEVICE_TYPE_VAAPI, None)
+            })?;
+
+            // SAFETY: Allocates an uninitialized `AVHWFramesContext` bound to `dev`.
+            let frames_ref =
+                AvBufferRef::from_raw(unsafe { raw::av_hwframe_ctx_alloc(dev.as_ptr()) })?;
+            // SAFETY: `frames_ref.as_ptr().data` points to `AVHWFramesContext`.
+            unsafe {
+                let fctx = (*frames_ref.as_ptr()).data as *mut raw::AVHWFramesContext;
+                (*fctx).format = raw::AVPixelFormat_AV_PIX_FMT_VAAPI;
+                (*fctx).sw_format = cand.sw_pix_fmt;
+                (*fctx).width = cfg.width as c_int;
+                (*fctx).height = cfg.height as c_int;
+                (*fctx).initial_pool_size = 8;
+                let rc = raw::av_hwframe_ctx_init(frames_ref.as_ptr());
+                check_av(rc, "av_hwframe_ctx_init")?;
+            }
+            ctx.as_mut().hw_frames_ctx = frames_ref.clone_raw_ref()?;
+            hw_device_ctx = Some(dev);
+            hw_frames_ctx = Some(frames_ref);
+        }
+
+        let mut opts = AvDictionary::new();
+        configure_backend_options(
+            &mut ctx,
+            &mut opts,
+            cand.backend,
+            cand.ffmpeg_name,
+            gop_frames,
+        );
+
+        // SAFETY: `ctx` and `codec_ptr` are valid; `opts` is a valid dictionary pointer.
+        let rc = unsafe { raw::avcodec_open2(ctx.as_ptr(), codec_ptr, opts.as_mut_ptr()) };
+        check_av(rc, "avcodec_open2")?;
+
+        let unrecognized_options = opts.leftover_keys();
+        if !unrecognized_options.is_empty() {
+            warn!(
+                ffmpeg_name = cand.ffmpeg_name,
+                options = ?unrecognized_options,
+                "FFmpeg encoder ignored unrecognized option(s)"
+            );
+        }
+
+        let mut sw_frame = AvFrame::alloc()?;
+        {
+            let raw_f = sw_frame.as_mut();
+            raw_f.width = cfg.width as c_int;
+            raw_f.height = cfg.height as c_int;
+            raw_f.format = cand.sw_pix_fmt;
+        }
+        sw_frame.alloc_buffer(32)?;
+
+        let hw_frame = if cand.uses_vaapi_frames {
+            Some(AvFrame::alloc()?)
+        } else {
+            None
+        };
+        let packet = AvPacket::alloc()?;
+
+        Ok(Self {
+            cfg,
+            candidate: *cand,
+            backend: cand.backend,
+            ffmpeg_name: cand.ffmpeg_name,
+            ctx,
+            _hw_device_ctx: hw_device_ctx,
+            hw_frames_ctx,
+            sw_pix_fmt: cand.sw_pix_fmt,
+            sw_frame,
+            hw_frame,
+            packet,
+            sws: SwsConverter::new(),
+            next_frame_idx: 0,
+            pending_pts_us: VecDeque::with_capacity(8),
+            force_keyframe: true,
+            unrecognized_options,
+        })
+    }
+
+    fn copy_or_convert_into_sw_frame(&mut self, frame: &VideoFrame) -> Result<(), VideoError> {
+        self.sw_frame.make_writable()?;
+
+        let src_fmt = pixel_format_to_av(frame.format);
+        let needs_convert = src_fmt != self.sw_pix_fmt
+            || frame.width != self.cfg.width
+            || frame.height != self.cfg.height;
+
+        if !needs_convert {
+            copy_matching_planes(frame, self.sw_frame.as_mut());
+            return Ok(());
+        }
+
+        let mut src_data = [ptr::null::<u8>(); 4];
+        let mut src_strides = [0 as c_int; 4];
+        for (idx, (plane, &stride)) in frame.planes.iter().zip(&frame.strides).enumerate().take(4) {
+            src_data[idx] = plane.as_ptr();
+            src_strides[idx] = stride as c_int;
+        }
+
+        let raw_dst = self.sw_frame.as_ref();
+        let mut dst_data = [ptr::null_mut::<u8>(); 4];
+        let mut dst_strides = [0 as c_int; 4];
+        dst_data.copy_from_slice(&raw_dst.data[..4]);
+        dst_strides.copy_from_slice(&raw_dst.linesize[..4]);
+
+        self.sws.convert(
+            &SwsPlanes {
+                width: frame.width,
+                height: frame.height,
+                format: src_fmt,
+                data: &src_data,
+                strides: &src_strides,
+            },
+            &SwsPlanesMut {
+                width: self.cfg.width,
+                height: self.cfg.height,
+                format: self.sw_pix_fmt,
+                data: &dst_data,
+                strides: &dst_strides,
+            },
+        )
+    }
+
+    fn drain_packets(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<(), VideoError> {
+        loop {
+            self.packet.unref();
+            // SAFETY: Valid open encoder context and allocated packet.
+            let rc =
+                unsafe { raw::avcodec_receive_packet(self.ctx.as_ptr(), self.packet.as_ptr()) };
+            if rc == AVERROR_EAGAIN || rc == AVERROR_EOF {
+                return Ok(());
+            }
+            check_av(rc, "avcodec_receive_packet")?;
+
+            let raw_pkt = self.packet.as_ref();
+            if raw_pkt.data.is_null() || raw_pkt.size <= 0 {
+                continue;
+            }
+            // SAFETY: `raw_pkt.data` is valid for `raw_pkt.size` bytes until `packet.unref()`.
+            let bytes = unsafe {
+                Bytes::copy_from_slice(std::slice::from_raw_parts(
+                    raw_pkt.data,
+                    raw_pkt.size as usize,
+                ))
+            };
+            let is_keyframe = (raw_pkt.flags & raw::AV_PKT_FLAG_KEY as c_int) != 0;
+            let pts_us = self.pending_pts_us.pop_front().unwrap_or_else(|| {
+                if raw_pkt.pts >= 0 {
+                    (raw_pkt.pts as u64).saturating_mul(1_000_000)
+                        / u64::from(self.cfg.fps_num.max(1))
+                } else {
+                    0
+                }
+            });
+
+            out.push(EncodedVideoPacket {
+                data: bytes,
+                pts_us,
+                is_keyframe,
+            });
+        }
+    }
+}
+
+impl VideoEncoder for FfmpegVideoEncoder {
+    fn codec(&self) -> VideoCodecId {
+        self.cfg.codec
+    }
+
+    fn backend_label(&self) -> String {
+        format!("{} ({})", self.ffmpeg_name, self.backend)
+    }
+
+    fn is_hardware(&self) -> bool {
+        self.backend.is_hardware()
+    }
+
+    fn request_keyframe(&mut self) {
+        self.force_keyframe = true;
+    }
+
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), VideoError> {
+        let clamped = bitrate_kbps.clamp(200, 150_000);
+        if clamped == self.cfg.bitrate_kbps {
+            return Ok(());
+        }
+        let mut new_cfg = self.cfg;
+        new_cfg.bitrate_kbps = clamped;
+
+        let supports_live_update =
+            self.backend == EncoderBackendKind::Nvenc || self.ffmpeg_name == "libx264";
+        if supports_live_update {
+            self.cfg = new_cfg;
+            let bit_rate = i64::from(clamped) * 1_000;
+            let raw_ctx = self.ctx.as_mut();
+            raw_ctx.bit_rate = bit_rate;
+            raw_ctx.rc_max_rate = bit_rate;
+            raw_ctx.rc_buffer_size = (bit_rate / 2).clamp(256_000, i64::from(c_int::MAX)) as c_int;
+            return Ok(());
+        }
+
+        // Backends such as VA-API, libx265, libsvtav1, AMF, and QSV ignore post-open `bit_rate`
+        // changes; reopen the active candidate at the new bitrate and start a fresh IDR GOP.
+        let mut reopened = Self::try_open_candidate(new_cfg, &self.candidate)?;
+        reopened.next_frame_idx = self.next_frame_idx;
+        reopened.force_keyframe = true;
+        *self = reopened;
+        info!(
+            codec = ?self.cfg.codec,
+            ffmpeg_name = self.ffmpeg_name,
+            bitrate_kbps = clamped,
+            "reopened video encoder to apply updated bitrate"
+        );
+        Ok(())
+    }
+
+    fn encode(
+        &mut self,
+        frame: &VideoFrame,
+        out: &mut Vec<EncodedVideoPacket>,
+    ) -> Result<(), VideoError> {
+        frame.validate()?;
+        self.copy_or_convert_into_sw_frame(frame)?;
+
+        let frame_pts = self.next_frame_idx;
+        self.next_frame_idx += 1;
+        let force_idr = std::mem::take(&mut self.force_keyframe);
+        self.pending_pts_us.push_back(frame.pts_us);
+
+        {
+            let raw_sw = self.sw_frame.as_mut();
+            raw_sw.pts = frame_pts;
+            if force_idr {
+                raw_sw.pict_type = raw::AVPictureType_AV_PICTURE_TYPE_I;
+                raw_sw.flags |= raw::AV_FRAME_FLAG_KEY as c_int;
+            } else {
+                raw_sw.pict_type = raw::AVPictureType_AV_PICTURE_TYPE_NONE;
+                raw_sw.flags &= !(raw::AV_FRAME_FLAG_KEY as c_int);
+            }
+        }
+
+        let send_rc = if let (Some(hw_frames), Some(hw_frame)) =
+            (self.hw_frames_ctx.as_ref(), self.hw_frame.as_mut())
+        {
+            hw_frame.unref();
+            // SAFETY: Allocates a GPU surface from `hw_frames` and uploads `sw_frame` into VRAM.
+            let get_rc =
+                unsafe { raw::av_hwframe_get_buffer(hw_frames.as_ptr(), hw_frame.as_ptr(), 0) };
+            check_av(get_rc, "av_hwframe_get_buffer")?;
+            let xfer_rc = unsafe {
+                raw::av_hwframe_transfer_data(hw_frame.as_ptr(), self.sw_frame.as_ptr(), 0)
+            };
+            check_av(xfer_rc, "av_hwframe_transfer_data")?;
+
+            let raw_hw = hw_frame.as_mut();
+            raw_hw.pts = frame_pts;
+            if force_idr {
+                raw_hw.pict_type = raw::AVPictureType_AV_PICTURE_TYPE_I;
+                raw_hw.flags |= raw::AV_FRAME_FLAG_KEY as c_int;
+            } else {
+                raw_hw.pict_type = raw::AVPictureType_AV_PICTURE_TYPE_NONE;
+                raw_hw.flags &= !(raw::AV_FRAME_FLAG_KEY as c_int);
+            }
+            // SAFETY: Valid VA-API hardware surface uploaded for this encoder context.
+            unsafe { raw::avcodec_send_frame(self.ctx.as_ptr(), hw_frame.as_ptr()) }
+        } else {
+            // SAFETY: Valid software frame matching `self.ctx.pix_fmt`.
+            unsafe { raw::avcodec_send_frame(self.ctx.as_ptr(), self.sw_frame.as_ptr()) }
+        };
+
+        if let Err(e) = check_av(send_rc, "avcodec_send_frame") {
+            let _ = self.pending_pts_us.pop_back();
+            warn!(error = %e, backend = %self.backend, "video encoder rejected frame");
+            return Err(e);
+        }
+
+        self.drain_packets(out)
+    }
+
+    fn flush(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<(), VideoError> {
+        // SAFETY: Passing NULL triggers FFmpeg encoder flush.
+        let rc = unsafe { raw::avcodec_send_frame(self.ctx.as_ptr(), ptr::null()) };
+        if rc != AVERROR_EOF {
+            check_av(rc, "avcodec_send_frame(flush)")?;
+        }
+        self.drain_packets(out)
+    }
+}
+
+fn configure_backend_options(
+    ctx: &mut AvCodecContext,
+    opts: &mut AvDictionary,
+    backend: EncoderBackendKind,
+    ffmpeg_name: &str,
+    gop_frames: c_int,
+) {
+    match backend {
+        EncoderBackendKind::Nvenc => {
+            opts.set("preset", "p4");
+            opts.set("tune", "ull");
+            opts.set("rc", "cbr");
+            opts.set("zerolatency", "1");
+            opts.set("forced-idr", "1");
+            if ffmpeg_name != "av1_nvenc" {
+                opts.set("aud", "1");
+            }
+        }
+        EncoderBackendKind::Vaapi => {
+            opts.set("rc_mode", "CBR");
+            opts.set("async_depth", "1");
+        }
+        EncoderBackendKind::Amf => {
+            if ffmpeg_name == "av1_amf" {
+                opts.set("usage", "lowlatency_high_quality");
+            } else {
+                opts.set("usage", "ultralowlatency");
+                opts.set("forced_idr", "1");
+            }
+            opts.set("quality", "speed");
+            opts.set("rc", "cbr");
+            if ffmpeg_name == "hevc_amf" {
+                opts.set("header_insertion_mode", "idr");
+            }
+        }
+        EncoderBackendKind::Qsv => {
+            opts.set("preset", "veryfast");
+            opts.set("async_depth", "1");
+            opts.set("forced_idr", "1");
+            if ffmpeg_name == "h264_qsv" {
+                opts.set("look_ahead", "0");
+            } else {
+                opts.set("look_ahead_depth", "0");
+            }
+        }
+        EncoderBackendKind::Software => match ffmpeg_name {
+            "libx264" => {
+                opts.set("preset", "ultrafast");
+                opts.set("tune", "zerolatency");
+                opts.set("forced-idr", "1");
+                opts.set(
+                    "x264-params",
+                    &format!("repeat-headers=1:annexb=1:bframes=0:keyint={gop_frames}"),
+                );
+            }
+            "libx265" => {
+                opts.set("preset", "ultrafast");
+                opts.set("tune", "zerolatency");
+                opts.set("forced-idr", "1");
+                opts.set(
+                    "x265-params",
+                    &format!("repeat-headers=1:bframes=0:keyint={gop_frames}:log-level=error"),
+                );
+            }
+            "libsvtav1" => {
+                ctx.as_mut().thread_count = 4;
+                opts.set("preset", "10");
+                opts.set(
+                    "svtav1-params",
+                    &format!(
+                        "pred-struct=1:lookahead=0:enable-overlays=0:force-key-frames=1:keyint={gop_frames}"
+                    ),
+                );
+            }
+            _ => {
+                ctx.set_priv_opt("preset", "ultrafast");
+            }
+        },
+    }
+}
+
+fn copy_matching_planes(src: &VideoFrame, dst: &mut raw::AVFrame) {
+    let h = src.height as usize;
+    let w = src.width as usize;
+    match src.format {
+        PixelFormat::Nv12 => {
+            copy_plane(
+                &src.planes[0],
+                src.strides[0],
+                dst.data[0],
+                dst.linesize[0] as usize,
+                w,
+                h,
+            );
+            copy_plane(
+                &src.planes[1],
+                src.strides[1],
+                dst.data[1],
+                dst.linesize[1] as usize,
+                w,
+                h / 2,
+            );
+        }
+        PixelFormat::Yuv420p => {
+            copy_plane(
+                &src.planes[0],
+                src.strides[0],
+                dst.data[0],
+                dst.linesize[0] as usize,
+                w,
+                h,
+            );
+            copy_plane(
+                &src.planes[1],
+                src.strides[1],
+                dst.data[1],
+                dst.linesize[1] as usize,
+                w / 2,
+                h / 2,
+            );
+            copy_plane(
+                &src.planes[2],
+                src.strides[2],
+                dst.data[2],
+                dst.linesize[2] as usize,
+                w / 2,
+                h / 2,
+            );
+        }
+        PixelFormat::Yuv444p => {
+            for idx in 0..3 {
+                copy_plane(
+                    &src.planes[idx],
+                    src.strides[idx],
+                    dst.data[idx],
+                    dst.linesize[idx] as usize,
+                    w,
+                    h,
+                );
+            }
+        }
+        PixelFormat::Bgra | PixelFormat::Rgba => {
+            copy_plane(
+                &src.planes[0],
+                src.strides[0],
+                dst.data[0],
+                dst.linesize[0] as usize,
+                w * 4,
+                h,
+            );
+        }
+    }
+}
+
+fn copy_plane(
+    src: &[u8],
+    src_stride: usize,
+    dst_ptr: *mut u8,
+    dst_stride: usize,
+    row_bytes: usize,
+    rows: usize,
+) {
+    for y in 0..rows {
+        let src_row = &src[y * src_stride..y * src_stride + row_bytes];
+        // SAFETY: `dst_ptr` points to a valid `AVFrame` plane with `dst_stride >= row_bytes` for
+        // `rows` rows.
+        unsafe {
+            ptr::copy_nonoverlapping(src_row.as_ptr(), dst_ptr.add(y * dst_stride), row_bytes);
+        }
+    }
+}

@@ -1,0 +1,92 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/entmoot-proto",
+    "crates/entmoot-net",
+    "crates/entmoot-sfu",
+    "crates/entmoot-audio",
+    "crates/entmoot-video",
+    "crates/entmoot-server",
+    "crates/entmoot-client-core",
+    "crates/entmoot-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100.1"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/prokie/entmoot"
+
+[workspace.dependencies]
+entmoot-proto = { path = "crates/entmoot-proto" }
+entmoot-net = { path = "crates/entmoot-net" }
+entmoot-sfu = { path = "crates/entmoot-sfu" }
+entmoot-audio = { path = "crates/entmoot-audio" }
+entmoot-video = { path = "crates/entmoot-video" }
+entmoot-client-core = { path = "crates/entmoot-client-core" }
+
+anyhow = "1.0.105"
+ashpd = { version = "0.14", default-features = false, features = [
+    "tokio",
+    "global_shortcuts",
+    "screencast",
+] }
+base64 = "0.23.1"
+bindgen = { version = "0.73.2", default-features = false, features = [
+    "runtime",
+] }
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+directories = "6.0.0"
+ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pem"] }
+iced = { version = "0.14", features = ["tokio", "markdown"] }
+libc = "0.2.191"
+# Dev-only: validates `entmoot-app`'s WGSL; keep in step with the `wgpu` that `iced` uses.
+naga = { version = "27.0.3", features = ["wgsl-in"] }
+nnnoiseless = { version = "0.5.2", default-features = false }
+opusic-sys = { version = "0.7.9", default-features = false }
+pipewire = { version = "0.10.1", features = ["v0_3_49"] }
+pkg-config = "0.3.34"
+prost = "0.14.6"
+prost-build = "0.14.6"
+quinn = { version = "0.11", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-aws-lc-rs",
+    "bloom",
+] }
+rand = "0.10.4"
+rcgen = { version = "0.14.12", default-features = false, features = [
+    "crypto",
+    "pem",
+    "aws_lc_rs",
+] }
+rtrb = "0.4.1"
+rustls = { version = "0.23.48", default-features = false, features = [
+    "aws_lc_rs",
+    "std",
+    "prefer-post-quantum",
+] }
+rustls-pki-types = "1.16.0"
+rustls-platform-verifier = "0.7.1"
+serde = { version = "1.0.229", features = ["derive"] }
+sha2 = "0.11.3"
+sonora = "0.3"
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "runtime-tokio",
+    "sqlite",
+    "macros",
+    "migrate",
+] }
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+ulid = "3.0.0"
+url = "2.5.9"
+wasapi = "0.28.0"
+windows-sys = { version = "0.101.0", features = [
+    "Win32_UI_Input_KeyboardAndMouse",
+] }

@@ -1,0 +1,507 @@
+//! Reactive text-chat view state, cached Markdown parsing, unread tracking, and timestamp
+//! formatting for `entmoot-app`.
+
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use entmoot_proto::wire::{ChatEvent, ChatMessage, ReadStateInfo, chat_event};
+use iced::widget::markdown;
+
+/// Curated quick-reaction emoji palette displayed in the per-message reaction picker.
+pub const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🔥", "🎉", "👀", "🚀", "🙏"];
+
+/// Default number of messages requested per history page.
+pub const MESSAGE_PAGE_LIMIT: u32 = 50;
+
+/// Single chat message paired with its pre-parsed Iced Markdown items so rendering never re-parses
+/// Markdown on every frame.
+#[derive(Debug)]
+pub struct RenderedMessage {
+    /// Wire message metadata, author, timestamp, attachments, and reactions.
+    pub msg: ChatMessage,
+    /// Cached Iced Markdown AST items parsed from `msg.content`.
+    pub markdown: Vec<markdown::Item>,
+}
+
+impl RenderedMessage {
+    /// Wraps a wire [`ChatMessage`] and parses its Markdown content once.
+    pub fn new(msg: ChatMessage) -> Self {
+        let markdown = markdown::parse(&msg.content).collect();
+        Self { msg, markdown }
+    }
+
+    /// Updates the message content/metadata in place and re-parses its Markdown.
+    pub fn update(&mut self, msg: ChatMessage) {
+        self.markdown = markdown::parse(&msg.content).collect();
+        self.msg = msg;
+    }
+}
+
+/// Cached message history and pagination state for one text channel.
+#[derive(Debug, Default)]
+pub struct ChannelChatState {
+    /// Messages in chronological (oldest-to-newest) order, deduplicated by ULID.
+    pub messages: Vec<RenderedMessage>,
+    /// True if the server indicated older messages exist before `messages[0]`.
+    pub has_more: bool,
+    /// True after at least one initial page load completed for this channel.
+    pub loaded: bool,
+    /// True while a `LoadMessages` request is currently in flight.
+    pub loading: bool,
+}
+
+/// Pending reply context displayed above the message composer.
+#[derive(Debug, Clone)]
+pub struct ReplyTarget {
+    /// Channel containing the message being replied to.
+    pub channel_id: String,
+    /// ULID of the parent message.
+    pub message_id: String,
+    /// Author display name for preview banner.
+    pub author_name: String,
+    /// Short one-line snippet of the parent message.
+    pub snippet: String,
+}
+
+/// Active inline edit state for a single message authored by the local user.
+#[derive(Debug, Clone)]
+pub struct EditTarget {
+    /// ULID of the message being edited.
+    pub message_id: String,
+    /// Live editable text buffer.
+    pub draft: String,
+}
+
+/// Side effects requested by [`ChatStore`] mutations (such as persisting `MarkRead` or snapping
+/// the chat timeline to the bottom).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ChatApplyOutcome {
+    /// When `Some((channel_id, message_id))`, the caller should send `ClientCommand::MarkRead`.
+    pub mark_read: Option<(String, String)>,
+    /// True when the visible chat timeline should snap to the latest message at the bottom.
+    pub snap_to_bottom: bool,
+}
+
+/// Per-server reactive chat store owning channel timelines, drafts, reply/edit state, and unread
+/// counters.
+#[derive(Debug, Default)]
+pub struct ChatStore {
+    channels: HashMap<String, ChannelChatState>,
+    read_states: HashMap<String, String>,
+    unread_counts: HashMap<String, usize>,
+    drafts: HashMap<String, String>,
+    /// Active reply target shown above the composer.
+    pub replying_to: Option<ReplyTarget>,
+    /// Active inline edit state, if editing a message.
+    pub editing: Option<EditTarget>,
+    /// Message ID whose quick-reaction picker strip is currently expanded.
+    pub reaction_picker_for: Option<String>,
+}
+
+impl ChatStore {
+    /// Hydrates initial per-channel read markers returned in `AuthSuccess`.
+    pub fn from_read_states(read_states: Vec<ReadStateInfo>) -> Self {
+        let mut store = Self::default();
+        for rs in read_states {
+            store
+                .read_states
+                .insert(rs.channel_id, rs.last_read_message_id);
+        }
+        store
+    }
+
+    /// Returns cached timeline state for `channel_id`, if any.
+    pub fn channel(&self, channel_id: &str) -> Option<&ChannelChatState> {
+        self.channels.get(channel_id)
+    }
+
+    /// Returns the number of unread messages accumulated in `channel_id`.
+    pub fn unread_count(&self, channel_id: &str) -> usize {
+        self.unread_counts.get(channel_id).copied().unwrap_or(0)
+    }
+
+    /// Returns the current unsent composer draft for `channel_id`.
+    pub fn draft(&self, channel_id: &str) -> &str {
+        self.drafts
+            .get(channel_id)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    /// Updates the unsent composer draft for `channel_id`.
+    pub fn set_draft(&mut self, channel_id: &str, value: String) {
+        self.drafts.insert(channel_id.to_string(), value);
+    }
+
+    /// Clears and returns the trimmed draft for `channel_id` if non-empty.
+    pub fn take_non_empty_draft(&mut self, channel_id: &str) -> Option<String> {
+        let current = self.drafts.get(channel_id)?.trim().to_string();
+        if current.is_empty() {
+            return None;
+        }
+        self.drafts.insert(channel_id.to_string(), String::new());
+        Some(current)
+    }
+
+    /// Marks `channel_id` as loading and returns `true` if a fresh `LoadMessages` should be issued.
+    pub fn begin_initial_load(&mut self, channel_id: &str) -> bool {
+        let state = self.channels.entry(channel_id.to_string()).or_default();
+        if state.loaded || state.loading {
+            return false;
+        }
+        state.loading = true;
+        true
+    }
+
+    /// Marks `channel_id` as loading an older page and returns the oldest message ID cursor if
+    /// pagination is possible.
+    pub fn begin_load_older(&mut self, channel_id: &str) -> Option<String> {
+        let state = self.channels.get_mut(channel_id)?;
+        if state.loading || !state.has_more {
+            return None;
+        }
+        let cursor = state.messages.first()?.msg.id.clone();
+        state.loading = true;
+        Some(cursor)
+    }
+
+    /// Clears any local unread badge for `channel_id` and returns `(channel_id, latest_msg_id)` if
+    /// the read marker advanced and should be persisted via `ClientCommand::MarkRead`.
+    pub fn mark_channel_visible(&mut self, channel_id: &str) -> Option<(String, String)> {
+        self.unread_counts.remove(channel_id);
+        let latest_id = self
+            .channels
+            .get(channel_id)
+            .and_then(|ch| ch.messages.last())
+            .map(|r| r.msg.id.clone())?;
+        self.advance_read_marker(channel_id, &latest_id)
+    }
+
+    /// Applies a page returned by `ClientUpdate::MessagesLoaded`.
+    pub fn apply_messages_loaded(
+        &mut self,
+        channel_id: String,
+        before_message_id: Option<String>,
+        messages: Vec<ChatMessage>,
+        has_more: bool,
+        visible_channel: Option<&str>,
+    ) -> ChatApplyOutcome {
+        let is_initial = before_message_id.is_none();
+        let state = self.channels.entry(channel_id.clone()).or_default();
+        state.loading = false;
+        state.loaded = true;
+        state.has_more = has_more;
+
+        for msg in messages {
+            upsert_sorted_message(&mut state.messages, msg);
+        }
+
+        let mut outcome = ChatApplyOutcome::default();
+        if is_initial && visible_channel == Some(channel_id.as_str()) {
+            outcome.mark_read = self.mark_channel_visible(&channel_id);
+            outcome.snap_to_bottom = true;
+        }
+        outcome
+    }
+
+    /// Applies a real-time [`ChatEvent`] pushed by the server.
+    pub fn apply_chat_event(
+        &mut self,
+        ev: ChatEvent,
+        self_user_id: &str,
+        visible_channel: Option<&str>,
+    ) -> ChatApplyOutcome {
+        let mut outcome = ChatApplyOutcome::default();
+        match ev.event {
+            Some(chat_event::Event::MessageCreated(msg)) => {
+                let channel_id = msg.channel_id.clone();
+                let msg_id = msg.id.clone();
+                let is_self = msg.author_id == self_user_id;
+
+                let state = self.channels.entry(channel_id.clone()).or_default();
+                let inserted_new = upsert_sorted_message(&mut state.messages, msg);
+
+                if visible_channel == Some(channel_id.as_str()) {
+                    self.unread_counts.remove(&channel_id);
+                    outcome.mark_read = self.advance_read_marker(&channel_id, &msg_id);
+                    outcome.snap_to_bottom = true;
+                } else if inserted_new && !is_self && self.is_unread(&channel_id, &msg_id) {
+                    *self.unread_counts.entry(channel_id).or_insert(0) += 1;
+                }
+            }
+            Some(chat_event::Event::MessageEdited(msg)) => {
+                if let Some(state) = self.channels.get_mut(&msg.channel_id)
+                    && let Some(existing) = state.messages.iter_mut().find(|r| r.msg.id == msg.id)
+                {
+                    existing.update(msg);
+                }
+            }
+            Some(chat_event::Event::MessageDeleted(del)) => {
+                if let Some(state) = self.channels.get_mut(&del.channel_id) {
+                    state.messages.retain(|r| r.msg.id != del.message_id);
+                }
+                if self
+                    .replying_to
+                    .as_ref()
+                    .is_some_and(|r| r.message_id == del.message_id)
+                {
+                    self.replying_to = None;
+                }
+                if self
+                    .editing
+                    .as_ref()
+                    .is_some_and(|e| e.message_id == del.message_id)
+                {
+                    self.editing = None;
+                }
+                if self.reaction_picker_for.as_deref() == Some(del.message_id.as_str()) {
+                    self.reaction_picker_for = None;
+                }
+            }
+            Some(chat_event::Event::ReactionsUpdated(upd)) => {
+                if let Some(state) = self.channels.get_mut(&upd.channel_id)
+                    && let Some(existing) = state
+                        .messages
+                        .iter_mut()
+                        .find(|r| r.msg.id == upd.message_id)
+                {
+                    existing.msg.reactions = upd.reactions;
+                }
+            }
+            None => {}
+        }
+        outcome
+    }
+
+    /// Clears in-flight loading flags across channels (used if a `LoadMessages` RPC fails).
+    pub fn clear_loading_flags(&mut self) {
+        for ch in self.channels.values_mut() {
+            ch.loading = false;
+        }
+    }
+
+    /// Looks up a cached message inside `channel_id` (used for rendering reply previews).
+    pub fn find_message(&self, channel_id: &str, message_id: &str) -> Option<&ChatMessage> {
+        self.channels
+            .get(channel_id)?
+            .messages
+            .iter()
+            .find(|r| r.msg.id == message_id)
+            .map(|r| &r.msg)
+    }
+
+    fn is_unread(&self, channel_id: &str, msg_id: &str) -> bool {
+        self.read_states
+            .get(channel_id)
+            .is_none_or(|last_read| msg_id > last_read.as_str())
+    }
+
+    fn advance_read_marker(&mut self, channel_id: &str, msg_id: &str) -> Option<(String, String)> {
+        let should_advance = self
+            .read_states
+            .get(channel_id)
+            .is_none_or(|prev| msg_id > prev.as_str());
+        if should_advance {
+            self.read_states
+                .insert(channel_id.to_string(), msg_id.to_string());
+            Some((channel_id.to_string(), msg_id.to_string()))
+        } else {
+            None
+        }
+    }
+}
+
+/// Inserts `msg` into a ULID-sorted chronological vector, updating in place if already present.
+/// Returns `true` if a new message was inserted.
+fn upsert_sorted_message(list: &mut Vec<RenderedMessage>, msg: ChatMessage) -> bool {
+    if let Some(existing) = list.iter_mut().find(|r| r.msg.id == msg.id) {
+        existing.update(msg);
+        return false;
+    }
+    let pos = list
+        .binary_search_by(|r| r.msg.id.cmp(&msg.id))
+        .unwrap_or_else(|idx| idx);
+    list.insert(pos, RenderedMessage::new(msg));
+    true
+}
+
+/// Collapses newlines and truncates text to at most `max_chars` characters for reply previews.
+pub fn single_line_snippet(content: &str, max_chars: usize) -> String {
+    let collapsed = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// Formats a UTC millisecond timestamp as `HH:MM UTC` for today or `YYYY-MM-DD HH:MM UTC` for
+/// earlier dates without pulling external date/time crates.
+pub fn format_timestamp_ms(ms: i64) -> String {
+    let now_days = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86_400) as i64)
+        .unwrap_or(0);
+    format_timestamp_ms_relative(ms, now_days)
+}
+
+fn format_timestamp_ms_relative(ms: i64, today_utc_days: i64) -> String {
+    let secs = ms.div_euclid(1_000);
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+
+    if days == today_utc_days {
+        format!("{hour:02}:{minute:02} UTC")
+    } else {
+        let (year, month, day) = civil_from_days(days);
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+    }
+}
+
+/// Howard Hinnant's Gregorian calendar conversion from Unix epoch day count to `(year, month, day)`.
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use entmoot_proto::wire::{MessageDeleted, ReactionSummary, ReactionsUpdated};
+
+    use super::*;
+
+    fn sample_msg(id: &str, channel_id: &str, author_id: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            id: id.to_string(),
+            channel_id: channel_id.to_string(),
+            author_id: author_id.to_string(),
+            author_name: author_id.to_string(),
+            content: content.to_string(),
+            reply_to_id: None,
+            created_at_ms: 1_700_000_000_000,
+            edited_at_ms: None,
+            attachments: Vec::new(),
+            reactions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn tracks_unread_counts_edits_reactions_and_deletions() {
+        let mut store = ChatStore::from_read_states(vec![ReadStateInfo {
+            channel_id: "ch-2".into(),
+            last_read_message_id: "01A".into(),
+        }]);
+
+        // Message arriving in background channel increments unread counter.
+        let ev1 = ChatEvent {
+            event: Some(chat_event::Event::MessageCreated(sample_msg(
+                "01B",
+                "ch-2",
+                "bob",
+                "Hello **world**",
+            ))),
+        };
+        let out = store.apply_chat_event(ev1, "alice", Some("ch-1"));
+        assert_eq!(out.mark_read, None);
+        assert!(!out.snap_to_bottom);
+        assert_eq!(store.unread_count("ch-2"), 1);
+
+        // Message arriving in the currently visible channel advances read state and snaps to bottom.
+        let ev2 = ChatEvent {
+            event: Some(chat_event::Event::MessageCreated(sample_msg(
+                "01C", "ch-1", "bob", "Visible",
+            ))),
+        };
+        let out = store.apply_chat_event(ev2, "alice", Some("ch-1"));
+        assert_eq!(out.mark_read, Some(("ch-1".into(), "01C".into())));
+        assert!(out.snap_to_bottom);
+        assert_eq!(store.unread_count("ch-1"), 0);
+
+        // Selecting ch-2 clears unread count and returns MarkRead for 01B.
+        assert_eq!(
+            store.mark_channel_visible("ch-2"),
+            Some(("ch-2".into(), "01B".into()))
+        );
+        assert_eq!(store.unread_count("ch-2"), 0);
+
+        // Edit and reaction updates mutate cached message in place.
+        let mut edited = sample_msg("01B", "ch-2", "bob", "Updated *markdown*");
+        edited.edited_at_ms = Some(1_700_000_005_000);
+        store.apply_chat_event(
+            ChatEvent {
+                event: Some(chat_event::Event::MessageEdited(edited)),
+            },
+            "alice",
+            Some("ch-2"),
+        );
+        assert_eq!(
+            store.find_message("ch-2", "01B").unwrap().content,
+            "Updated *markdown*"
+        );
+
+        store.apply_chat_event(
+            ChatEvent {
+                event: Some(chat_event::Event::ReactionsUpdated(ReactionsUpdated {
+                    message_id: "01B".into(),
+                    channel_id: "ch-2".into(),
+                    reactions: vec![ReactionSummary {
+                        emoji: "🔥".into(),
+                        user_ids: vec!["alice".into()],
+                    }],
+                })),
+            },
+            "alice",
+            Some("ch-2"),
+        );
+        assert_eq!(
+            store.find_message("ch-2", "01B").unwrap().reactions.len(),
+            1
+        );
+
+        // Deletion removes message and clears any editing state referencing it.
+        store.editing = Some(EditTarget {
+            message_id: "01B".into(),
+            draft: "wip".into(),
+        });
+        store.apply_chat_event(
+            ChatEvent {
+                event: Some(chat_event::Event::MessageDeleted(MessageDeleted {
+                    message_id: "01B".into(),
+                    channel_id: "ch-2".into(),
+                })),
+            },
+            "alice",
+            Some("ch-2"),
+        );
+        assert!(store.find_message("ch-2", "01B").is_none());
+        assert!(store.editing.is_none());
+    }
+
+    #[test]
+    fn formats_timestamps_and_snippets_cleanly() {
+        // 2023-11-14 22:13:20 UTC = 1_700_000_000_000 ms (day 19675)
+        assert_eq!(
+            format_timestamp_ms_relative(1_700_000_000_000, 19_675),
+            "22:13 UTC"
+        );
+        assert_eq!(
+            format_timestamp_ms_relative(1_700_000_000_000, 19_676),
+            "2023-11-14 22:13 UTC"
+        );
+        assert_eq!(single_line_snippet("hello\n\n   world", 20), "hello world");
+        assert_eq!(single_line_snippet("abcdefghij", 5), "abcde…");
+    }
+}

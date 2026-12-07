@@ -1,0 +1,326 @@
+use std::f32::consts::TAU;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use entmoot_audio::{
+    AudioMixer, CaptureStream, FrameDurationMode, JitterBufferConfig, StopHandle, StreamTelemetry,
+};
+use entmoot_client_core::{
+    AttachedStreamAudio, ClientIdentity, ClientSession, ServerEvent, VideoPublishEngine,
+    VideoPublishStartParams, VideoViewerManager, capabilities_to_proto, proto_codec_from_video,
+};
+use entmoot_proto::invite::InviteUri;
+use entmoot_proto::media::AudioPacketHeader;
+use entmoot_proto::wire::{
+    ChannelKind, Role, StartVideoStreamRequest, VideoStreamKind, voice_room_event,
+};
+use entmoot_server::config::ServerConfig;
+use entmoot_video::{
+    CaptureSessionInfo, CaptureStopHandle, FfmpegVideoEncoder, LatestCaptureSlot, PixelFormat,
+    ScreenCaptureStream, VideoEncoder, VideoEncoderConfig, VideoFrame, probe_capabilities,
+};
+use tempfile::tempdir;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, sleep, timeout};
+
+struct NoopCaptureStop;
+impl CaptureStopHandle for NoopCaptureStop {}
+
+struct NoopAudioStop;
+impl StopHandle for NoopAudioStop {}
+
+fn synthetic_bgra_frame(width: u32, height: u32, frame_idx: u32) -> VideoFrame {
+    let mut frame = VideoFrame::new_bgra(width, height, u64::from(frame_idx) * 16_666);
+    let stride = frame.strides[0];
+    let shift = (frame_idx * 23) as usize;
+    for y in 0..height as usize {
+        let row = &mut frame.planes[0][y * stride..y * stride + width as usize * 4];
+        for x in 0..width as usize {
+            let px = x * 4;
+            row[px] = ((x * 2 + shift) % 256) as u8;
+            row[px + 1] = ((y * 3 + shift) % 256) as u8;
+            row[px + 2] = (((x ^ y) + shift) % 256) as u8;
+            row[px + 3] = 255;
+        }
+    }
+    frame
+}
+
+#[tokio::test]
+async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audio() {
+    let caps = probe_capabilities();
+    let Some(probed_enc) = caps.encoders.first() else {
+        // Host FFmpeg has no working encoders; skip gracefully.
+        return;
+    };
+    let codec = probed_enc.codec;
+
+    let dir = tempdir().unwrap();
+    let cfg = ServerConfig {
+        server_name: "VideoPipeline".to_string(),
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        public_host: "127.0.0.1".to_string(),
+        data_dir: dir.path().to_path_buf(),
+        ..ServerConfig::default()
+    };
+
+    let server = entmoot_server::start(cfg).await.unwrap();
+    let port = server.local_addr().port();
+    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
+
+    let alice_id = ClientIdentity::generate();
+    let bob_id = ClientIdentity::generate();
+    let wire_caps = capabilities_to_proto(&caps);
+
+    let mut alice = ClientSession::connect(&owner_uri, &alice_id, "Alice", wire_caps.clone())
+        .await
+        .unwrap();
+    let inv = alice.create_invite(Role::Member, 1, 0).await.unwrap();
+    let bob_uri = InviteUri::new(
+        "127.0.0.1",
+        port,
+        Some(server.fingerprint()),
+        Some(inv.code),
+    );
+    let mut bob = ClientSession::connect(&bob_uri, &bob_id, "Bob", wire_caps)
+        .await
+        .unwrap();
+
+    let voice_channel = alice
+        .list_channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
+        .unwrap();
+
+    // Alice joins mic-muted to prove paired screen/game audio is unaffected by mic mute.
+    let _ = alice
+        .join_voice(&voice_channel.id, true, false)
+        .await
+        .unwrap();
+    let _ = bob
+        .join_voice(&voice_channel.id, false, false)
+        .await
+        .unwrap();
+
+    let width = 320u32;
+    let height = 180u32;
+    let encoder = FfmpegVideoEncoder::open(VideoEncoderConfig {
+        codec,
+        width,
+        height,
+        fps_num: 60,
+        bitrate_kbps: 2_500,
+        gop_secs: 2,
+        chroma_444: false,
+        prefer_hardware: true,
+    })
+    .unwrap();
+    let actual_codec = encoder.codec();
+
+    let stream_info = alice
+        .start_video_stream(StartVideoStreamRequest {
+            kind: VideoStreamKind::VideoStreamScreen as i32,
+            codec: proto_codec_from_video(actual_codec) as i32,
+            width,
+            height,
+            fps_num: 60,
+            chroma_444: false,
+            with_audio: true,
+        })
+        .await
+        .unwrap();
+    assert!(stream_info.video_track_id > 0);
+    assert!(stream_info.audio_track_id > 0);
+
+    // Prepare synthetic screen capture slot + synthetic 48 kHz stereo game audio ring buffer.
+    let capture_slot = LatestCaptureSlot::new();
+    let capture_stream = ScreenCaptureStream::from_slot(
+        CaptureSessionInfo {
+            width,
+            height,
+            source_label: "Synthetic Game".into(),
+            process_id: None,
+            restore_token: None,
+        },
+        capture_slot.clone(),
+        Box::new(NoopCaptureStop),
+    );
+
+    let (mut audio_prod, audio_cons) = rtrb::RingBuffer::<f32>::new(960 * 2 * 16);
+    let audio_capture = CaptureStream::new(
+        audio_cons,
+        2,
+        Arc::new(StreamTelemetry::default()),
+        Box::new(NoopAudioStop),
+    );
+
+    let publisher = VideoPublishEngine::start(
+        capture_stream,
+        Box::new(encoder),
+        VideoPublishStartParams {
+            video_track_id: stream_info.video_track_id,
+            width,
+            height,
+            fps_num: 60,
+            bitrate_kbps: 2_500,
+            chroma_444: false,
+            video_transport: alice.video_transport(),
+            attached_audio: Some(AttachedStreamAudio {
+                capture: audio_capture,
+                audio_track_id: stream_info.audio_track_id,
+                bitrate_kbps: 256,
+                transport: alice.datagram_transport(),
+            }),
+        },
+    )
+    .unwrap();
+
+    // 1. Alice renders 2 frames BEFORE Bob subscribes, then freezes (static desktop scenario).
+    capture_slot.push(synthetic_bgra_frame(width, height, 0));
+    sleep(Duration::from_millis(25)).await;
+    capture_slot.push(synthetic_bgra_frame(width, height, 1));
+    sleep(Duration::from_millis(40)).await;
+    assert!(
+        publisher.control().telemetry_snapshot().frames_sent >= 1,
+        "publisher should encode and send initial frames"
+    );
+
+    // 2. Bob opts in to watch Alice's stream (video + paired stereo audio) while screen is static.
+    let (pli_tx, _pli_rx) = mpsc::unbounded_channel::<u32>();
+    let mut viewer_mgr = VideoViewerManager::new(bob.video_transport(), pli_tx, true);
+    let bob_slot = viewer_mgr.watch_track(stream_info.video_track_id).unwrap();
+
+    let sub_info = bob
+        .subscribe_video(stream_info.video_track_id, true)
+        .await
+        .unwrap();
+    assert_eq!(sub_info.video_track_id, stream_info.video_track_id);
+
+    // Server immediately pushes a PLI event to Alice; Alice forwards it to `VideoPublishControl`.
+    let got_pli = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(ServerEvent::VoiceRoom(ev)) = alice.next_event().await
+                && let Some(voice_room_event::Event::KeyframeRequestedTrackId(tid)) = ev.event
+                && tid == stream_info.video_track_id
+            {
+                publisher.control().request_keyframe();
+                return true;
+            }
+        }
+    })
+    .await
+    .expect("Alice should receive SFU PLI when Bob subscribes");
+    assert!(got_pli);
+
+    // Even with NO new capture frames arriving, Alice's cached-frame PLI handler re-encodes
+    // an IDR keyframe and Bob decodes a full 320x180 NV12 frame immediately!
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while bob_slot.generation() == 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(10)).await;
+    }
+    let first_decoded = bob_slot
+        .latest()
+        .expect("Bob should decode static screen immediately via PLI");
+    assert_eq!(first_decoded.width, width);
+    assert_eq!(first_decoded.height, height);
+    assert_eq!(first_decoded.frame.format, PixelFormat::Nv12);
+
+    // 3. Push moving video frames + 440 Hz stereo game audio frames and verify continuous flow.
+    let gen_before_motion = bob_slot.generation();
+    let mut sample_idx = 0usize;
+    for frame_num in 2..8u32 {
+        capture_slot.push(synthetic_bgra_frame(width, height, frame_num));
+        // Push one 20 ms stereo PCM frame (960 frames * 2 channels) of 440 Hz sine wave.
+        if let Ok(mut chunk) = audio_prod.write_chunk_uninit(960 * 2) {
+            let (first, second) = chunk.as_mut_slices();
+            for slot in first.iter_mut().chain(second.iter_mut()) {
+                let t = (sample_idx / 2) as f32 / 48_000.0;
+                let val = (TAU * 440.0 * t).sin() * 0.35;
+                slot.write(val);
+                sample_idx += 1;
+            }
+            // SAFETY: Every slot in `first` and `second` was written above.
+            unsafe { chunk.commit_all() };
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+
+    let motion_deadline = Instant::now() + Duration::from_secs(3);
+    while bob_slot.generation() < gen_before_motion + 3 && Instant::now() < motion_deadline {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        bob_slot.generation() >= gen_before_motion + 3,
+        "Bob should continuously decode new frames (got gen {})",
+        bob_slot.generation()
+    );
+
+    // 4. Verify Bob receives and mixes non-silent FLAG_SCREEN_AUDIO Opus datagrams despite Alice's mic mute.
+    let bob_dgram = bob.datagram_transport();
+    let mut mixer = AudioMixer::new(FrameDurationMode::Ms20, JitterBufferConfig::default());
+    let mut screen_audio_packets = 0u32;
+    let audio_deadline = Instant::now() + Duration::from_secs(2);
+    while screen_audio_packets < 3 && Instant::now() < audio_deadline {
+        if let Ok(Ok((hdr, payload))) =
+            timeout(Duration::from_millis(200), bob_dgram.recv_audio_datagram()).await
+            && hdr.track_id == stream_info.audio_track_id
+        {
+            assert_ne!(
+                hdr.flags & AudioPacketHeader::FLAG_SCREEN_AUDIO,
+                0,
+                "screen audio packets must carry FLAG_SCREEN_AUDIO"
+            );
+            mixer.push_packet(hdr, payload).unwrap();
+            screen_audio_packets += 1;
+        }
+    }
+    assert!(
+        screen_audio_packets >= 3,
+        "Bob should receive paired stereo screen audio datagrams"
+    );
+
+    let mut mix_buf = vec![0.0f32; mixer.expected_stereo_pcm_len()];
+    let mut peak_rms = 0.0f32;
+    for _ in 0..5 {
+        mixer.mix_frame(&mut mix_buf).unwrap();
+        let rms = (mix_buf.iter().map(|s| s * s).sum::<f32>() / mix_buf.len() as f32).sqrt();
+        peak_rms = peak_rms.max(rms);
+    }
+    assert!(
+        peak_rms > 0.05,
+        "decoded paired screen audio should contain audible 440 Hz tone (peak RMS {peak_rms:.4})"
+    );
+
+    // 5. Verify live telemetry on both publisher and viewer.
+    let pub_stats = publisher.control().telemetry_snapshot();
+    assert!(pub_stats.frames_sent >= 4);
+    assert!(pub_stats.keyframes_sent >= 2);
+    assert!(pub_stats.audio_packets_sent >= 3);
+
+    let viewer_stats = viewer_mgr.telemetry_snapshot();
+    let bob_track_stats = viewer_stats
+        .get(&stream_info.video_track_id)
+        .expect("viewer telemetry should include watched track");
+    assert!(bob_track_stats.frames_decoded >= 4);
+    assert_eq!(bob_track_stats.width, width);
+    assert_eq!(bob_track_stats.height, height);
+
+    // 6. Clean teardown.
+    viewer_mgr.unwatch_track(stream_info.video_track_id);
+    viewer_mgr.stop();
+    bob.unsubscribe_video(stream_info.video_track_id)
+        .await
+        .unwrap();
+    publisher.stop();
+    alice
+        .stop_video_stream(stream_info.video_track_id)
+        .await
+        .unwrap();
+
+    alice.close().await;
+    bob.close().await;
+    server.shutdown().await;
+}

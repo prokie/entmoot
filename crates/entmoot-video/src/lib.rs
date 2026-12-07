@@ -1,0 +1,436 @@
+//! Hardware-accelerated video encoding, decoding, and codec probing for Entmoot screen sharing
+//! and webcams.
+//!
+//! Exposes codec-agnostic [`VideoEncoder`] and [`VideoDecoder`] traits backed by FFmpeg
+//! `libavcodec` (`NVENC`, `VA-API`, `AMF`, `QuickSync`, plus `libsvtav1` / `libx265` / `libx264` /
+//! `libdav1d` software fallbacks), normalized to tightly packed [`PixelFormat::Nv12`] decoded
+//! frames ready for GPU `wgpu` NV12→sRGB rendering.
+
+pub mod capture;
+pub mod decoder;
+pub mod encoder;
+mod ffi;
+pub mod probe;
+mod swscale;
+
+use std::ffi::c_int;
+
+use bytes::Bytes;
+use entmoot_proto::media::VideoCodecId;
+use thiserror::Error;
+
+pub use capture::{
+    CaptureConfig, CaptureError, CaptureRecv, CaptureSessionInfo, CaptureSourceKind,
+    CaptureStopHandle, CaptureTargetInfo, LatestCaptureSlot, ScreenCaptureStream,
+    list_capture_targets, start_screen_capture,
+};
+pub use decoder::{FfmpegVideoDecoder, VideoDecoder};
+pub use encoder::{FfmpegVideoEncoder, VideoEncoder, VideoEncoderConfig};
+pub use probe::{
+    DecoderBackendKind, EncoderBackendKind, ProbedDecoder, ProbedEncoder, VideoCapabilities,
+    probe_capabilities,
+};
+pub use swscale::Nv12Scaler;
+
+/// Pixel layout of an uncompressed [`VideoFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// Semi-planar 8-bit 4:2:0 (`Y` plane `[w × h]`, interleaved `UV` plane `[w × h/2]`).
+    Nv12,
+    /// Packed 32-bit BGRA (native output of Windows Graphics Capture & PipeWire ScreenCast).
+    Bgra,
+    /// Packed 32-bit RGBA.
+    Rgba,
+    /// Planar 8-bit 4:2:0 (`Y`, `U`, `V` planes).
+    Yuv420p,
+    /// Planar 8-bit 4:4:4 (`Y`, `U`, `V` full-resolution planes for sharp desktop text).
+    Yuv444p,
+}
+
+impl PixelFormat {
+    /// Expected number of memory planes for this format.
+    pub const fn plane_count(self) -> usize {
+        match self {
+            Self::Bgra | Self::Rgba => 1,
+            Self::Nv12 => 2,
+            Self::Yuv420p | Self::Yuv444p => 3,
+        }
+    }
+}
+
+/// Errors produced during video frame validation, codec initialization, encoding, or decoding.
+#[derive(Debug, Error)]
+pub enum VideoError {
+    /// Frame dimensions are out of range or not even for 4:2:0 subsampling.
+    #[error("invalid video dimensions: {width}x{height} (must be even and 16..=7680 x 16..=4320)")]
+    InvalidDimensions {
+        /// Supplied width in pixels.
+        width: u32,
+        /// Supplied height in pixels.
+        height: u32,
+    },
+    /// Invalid encoder or decoder configuration parameter.
+    #[error("invalid video configuration: {0}")]
+    InvalidConfig(&'static str),
+    /// Frame plane count, stride, or buffer length did not match declared geometry & format.
+    #[error("invalid video frame buffer layout: {0}")]
+    InvalidFrameLayout(&'static str),
+    /// No hardware or software encoder could be initialized for the requested codec.
+    #[error("no working video encoder available for {0:?}")]
+    NoEncoderAvailable(VideoCodecId),
+    /// No hardware or software decoder could be initialized for the requested codec.
+    #[error("no working video decoder available for {0:?}")]
+    NoDecoderAvailable(VideoCodecId),
+    /// Native allocation inside FFmpeg returned null.
+    #[error("failed to allocate FFmpeg object: {0}")]
+    Allocation(&'static str),
+    /// Pixel format / color space conversion failed in `libswscale`.
+    #[error("video pixel format conversion failed")]
+    ColorConversionFailed,
+    /// Underlying `libavcodec` / `libavutil` C call returned an error status.
+    #[error("FFmpeg error in {context} ({code}): {message}")]
+    Ffmpeg {
+        /// FFmpeg C call where the error occurred.
+        context: &'static str,
+        /// Negative FFmpeg error code.
+        code: c_int,
+        /// Human-readable error string from `av_strerror`.
+        message: String,
+    },
+}
+
+/// Uncompressed CPU video frame passed into [`VideoEncoder::encode`] or returned from
+/// [`VideoDecoder::decode`].
+#[derive(Debug, Clone)]
+pub struct VideoFrame {
+    /// Frame width in pixels.
+    pub width: u32,
+    /// Frame height in pixels.
+    pub height: u32,
+    /// Pixel layout of [`Self::planes`].
+    pub format: PixelFormat,
+    /// Presentation timestamp in microseconds.
+    pub pts_us: u64,
+    /// Raw pixel planes (`1` for BGRA/RGBA, `2` for NV12, `3` for YUV420P/YUV444P).
+    pub planes: Vec<Vec<u8>>,
+    /// Row stride in bytes for each corresponding plane.
+    pub strides: Vec<usize>,
+}
+
+impl VideoFrame {
+    /// Allocates a tightly packed [`PixelFormat::Nv12`] frame initialized to neutral black
+    /// (`Y = 16`, `UV = 128`).
+    pub fn new_nv12(width: u32, height: u32, pts_us: u64) -> Self {
+        let w = width as usize;
+        let h = height as usize;
+        let y_plane = vec![16u8; w * h];
+        let uv_plane = vec![128u8; w * (h / 2)];
+        Self {
+            width,
+            height,
+            format: PixelFormat::Nv12,
+            pts_us,
+            planes: vec![y_plane, uv_plane],
+            strides: vec![w, w],
+        }
+    }
+
+    /// Allocates a tightly packed [`PixelFormat::Bgra`] frame initialized to opaque black.
+    pub fn new_bgra(width: u32, height: u32, pts_us: u64) -> Self {
+        let w = width as usize;
+        let h = height as usize;
+        let stride = w * 4;
+        Self {
+            width,
+            height,
+            format: PixelFormat::Bgra,
+            pts_us,
+            planes: vec![vec![0u8; stride * h]],
+            strides: vec![stride],
+        }
+    }
+
+    /// Validates that plane counts, strides, and backing buffer sizes cover `width x height`.
+    pub fn validate(&self) -> Result<(), VideoError> {
+        if self.width < 2
+            || self.height < 2
+            || !self.width.is_multiple_of(2)
+            || !self.height.is_multiple_of(2)
+        {
+            return Err(VideoError::InvalidDimensions {
+                width: self.width,
+                height: self.height,
+            });
+        }
+        let expected_planes = self.format.plane_count();
+        if self.planes.len() != expected_planes || self.strides.len() != expected_planes {
+            return Err(VideoError::InvalidFrameLayout(
+                "plane or stride count mismatch",
+            ));
+        }
+
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let req: &[(usize, usize)] = match self.format {
+            PixelFormat::Bgra | PixelFormat::Rgba => &[(w * 4, h)],
+            PixelFormat::Nv12 => &[(w, h), (w, h / 2)],
+            PixelFormat::Yuv420p => &[(w, h), (w / 2, h / 2), (w / 2, h / 2)],
+            PixelFormat::Yuv444p => &[(w, h), (w, h), (w, h)],
+        };
+
+        for (idx, &(min_stride, rows)) in req.iter().enumerate() {
+            let stride = self.strides[idx];
+            if stride < min_stride {
+                return Err(VideoError::InvalidFrameLayout(
+                    "plane stride smaller than row width",
+                ));
+            }
+            if self.planes[idx].len() < stride.saturating_mul(rows) {
+                return Err(VideoError::InvalidFrameLayout(
+                    "plane buffer smaller than stride * rows",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Encoded video access unit emitted by [`VideoEncoder::encode`], ready for zero-copy
+/// transmission over a QUIC GOP stream.
+#[derive(Debug, Clone)]
+pub struct EncodedVideoPacket {
+    /// Raw encoded bitstream bytes (Annex-B H.264/HEVC or AV1 OBU).
+    pub data: Bytes,
+    /// Presentation timestamp in microseconds.
+    pub pts_us: u64,
+    /// True if this access unit is an IDR/keyframe that starts a new GOP stream.
+    pub is_keyframe: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_bgra_frame(width: u32, height: u32, frame_idx: u32) -> VideoFrame {
+        let mut frame = VideoFrame::new_bgra(width, height, u64::from(frame_idx) * 16_666);
+        let stride = frame.strides[0];
+        let shift = (frame_idx * 17) as usize;
+        for y in 0..height as usize {
+            let row = &mut frame.planes[0][y * stride..y * stride + width as usize * 4];
+            for x in 0..width as usize {
+                let b = ((x + shift) % 256) as u8;
+                let g = ((y + shift) % 256) as u8;
+                let r = (((x ^ y) + shift) % 256) as u8;
+                let px = x * 4;
+                row[px] = b;
+                row[px + 1] = g;
+                row[px + 2] = r;
+                row[px + 3] = 255;
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn probe_discovers_working_encoders_and_negotiates_best_shared_codec() {
+        let caps = probe_capabilities();
+        assert!(
+            !caps.encoders.is_empty(),
+            "host FFmpeg should expose at least one working video encoder"
+        );
+        assert!(
+            !caps.decoders.is_empty(),
+            "host FFmpeg should expose at least one working video decoder"
+        );
+
+        // Negotiation respects the lowest common denominator across viewers.
+        let h264_only = [VideoCodecId::H264];
+        let all_codecs = [VideoCodecId::Av1, VideoCodecId::Hevc, VideoCodecId::H264];
+        assert_eq!(
+            caps.best_codec_for_viewers(&[&all_codecs, &h264_only]),
+            VideoCodecId::H264
+        );
+    }
+
+    fn run_roundtrip_check(prefer_hardware: bool) {
+        let mut tested_codecs = 0usize;
+
+        for codec in [VideoCodecId::H264, VideoCodecId::Hevc, VideoCodecId::Av1] {
+            let cfg = VideoEncoderConfig {
+                codec,
+                width: 320,
+                height: 180,
+                fps_num: 60,
+                bitrate_kbps: 2_000,
+                gop_secs: 2,
+                chroma_444: false,
+                prefer_hardware,
+            };
+            let mut enc = match FfmpegVideoEncoder::open(cfg) {
+                Ok(e) => e,
+                Err(VideoError::NoEncoderAvailable(_)) => continue,
+                Err(e) => panic!(
+                    "unexpected error opening encoder for {codec:?} (hw={prefer_hardware}): {e}"
+                ),
+            };
+            let mut dec = match FfmpegVideoDecoder::open(codec, prefer_hardware) {
+                Ok(d) => d,
+                Err(VideoError::NoDecoderAvailable(_)) => continue,
+                Err(e) => panic!(
+                    "unexpected error opening decoder for {codec:?} (hw={prefer_hardware}): {e}"
+                ),
+            };
+            tested_codecs += 1;
+            dec.set_display_dimensions(320, 180);
+
+            assert!(
+                enc.unrecognized_options().is_empty(),
+                "{codec:?} ({}) had unrecognized encoder options: {:?}",
+                enc.backend_label(),
+                enc.unrecognized_options()
+            );
+            assert!(
+                dec.unrecognized_options().is_empty(),
+                "{codec:?} ({}) had unrecognized decoder options: {:?}",
+                dec.backend_label(),
+                dec.unrecognized_options()
+            );
+
+            let mut packets = Vec::new();
+            for i in 0..8 {
+                if i == 5 {
+                    enc.request_keyframe();
+                }
+                let frame = synthetic_bgra_frame(320, 180, i);
+                enc.encode(&frame, &mut packets).unwrap();
+            }
+            let pli_keyframes = packets.iter().filter(|p| p.is_keyframe).count();
+            assert!(
+                pli_keyframes >= 2,
+                "{codec:?} ({}) must honor request_keyframe() PLI immediately (got {pli_keyframes} keyframes in 8 frames)",
+                enc.backend_label()
+            );
+
+            // Runtime bitrate update mid-stream must keep encoding cleanly.
+            enc.set_bitrate_kbps(4_000).unwrap();
+            for i in 8..10 {
+                let frame = synthetic_bgra_frame(320, 180, i);
+                enc.encode(&frame, &mut packets).unwrap();
+            }
+            enc.flush(&mut packets).unwrap();
+
+            assert!(
+                packets.len() >= 8,
+                "{codec:?} ({}) should emit encoded packets (got {})",
+                enc.backend_label(),
+                packets.len()
+            );
+            assert!(
+                packets[0].is_keyframe,
+                "{codec:?} ({}) first emitted packet must be a keyframe",
+                enc.backend_label()
+            );
+            let keyframe_count = packets.iter().filter(|p| p.is_keyframe).count();
+            assert!(
+                keyframe_count >= 2,
+                "{codec:?} ({}) must honor request_keyframe() PLI (got {keyframe_count} keyframes)",
+                enc.backend_label()
+            );
+
+            // Zero-delay decode check: every single encoded packet must produce a decoded NV12
+            // frame immediately inside `decode()` without needing `flush()`.
+            let mut decoded_frames = Vec::new();
+            for (idx, pkt) in packets.iter().enumerate() {
+                let before = decoded_frames.len();
+                dec.decode(&pkt.data, pkt.pts_us, &mut decoded_frames)
+                    .unwrap();
+                assert_eq!(
+                    decoded_frames.len(),
+                    before + 1,
+                    "{codec:?} ({}) packet {idx} must decode with 0-frame lag without flush()",
+                    dec.backend_label()
+                );
+            }
+
+            for df in &decoded_frames {
+                assert_eq!(df.format, PixelFormat::Nv12);
+                assert_eq!(
+                    df.width,
+                    320,
+                    "{codec:?} ({} -> {}) width mismatch",
+                    enc.backend_label(),
+                    dec.backend_label()
+                );
+                assert_eq!(
+                    df.height,
+                    180,
+                    "{codec:?} ({} -> {}) height mismatch",
+                    enc.backend_label(),
+                    dec.backend_label()
+                );
+                df.validate().unwrap();
+                let min_y = *df.planes[0].iter().min().unwrap();
+                let max_y = *df.planes[0].iter().max().unwrap();
+                assert!(
+                    max_y.saturating_sub(min_y) > 40,
+                    "{codec:?} decoded luma should preserve test pattern contrast ({min_y}..{max_y})"
+                );
+            }
+        }
+
+        assert!(
+            tested_codecs > 0,
+            "at least one codec should be available on the test host (hw={prefer_hardware})"
+        );
+    }
+
+    #[test]
+    fn hardware_encode_decode_roundtrip_zero_delay_and_pli() {
+        run_roundtrip_check(true);
+    }
+
+    #[test]
+    fn software_encode_decode_roundtrip_zero_delay_and_pli() {
+        run_roundtrip_check(false);
+    }
+
+    #[test]
+    fn h264_chroma_444_sharp_text_mode_roundtrips_cleanly() {
+        let cfg = VideoEncoderConfig {
+            codec: VideoCodecId::H264,
+            width: 320,
+            height: 180,
+            fps_num: 60,
+            bitrate_kbps: 4_000,
+            gop_secs: 2,
+            chroma_444: true,
+            prefer_hardware: false,
+        };
+        let mut enc = match FfmpegVideoEncoder::open(cfg) {
+            Ok(e) => e,
+            Err(VideoError::NoEncoderAvailable(_)) => return,
+            Err(e) => panic!("unexpected error opening 4:4:4 H.264 encoder: {e}"),
+        };
+        let mut dec = match FfmpegVideoDecoder::open(VideoCodecId::H264, false) {
+            Ok(d) => d,
+            Err(VideoError::NoDecoderAvailable(_)) => return,
+            Err(e) => panic!("unexpected error opening H.264 decoder: {e}"),
+        };
+
+        let mut packets = Vec::new();
+        for i in 0..4 {
+            enc.encode(&synthetic_bgra_frame(320, 180, i), &mut packets)
+                .unwrap();
+        }
+        enc.flush(&mut packets).unwrap();
+        assert!(!packets.is_empty());
+
+        let mut decoded = Vec::new();
+        for pkt in &packets {
+            let before = decoded.len();
+            dec.decode(&pkt.data, pkt.pts_us, &mut decoded).unwrap();
+            assert_eq!(decoded.len(), before + 1);
+        }
+        assert_eq!(decoded[0].format, PixelFormat::Nv12);
+    }
+}

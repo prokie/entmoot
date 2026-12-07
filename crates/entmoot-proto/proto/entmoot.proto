@@ -1,0 +1,423 @@
+syntax = "proto3";
+
+package entmoot.v1;
+
+enum Role {
+  ROLE_MEMBER = 0;
+  ROLE_ADMIN = 1;
+  ROLE_OWNER = 2;
+}
+
+enum ChannelKind {
+  CHANNEL_TEXT = 0;
+  CHANNEL_VOICE = 1;
+}
+
+enum VideoCodec {
+  VIDEO_CODEC_H264 = 0;
+  VIDEO_CODEC_HEVC = 1;
+  VIDEO_CODEC_AV1 = 2;
+}
+
+enum AuthErrorCode {
+  AUTH_ERROR_UNSPECIFIED = 0;
+  AUTH_ERROR_PROTOCOL_MISMATCH = 1;
+  AUTH_ERROR_INVALID_SIGNATURE = 2;
+  AUTH_ERROR_INVITE_REQUIRED = 3;
+  AUTH_ERROR_INVALID_INVITE = 4;
+  AUTH_ERROR_INVITE_EXPIRED = 5;
+  AUTH_ERROR_INVITE_EXHAUSTED = 6;
+  AUTH_ERROR_INVALID_DISPLAY_NAME = 7;
+  AUTH_ERROR_INTERNAL = 8;
+}
+
+message ClientCapabilities {
+  repeated VideoCodec supported_video_decoders = 1;
+  repeated VideoCodec supported_video_encoders = 2;
+  uint32 max_audio_bitrate_kbps = 3;
+}
+
+// --- Handshake messages (exchanged sequentially on the control stream before RPCs) ---
+
+message ClientHello {
+  uint32 protocol_version = 1;
+  ClientCapabilities capabilities = 2;
+}
+
+message ServerChallenge {
+  uint32 protocol_version = 1;
+  string server_name = 2;
+  // 32 cryptographically random bytes; client signs
+  // ("entmoot-auth-v1:" || nonce || server_cert_sha256) with Ed25519.
+  bytes nonce = 3;
+}
+
+message ClientAuth {
+  // Raw 32-byte Ed25519 verifying key.
+  bytes public_key = 1;
+  // Raw 64-byte Ed25519 signature over the domain-separated challenge.
+  bytes signature = 2;
+  // Desired display name (used on initial registration; optional update if non-empty).
+  string display_name = 3;
+  // Required when registering a new public key; omitted for returning users.
+  optional string invite_code = 4;
+}
+
+message UserInfo {
+  string id = 1;
+  bytes public_key = 2;
+  string display_name = 3;
+  Role role = 4;
+  bool online = 5;
+}
+
+message ChannelInfo {
+  string id = 1;
+  string name = 2;
+  ChannelKind kind = 3;
+  int32 position = 4;
+  uint32 bitrate_cap_kbps = 5;
+}
+
+message ReadStateInfo {
+  string channel_id = 1;
+  string last_read_message_id = 2;
+}
+
+message AuthSuccess {
+  UserInfo self_user = 1;
+  string server_name = 2;
+  repeated ChannelInfo channels = 3;
+  repeated UserInfo users = 4;
+  repeated ReadStateInfo read_states = 5;
+}
+
+message AuthError {
+  AuthErrorCode code = 1;
+  string message = 2;
+}
+
+message ServerAuthResponse {
+  oneof result {
+    AuthSuccess ok = 1;
+    AuthError err = 2;
+  }
+}
+
+// --- Post-auth control messages ---
+
+message Ping {
+  uint64 client_time_us = 1;
+}
+
+message Pong {
+  uint64 client_time_us = 1;
+  uint64 server_time_us = 2;
+}
+
+message ListChannelsRequest {}
+
+message ListChannelsResponse {
+  repeated ChannelInfo channels = 1;
+}
+
+message CreateChannelRequest {
+  string name = 1;
+  ChannelKind kind = 2;
+  uint32 bitrate_cap_kbps = 3;
+}
+
+message CreateChannelResponse {
+  ChannelInfo channel = 1;
+}
+
+message ListUsersRequest {}
+
+message ListUsersResponse {
+  repeated UserInfo users = 1;
+}
+
+message CreateInviteRequest {
+  Role role = 1;
+  // 0 means unlimited uses.
+  uint32 max_uses = 2;
+  // 0 means no expiration.
+  uint64 expires_in_secs = 3;
+}
+
+message CreateInviteResponse {
+  string code = 1;
+  Role role = 2;
+  uint32 max_uses = 3;
+  optional int64 expires_at_ms = 4;
+  // The server's configured public host and its port, for invites shared outside the network
+  // the inviter connected from. Empty / 0 from servers that predate these fields.
+  string public_host = 5;
+  uint32 public_port = 6;
+}
+
+message ErrorResponse {
+  string code = 1;
+  string message = 2;
+}
+
+message RequestKeyframe {
+  uint32 track_id = 1;
+}
+
+message VoiceParticipant {
+  string user_id = 1;
+  string display_name = 2;
+  // SFU-assigned track identifier; validated on every incoming audio datagram.
+  uint32 voice_track_id = 3;
+  bool self_muted = 4;
+  bool self_deafened = 5;
+}
+
+message JoinVoiceRequest {
+  string channel_id = 1;
+  bool self_muted = 2;
+  bool self_deafened = 3;
+}
+
+message JoinVoiceResponse {
+  string channel_id = 1;
+  uint32 assigned_voice_track_id = 2;
+  repeated VoiceParticipant participants = 3;
+  repeated VideoStreamInfo active_streams = 4;
+}
+
+message LeaveVoiceRequest {}
+
+message LeaveVoiceResponse {}
+
+message SetVoiceStateRequest {
+  bool self_muted = 1;
+  bool self_deafened = 2;
+}
+
+message SetVoiceStateResponse {}
+
+enum VideoStreamKind {
+  VIDEO_STREAM_SCREEN = 0;
+  VIDEO_STREAM_WEBCAM = 1;
+}
+
+message VideoStreamInfo {
+  string owner_user_id = 1;
+  string owner_display_name = 2;
+  uint32 video_track_id = 3;
+  // SFU-assigned screen/game audio track ID, or 0 if no audio is attached.
+  uint32 audio_track_id = 4;
+  VideoStreamKind kind = 5;
+  VideoCodec codec = 6;
+  uint32 width = 7;
+  uint32 height = 8;
+  uint32 fps_num = 9;
+  bool chroma_444 = 10;
+}
+
+message StartVideoStreamRequest {
+  VideoStreamKind kind = 1;
+  VideoCodec codec = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  uint32 fps_num = 5;
+  bool chroma_444 = 6;
+  bool with_audio = 7;
+}
+
+message StartVideoStreamResponse {
+  VideoStreamInfo stream = 1;
+}
+
+message StopVideoStreamRequest {
+  uint32 video_track_id = 1;
+}
+
+message StopVideoStreamResponse {}
+
+message SubscribeVideoRequest {
+  uint32 video_track_id = 1;
+  bool include_audio = 2;
+}
+
+message SubscribeVideoResponse {
+  VideoStreamInfo stream = 1;
+}
+
+message UnsubscribeVideoRequest {
+  uint32 video_track_id = 1;
+}
+
+message UnsubscribeVideoResponse {}
+
+message VoiceRoomEvent {
+  string channel_id = 1;
+  oneof event {
+    VoiceParticipant joined = 2;
+    string left_user_id = 3;
+    VoiceParticipant state_updated = 4;
+    VideoStreamInfo stream_started = 5;
+    uint32 stream_stopped_track_id = 6;
+    uint32 keyframe_requested_track_id = 7;
+  }
+}
+
+// --- Persistent text chat messages & live events ---
+
+message AttachmentInfo {
+  string id = 1;
+  string blob_hash = 2;
+  string filename = 3;
+  string mime_type = 4;
+  uint64 size_bytes = 5;
+  optional uint32 width = 6;
+  optional uint32 height = 7;
+  optional string thumb_hash = 8;
+}
+
+message ReactionSummary {
+  string emoji = 1;
+  repeated string user_ids = 2;
+}
+
+message ChatMessage {
+  string id = 1;
+  string channel_id = 2;
+  string author_id = 3;
+  string author_name = 4;
+  string content = 5;
+  optional string reply_to_id = 6;
+  int64 created_at_ms = 7;
+  optional int64 edited_at_ms = 8;
+  repeated AttachmentInfo attachments = 9;
+  repeated ReactionSummary reactions = 10;
+}
+
+message SendMessageRequest {
+  string channel_id = 1;
+  string content = 2;
+  optional string reply_to_id = 3;
+}
+
+message SendMessageResponse {
+  ChatMessage message = 1;
+}
+
+message ListMessagesRequest {
+  string channel_id = 1;
+  optional string before_message_id = 2;
+  uint32 limit = 3;
+}
+
+message ListMessagesResponse {
+  repeated ChatMessage messages = 1;
+  bool has_more = 2;
+}
+
+message EditMessageRequest {
+  string message_id = 1;
+  string content = 2;
+}
+
+message EditMessageResponse {
+  ChatMessage message = 1;
+}
+
+message DeleteMessageRequest {
+  string message_id = 1;
+}
+
+message DeleteMessageResponse {}
+
+message ToggleReactionRequest {
+  string message_id = 1;
+  string emoji = 2;
+}
+
+message ToggleReactionResponse {
+  string message_id = 1;
+  string channel_id = 2;
+  repeated ReactionSummary reactions = 3;
+}
+
+message MarkReadRequest {
+  string channel_id = 1;
+  string last_read_message_id = 2;
+}
+
+message MarkReadResponse {}
+
+message MessageDeleted {
+  string message_id = 1;
+  string channel_id = 2;
+}
+
+message ReactionsUpdated {
+  string message_id = 1;
+  string channel_id = 2;
+  repeated ReactionSummary reactions = 3;
+}
+
+message ChatEvent {
+  oneof event {
+    ChatMessage message_created = 1;
+    ChatMessage message_edited = 2;
+    MessageDeleted message_deleted = 3;
+    ReactionsUpdated reactions_updated = 4;
+  }
+}
+
+message ClientEnvelope {
+  uint64 request_id = 1;
+  oneof payload {
+    Ping ping = 2;
+    ListChannelsRequest list_channels = 3;
+    CreateChannelRequest create_channel = 4;
+    ListUsersRequest list_users = 5;
+    CreateInviteRequest create_invite = 6;
+    RequestKeyframe request_keyframe = 7;
+    JoinVoiceRequest join_voice = 8;
+    LeaveVoiceRequest leave_voice = 9;
+    SetVoiceStateRequest set_voice_state = 10;
+    SendMessageRequest send_message = 11;
+    ListMessagesRequest list_messages = 12;
+    EditMessageRequest edit_message = 13;
+    DeleteMessageRequest delete_message = 14;
+    ToggleReactionRequest toggle_reaction = 15;
+    MarkReadRequest mark_read = 16;
+    StartVideoStreamRequest start_video_stream = 17;
+    StopVideoStreamRequest stop_video_stream = 18;
+    SubscribeVideoRequest subscribe_video = 19;
+    UnsubscribeVideoRequest unsubscribe_video = 20;
+  }
+}
+
+message ServerEnvelope {
+  // 0 indicates an asynchronous server-pushed event rather than an RPC reply.
+  uint64 reply_to = 1;
+  oneof payload {
+    Pong pong = 2;
+    ErrorResponse error = 3;
+    ListChannelsResponse list_channels = 4;
+    CreateChannelResponse create_channel = 5;
+    ListUsersResponse list_users = 6;
+    CreateInviteResponse create_invite = 7;
+    JoinVoiceResponse join_voice = 8;
+    LeaveVoiceResponse leave_voice = 9;
+    SetVoiceStateResponse set_voice_state = 10;
+    VoiceRoomEvent voice_event = 11;
+    SendMessageResponse send_message = 12;
+    ListMessagesResponse list_messages = 13;
+    EditMessageResponse edit_message = 14;
+    DeleteMessageResponse delete_message = 15;
+    ToggleReactionResponse toggle_reaction = 16;
+    MarkReadResponse mark_read = 17;
+    ChatEvent chat_event = 18;
+    StartVideoStreamResponse start_video_stream = 19;
+    StopVideoStreamResponse stop_video_stream = 20;
+    SubscribeVideoResponse subscribe_video = 21;
+    UnsubscribeVideoResponse unsubscribe_video = 22;
+  }
+}

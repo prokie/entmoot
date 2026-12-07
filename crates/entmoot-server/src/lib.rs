@@ -1,0 +1,141 @@
+pub mod config;
+pub mod db;
+pub mod session;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
+
+use entmoot_net::tls::load_or_generate_self_signed;
+use entmoot_net::transport::bind_server_endpoint;
+use entmoot_proto::invite::{CertFingerprint, InviteUri};
+use entmoot_sfu::SfuRegistry;
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
+use tracing::{info, warn};
+
+use crate::config::ServerConfig;
+use crate::db::Database;
+use crate::session::{OnlineRoster, ServerState, handle_connection};
+
+pub struct RunningServer {
+    local_addr: SocketAddr,
+    fingerprint: CertFingerprint,
+    bootstrap_invite_uri: Option<InviteUri>,
+    db: Database,
+    endpoint: quinn::Endpoint,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: JoinHandle<()>,
+}
+
+impl RunningServer {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn fingerprint(&self) -> CertFingerprint {
+        self.fingerprint
+    }
+
+    pub fn bootstrap_invite_uri(&self) -> Option<&InviteUri> {
+        self.bootstrap_invite_uri.as_ref()
+    }
+
+    pub fn db(&self) -> &Database {
+        &self.db
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        self.endpoint.close(0u32.into(), b"server shutdown");
+        let _ = self.accept_task.await;
+    }
+}
+
+/// Initializes storage, TLS material, default channels, and starts accepting QUIC connections.
+pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
+    std::fs::create_dir_all(config.blobs_dir())?;
+
+    let mut sans = config.extra_tls_sans.clone();
+    if !sans.contains(&config.public_host) {
+        sans.push(config.public_host.clone());
+    }
+    let tls = load_or_generate_self_signed(&config.cert_path(), &config.key_path(), &sans)?;
+    let fingerprint = tls.fingerprint;
+
+    let db = Database::open(&config.db_path()).await?;
+    let bootstrap_invite = db.ensure_defaults().await?;
+
+    let endpoint = bind_server_endpoint(config.bind_addr, &tls)?;
+    let local_addr = endpoint.local_addr()?;
+
+    let bootstrap_invite_uri = bootstrap_invite.map(|inv| {
+        InviteUri::new(
+            config.public_host.clone(),
+            local_addr.port(),
+            Some(fingerprint),
+            Some(inv.code),
+        )
+    });
+
+    info!(
+        %local_addr,
+        server_name = %config.server_name,
+        fingerprint = %fingerprint.to_colon_hex(),
+        "entmoot-server listening"
+    );
+    if let Some(uri) = &bootstrap_invite_uri {
+        info!(invite_uri = %uri, "bootstrap owner invite ready");
+    }
+
+    let (chat_tx, _) = broadcast::channel(512);
+    let auth_timeout = Duration::from_millis(config.auth_timeout_ms.max(100));
+    let state = Arc::new(ServerState {
+        server_name: config.server_name,
+        fingerprint,
+        db: db.clone(),
+        roster: OnlineRoster::default(),
+        sfu: SfuRegistry::new(),
+        chat_tx,
+        next_connection_id: AtomicU64::new(1),
+        auth_timeout,
+        public_host: config.public_host,
+        public_port: local_addr.port(),
+    });
+
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let accept_endpoint = endpoint.clone();
+
+    let accept_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    break;
+                }
+                incoming = accept_endpoint.accept() => {
+                    let Some(incoming) = incoming else {
+                        break;
+                    };
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        match incoming.await {
+                            Ok(conn) => handle_connection(conn, state).await,
+                            Err(e) => warn!(error = %e, "QUIC handshake failed"),
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(RunningServer {
+        local_addr,
+        fingerprint,
+        bootstrap_invite_uri,
+        db,
+        endpoint,
+        shutdown_tx,
+        accept_task,
+    })
+}

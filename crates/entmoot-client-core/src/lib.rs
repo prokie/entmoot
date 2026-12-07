@@ -1,0 +1,32 @@
+//! Headless Entmoot client engine.
+//!
+//! Owns Ed25519 client identity management, persistent server profiles, TOFU-pinned QUIC
+//! connections, authenticated control-stream RPCs, global Push-to-Talk hotkeys, and the
+//! full-duplex voice-call engine, completely decoupled from any UI framework.
+
+pub mod client;
+pub mod identity;
+pub mod ptt;
+pub mod runtime;
+pub mod storage;
+pub mod video;
+pub mod voice;
+
+pub use client::{
+    ClientError, ClientSession, PathTelemetry, PendingGopStream, ServerEvent, VideoGopReceiver,
+    VideoGopSender, VideoStreamTransport, VoiceDatagramTransport,
+};
+pub use identity::{ClientIdentity, IdentityError};
+pub use ptt::{GlobalPttListener, PttKey, PttStatus};
+pub use runtime::{ClientCommand, ClientUpdate, run_client_actor};
+pub use storage::{ClientConfig, ClientProfileStore, SavedInputMode, SavedServer, StorageError};
+pub use video::{
+    AttachedStreamAudio, DecodedVideoFrame, ScreenShareConfig, VideoEngineError, VideoFrameSlot,
+    VideoPublishControl, VideoPublishEngine, VideoPublishStartParams, VideoPublishTelemetry,
+    VideoTelemetrySnapshot, VideoViewerManager, VideoViewerTelemetry, capabilities_to_proto,
+    compute_encode_dimensions, proto_codec_from_video, video_codec_from_proto,
+};
+pub use voice::{
+    RemoteTrackTelemetry, VoiceCallEngine, VoiceControlHandle, VoiceEngineConfig, VoiceEngineError,
+    VoiceTelemetrySnapshot,
+};

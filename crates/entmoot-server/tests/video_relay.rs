@@ -1,0 +1,397 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+use entmoot_client_core::{ClientError, ClientIdentity, ClientSession, ServerEvent};
+use entmoot_proto::invite::InviteUri;
+use entmoot_proto::media::{
+    AudioCodecId, AudioPacketHeader, VideoCodecId, VideoFrameHeader, VideoGopHeader,
+};
+use entmoot_proto::wire::{
+    ChannelKind, ClientCapabilities, Role, StartVideoStreamRequest, VideoCodec, VideoStreamKind,
+    VoiceRoomEvent, voice_room_event,
+};
+use entmoot_server::config::ServerConfig;
+use tempfile::tempdir;
+use tokio::time::timeout;
+
+async fn recv_voice_event(session: &mut ClientSession) -> VoiceRoomEvent {
+    match timeout(Duration::from_secs(2), session.next_event())
+        .await
+        .expect("timed out waiting for voice room event")
+        .expect("event stream closed unexpectedly")
+    {
+        ServerEvent::VoiceRoom(ev) => ev,
+        other => panic!("expected ServerEvent::VoiceRoom, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn zero_decode_quic_gop_video_opt_in_pli_screen_audio_and_stale_gop_reset() {
+    let dir = tempdir().unwrap();
+    let cfg = ServerConfig {
+        server_name: "VideoRelay".to_string(),
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        public_host: "127.0.0.1".to_string(),
+        data_dir: dir.path().to_path_buf(),
+        ..ServerConfig::default()
+    };
+
+    let server = entmoot_server::start(cfg).await.unwrap();
+    let port = server.local_addr().port();
+    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
+
+    let alice_id = ClientIdentity::generate();
+    let bob_id = ClientIdentity::generate();
+    let carol_id = ClientIdentity::generate();
+
+    let mut alice = ClientSession::connect(
+        &owner_uri,
+        &alice_id,
+        "Alice",
+        ClientCapabilities::default(),
+    )
+    .await
+    .unwrap();
+    let inv = alice.create_invite(Role::Member, 2, 0).await.unwrap();
+    let member_uri = InviteUri::new(
+        "127.0.0.1",
+        port,
+        Some(server.fingerprint()),
+        Some(inv.code),
+    );
+    let mut bob =
+        ClientSession::connect(&member_uri, &bob_id, "Bob", ClientCapabilities::default())
+            .await
+            .unwrap();
+    let mut carol = ClientSession::connect(
+        &member_uri,
+        &carol_id,
+        "Carol",
+        ClientCapabilities::default(),
+    )
+    .await
+    .unwrap();
+
+    let voice_channel = alice
+        .list_channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
+        .unwrap();
+
+    // Alice (mic-muted) and Bob join voice first.
+    let _ = alice
+        .join_voice(&voice_channel.id, true, false)
+        .await
+        .unwrap();
+    let _ = bob
+        .join_voice(&voice_channel.id, false, false)
+        .await
+        .unwrap();
+    let _ = recv_voice_event(&mut alice).await; // Bob joined
+
+    // 1. Alice starts a 1440p60 AV1 4:4:4 screen share with paired stereo game audio.
+    let stream = alice
+        .start_video_stream(StartVideoStreamRequest {
+            kind: VideoStreamKind::VideoStreamScreen as i32,
+            codec: VideoCodec::Av1 as i32,
+            width: 2560,
+            height: 1440,
+            fps_num: 60,
+            chroma_444: true,
+            with_audio: true,
+        })
+        .await
+        .unwrap();
+    assert_ne!(stream.video_track_id, 0);
+    assert_ne!(stream.audio_track_id, 0);
+
+    let bob_ev = recv_voice_event(&mut bob).await;
+    assert!(matches!(
+        bob_ev.event,
+        Some(voice_room_event::Event::StreamStarted(ref s))
+            if s.video_track_id == stream.video_track_id && s.audio_track_id == stream.audio_track_id
+    ));
+
+    // Carol joins AFTER the stream started and sees it in JoinVoiceResponse::active_streams.
+    let carol_join = carol
+        .join_voice(&voice_channel.id, false, false)
+        .await
+        .unwrap();
+    assert_eq!(carol_join.active_streams.len(), 1);
+    assert_eq!(
+        carol_join.active_streams[0].video_track_id,
+        stream.video_track_id
+    );
+    let _ = recv_voice_event(&mut alice).await; // Carol joined
+    let _ = recv_voice_event(&mut bob).await; // Carol joined
+
+    let alice_video = alice.video_transport();
+    let bob_video = bob.video_transport();
+    let carol_video = carol.video_transport();
+
+    // 2. Opt-in viewing: GOP 0 sent before any subscriber arrives is NOT forwarded to Bob or Carol.
+    let base_gop = VideoGopHeader {
+        codec: VideoCodecId::Av1,
+        layer_id: 0,
+        flags: VideoGopHeader::FLAG_SCREEN_SHARE | VideoGopHeader::FLAG_CHROMA_444,
+        track_id: stream.video_track_id,
+        gop_id: 0,
+        width: 2560,
+        height: 1440,
+        fps_num: 60,
+    };
+    let mut gop0 = alice_video.open_gop_stream(base_gop).await.unwrap();
+    let unsub_payload = vec![0xAAu8; 4096];
+    gop0.send_frame(
+        VideoFrameHeader {
+            frame_idx: 0,
+            flags: VideoFrameHeader::FLAG_KEYFRAME,
+            pts_us: 0,
+            payload_len: unsub_payload.len() as u32,
+        },
+        &unsub_payload,
+    )
+    .await
+    .unwrap();
+    gop0.finish();
+
+    assert!(
+        timeout(Duration::from_millis(80), bob_video.accept_gop_stream())
+            .await
+            .is_err(),
+        "unsubscribed viewer Bob must not receive video streams"
+    );
+
+    // 3. Bob subscribes WITH audio -> Alice immediately receives automatic PLI keyframe request.
+    let sub_info = bob
+        .subscribe_video(stream.video_track_id, true)
+        .await
+        .unwrap();
+    assert_eq!(sub_info.video_track_id, stream.video_track_id);
+
+    let pli_ev = recv_voice_event(&mut alice).await;
+    assert!(matches!(
+        pli_ev.event,
+        Some(voice_room_event::Event::KeyframeRequestedTrackId(tid))
+            if tid == stream.video_track_id
+    ));
+
+    // 4. Alice sends GOP 1 (128 KiB IDR keyframe + 32 KiB P-frame); Bob receives exact bytes.
+    let gop1_hdr = VideoGopHeader {
+        gop_id: 1,
+        ..base_gop
+    };
+    let mut gop1_tx = alice_video.open_gop_stream(gop1_hdr).await.unwrap();
+    let idr_payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+    let p_payload: Vec<u8> = (0..(32 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+
+    let idr_hdr = VideoFrameHeader {
+        frame_idx: 0,
+        flags: VideoFrameHeader::FLAG_KEYFRAME,
+        pts_us: 16_666,
+        payload_len: idr_payload.len() as u32,
+    };
+    let p_hdr = VideoFrameHeader {
+        frame_idx: 1,
+        flags: 0,
+        pts_us: 33_333,
+        payload_len: p_payload.len() as u32,
+    };
+    gop1_tx.send_frame(idr_hdr, &idr_payload).await.unwrap();
+    gop1_tx.send_frame(p_hdr, &p_payload).await.unwrap();
+    gop1_tx.finish();
+
+    let mut gop1_rx = timeout(Duration::from_secs(2), bob_video.accept_gop_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(gop1_rx.header(), gop1_hdr);
+
+    let (rx_idr_hdr, rx_idr_bytes) = timeout(Duration::from_secs(2), gop1_rx.recv_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx_idr_hdr, idr_hdr);
+    assert_eq!(rx_idr_bytes.as_ref(), idr_payload.as_slice());
+
+    let (rx_p_hdr, rx_p_bytes) = timeout(Duration::from_secs(2), gop1_rx.recv_frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx_p_hdr, p_hdr);
+    assert_eq!(rx_p_bytes.as_ref(), p_payload.as_slice());
+
+    assert!(
+        timeout(Duration::from_secs(2), gop1_rx.recv_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none(),
+        "completed GOP stream must end with clean EOF"
+    );
+
+    // Carol (not subscribed) still received no video stream.
+    assert!(
+        timeout(Duration::from_millis(60), carol_video.accept_gop_stream())
+            .await
+            .is_err()
+    );
+
+    // 5. Paired screen/game audio forwards ONLY to subscribed Bob (even while Alice's mic is muted).
+    let game_hdr = AudioPacketHeader {
+        flags: AudioPacketHeader::FLAG_STEREO | AudioPacketHeader::FLAG_SCREEN_AUDIO,
+        codec: AudioCodecId::Opus,
+        track_id: stream.audio_track_id,
+        seq: 1,
+        timestamp_us: 20_000,
+    };
+    alice
+        .send_audio_datagram(game_hdr, b"stereo-game-opus-256k")
+        .unwrap();
+
+    let (rx_audio_hdr, rx_audio_body) = timeout(Duration::from_secs(2), bob.recv_audio_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rx_audio_hdr, game_hdr);
+    assert_eq!(rx_audio_body.as_ref(), b"stereo-game-opus-256k");
+    assert!(
+        timeout(Duration::from_millis(60), carol.recv_audio_datagram())
+            .await
+            .is_err(),
+        "unsubscribed Carol must not receive paired screen audio"
+    );
+
+    // 6. Stale GOP cancellation: opening GOP 3 while GOP 2 is still unfinished resets GOP 2.
+    let gop2_hdr = VideoGopHeader {
+        gop_id: 2,
+        ..base_gop
+    };
+    let mut gop2_tx = alice_video.open_gop_stream(gop2_hdr).await.unwrap();
+    gop2_tx
+        .send_frame(
+            VideoFrameHeader {
+                frame_idx: 0,
+                flags: VideoFrameHeader::FLAG_KEYFRAME,
+                pts_us: 50_000,
+                payload_len: 4,
+            },
+            b"gop2",
+        )
+        .await
+        .unwrap();
+
+    let mut gop2_rx = timeout(Duration::from_secs(2), bob_video.accept_gop_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(gop2_rx.header().gop_id, 2);
+    let _ = gop2_rx.recv_frame().await.unwrap().unwrap();
+
+    // Now Alice opens GOP 3 BEFORE finishing GOP 2.
+    let gop3_hdr = VideoGopHeader {
+        gop_id: 3,
+        ..base_gop
+    };
+    let mut gop3_tx = alice_video.open_gop_stream(gop3_hdr).await.unwrap();
+    gop3_tx
+        .send_frame(
+            VideoFrameHeader {
+                frame_idx: 0,
+                flags: VideoFrameHeader::FLAG_KEYFRAME,
+                pts_us: 66_666,
+                payload_len: 4,
+            },
+            b"gop3",
+        )
+        .await
+        .unwrap();
+    gop3_tx.finish();
+
+    let mut gop3_rx = timeout(Duration::from_secs(2), bob_video.accept_gop_stream())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(gop3_rx.header().gop_id, 3);
+    let (_, gop3_bytes) = gop3_rx.recv_frame().await.unwrap().unwrap();
+    assert_eq!(gop3_bytes.as_ref(), b"gop3");
+
+    // Stale GOP 2 stream must be reset by the SFU egress task.
+    let stale_res = timeout(Duration::from_secs(2), gop2_rx.recv_frame())
+        .await
+        .expect("stale GOP stream should be reset promptly");
+    assert!(
+        matches!(stale_res, Err(ClientError::StreamRead(_))),
+        "expected StreamRead reset error on superseded GOP 2, got {stale_res:?}"
+    );
+    drop(gop2_tx);
+
+    // 7. Authorization & PLI checks:
+    //    - Bob cannot stop Alice's video stream.
+    let forbidden = bob
+        .stop_video_stream(stream.video_track_id)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        forbidden,
+        ClientError::ServerRejected { ref code, .. } if code == "FORBIDDEN"
+    ));
+
+    //    - Carol spoofing Alice's track_id on a GOP uni-stream is rejected by SFU.
+    let mut spoof_tx = carol_video
+        .open_gop_stream(VideoGopHeader {
+            gop_id: 99,
+            ..base_gop
+        })
+        .await
+        .unwrap();
+    let _ = spoof_tx
+        .send_frame(
+            VideoFrameHeader {
+                frame_idx: 0,
+                flags: VideoFrameHeader::FLAG_KEYFRAME,
+                pts_us: 0,
+                payload_len: 5,
+            },
+            b"spoof",
+        )
+        .await;
+    spoof_tx.finish();
+    assert!(
+        timeout(Duration::from_millis(80), bob_video.accept_gop_stream())
+            .await
+            .is_err(),
+        "spoofed GOP stream from non-owner Carol must be rejected"
+    );
+
+    //    - Manual PLI from subscribed Bob after cooldown reaches Alice.
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    bob.request_keyframe(stream.video_track_id).await.unwrap();
+    let manual_pli = recv_voice_event(&mut alice).await;
+    assert!(matches!(
+        manual_pli.event,
+        Some(voice_room_event::Event::KeyframeRequestedTrackId(tid))
+            if tid == stream.video_track_id
+    ));
+
+    // 8. Alice stops her stream -> Bob receives StreamStoppedTrackId.
+    alice
+        .stop_video_stream(stream.video_track_id)
+        .await
+        .unwrap();
+    let stop_ev = recv_voice_event(&mut bob).await;
+    assert!(matches!(
+        stop_ev.event,
+        Some(voice_room_event::Event::StreamStoppedTrackId(tid))
+            if tid == stream.video_track_id
+    ));
+
+    alice.close().await;
+    bob.close().await;
+    carol.close().await;
+    server.shutdown().await;
+}

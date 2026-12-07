@@ -1,0 +1,6 @@
+server_name = "Entmoot"
+bind_addr = "0.0.0.0:4433"
+public_host = "127.0.0.1"
+data_dir = "./data"
+max_egress_mbps = 900
+extra_tls_sans = []

@@ -1,0 +1,282 @@
+//! Dark-slate visual palette and widget styling helpers for the Entmoot desktop client.
+
+use iced::widget::{button, container};
+use iced::{Background, Border, Color, Theme};
+
+pub const BG_RAIL: Color = Color::from_rgb(0.08, 0.09, 0.11);
+pub const BG_SIDEBAR: Color = Color::from_rgb(0.11, 0.12, 0.15);
+pub const BG_STAGE: Color = Color::from_rgb(0.14, 0.15, 0.19);
+pub const BG_CARD: Color = Color::from_rgb(0.18, 0.20, 0.25);
+pub const BG_VOICE_BAR: Color = Color::from_rgb(0.09, 0.10, 0.13);
+
+pub const BORDER_SUBTLE: Color = Color::from_rgb(0.24, 0.27, 0.33);
+pub const ACCENT: Color = Color::from_rgb(0.35, 0.56, 0.96);
+pub const SPEAKING_GREEN: Color = Color::from_rgb(0.22, 0.84, 0.49);
+pub const DANGER_RED: Color = Color::from_rgb(0.88, 0.30, 0.32);
+pub const WARN_AMBER: Color = Color::from_rgb(0.95, 0.72, 0.25);
+
+pub const TEXT_PRIMARY: Color = Color::from_rgb(0.93, 0.95, 0.98);
+pub const TEXT_MUTED: Color = Color::from_rgb(0.60, 0.64, 0.72);
+
+pub fn rail_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_RAIL)),
+        ..container::Style::default()
+    }
+}
+
+pub fn sidebar_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_SIDEBAR)),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn stage_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_STAGE)),
+        ..container::Style::default()
+    }
+}
+
+pub fn voice_bar_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_VOICE_BAR)),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn card_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_CARD)),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn participant_card_style(speaking: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(BG_CARD)),
+        border: Border {
+            color: if speaking {
+                SPEAKING_GREEN
+            } else {
+                BORDER_SUBTLE
+            },
+            width: if speaking { 2.5 } else { 1.0 },
+            radius: 12.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn error_banner_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.32, 0.12, 0.14))),
+        border: Border {
+            color: DANGER_RED,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn speaking_dot_style(speaking: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(if speaking {
+            SPEAKING_GREEN
+        } else {
+            BORDER_SUBTLE
+        })),
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn server_pill_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let base_bg = if active {
+            ACCENT
+        } else {
+            match status {
+                button::Status::Hovered => Color::from_rgb(0.24, 0.27, 0.34),
+                _ => BG_CARD,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(base_bg)),
+            text_color: TEXT_PRIMARY,
+            border: Border {
+                color: if active { ACCENT } else { BORDER_SUBTLE },
+                width: 1.0,
+                radius: 12.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+pub fn channel_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let bg = if active {
+            Color::from_rgb(0.22, 0.26, 0.34)
+        } else {
+            match status {
+                button::Status::Hovered => Color::from_rgb(0.16, 0.18, 0.23),
+                _ => Color::TRANSPARENT,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if active { TEXT_PRIMARY } else { TEXT_MUTED },
+            border: Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+pub fn toggle_button(
+    active_danger: bool,
+    active_good: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let bg = if active_danger {
+            DANGER_RED
+        } else if active_good {
+            Color::from_rgb(0.18, 0.52, 0.34)
+        } else {
+            match status {
+                button::Status::Hovered => Color::from_rgb(0.25, 0.28, 0.35),
+                _ => BG_CARD,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: TEXT_PRIMARY,
+            border: Border {
+                color: BORDER_SUBTLE,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+pub fn chat_header_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_SIDEBAR)),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn message_card_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.16, 0.18, 0.22))),
+        border: Border {
+            color: Color::from_rgb(0.21, 0.24, 0.30),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn reply_banner_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.15, 0.19, 0.27))),
+        border: Border {
+            color: ACCENT,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn unread_badge_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(ACCENT)),
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+pub fn reaction_pill_button(reacted: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let bg = if reacted {
+            Color::from_rgb(0.18, 0.27, 0.44)
+        } else {
+            match status {
+                button::Status::Hovered => Color::from_rgb(0.24, 0.27, 0.34),
+                _ => BG_CARD,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: TEXT_PRIMARY,
+            border: Border {
+                color: if reacted { ACCENT } else { BORDER_SUBTLE },
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+pub fn subtle_action_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => Color::from_rgb(0.24, 0.27, 0.34),
+        _ => Color::TRANSPARENT,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: match status {
+            button::Status::Hovered => TEXT_PRIMARY,
+            _ => TEXT_MUTED,
+        },
+        border: Border {
+            radius: 4.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+/// Black backdrop behind a video tile, visible in the letterbox bars.
+pub fn video_tile_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::BLACK)),
+        ..container::Style::default()
+    }
+}

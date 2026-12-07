@@ -1,0 +1,1902 @@
+//! Async headless client actor coordinating QUIC sessions, live voice calls, local mic tests,
+//! global Push-to-Talk hotkeys, and profile storage.
+//!
+//! Designed so any frontend (`entmoot-app` Iced GUI, CLI, or TUI) communicates exclusively via
+//! [`ClientCommand`] and [`ClientUpdate`] channels without owning networking or audio internals.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use entmoot_audio::{
+    AudioAppSource, AudioBackend, AudioDeviceInfo, AudioProfile, FrameDurationMode, InputMode,
+    LocalMicTest, MicTestSnapshot, StreamConfig, VoiceDspConfig, default_backend,
+};
+use entmoot_proto::invite::{CertFingerprint, InviteUri};
+use entmoot_proto::wire::{
+    ChannelInfo, ChannelKind, ChatEvent, ChatMessage, ReadStateInfo, Role, StartVideoStreamRequest,
+    UserInfo, VideoStreamInfo, VideoStreamKind, VoiceParticipant, voice_room_event,
+};
+use entmoot_video::{
+    CaptureConfig, CaptureError, CaptureTargetInfo, FfmpegVideoEncoder, ScreenCaptureStream,
+    VideoCapabilities, VideoEncoder, VideoEncoderConfig, list_capture_targets, probe_capabilities,
+    start_screen_capture,
+};
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+use crate::client::{ClientSession, ServerEvent};
+use crate::identity::ClientIdentity;
+use crate::ptt::{GlobalPttListener, PttKey, PttStatus};
+use crate::storage::{ClientConfig, ClientProfileStore, SavedInputMode, SavedServer};
+use crate::video::{
+    AttachedStreamAudio, ScreenShareConfig, VideoFrameSlot, VideoPublishEngine,
+    VideoPublishStartParams, VideoTelemetrySnapshot, VideoViewerManager, capabilities_to_proto,
+    compute_encode_dimensions, proto_codec_from_video,
+};
+use crate::voice::{VoiceCallEngine, VoiceEngineConfig, VoiceTelemetrySnapshot};
+
+/// Commands issued by the UI layer into the headless client actor.
+#[derive(Debug, Clone)]
+pub enum ClientCommand {
+    /// Connect to a server via an `entmoot://` invite or saved-server URI.
+    Connect {
+        /// Parsed target URI (with optional TOFU fingerprint and invite code).
+        uri: InviteUri,
+        /// Display name to advertise during authentication.
+        display_name: String,
+    },
+    /// Disconnect cleanly from the active server (and leave voice if active).
+    Disconnect,
+    /// Join or switch to a voice channel and start full-duplex audio.
+    JoinVoice {
+        /// Target voice channel ID.
+        channel_id: String,
+    },
+    /// Leave the active voice channel and stop OS audio capture/playback.
+    LeaveVoice,
+    /// Toggle local microphone mute (updates both audio engine and SFU).
+    SetSelfMuted(bool),
+    /// Toggle local deafen state (updates both audio engine and SFU).
+    SetSelfDeafened(bool),
+    /// Update Push-to-Talk key state (from global hotkey or in-app hold button).
+    SetPttPressed(bool),
+    /// Switch sender transmission gating mode (VAD / PTT / Open Mic) and persist it.
+    SetSavedInputMode(SavedInputMode),
+    /// Adjust VAD gate open threshold in dBFS (`-65.0..=-10.0`) and persist it.
+    SetVadThresholdDbfs(f32),
+    /// Change the preferred global Push-to-Talk key preset and rebind if in PTT mode.
+    SetPttKey(PttKey),
+    /// Adjust live Opus voice encoder bitrate (`16..=510` kbps) and persist preference.
+    SetBitrateKbps(u32),
+    /// Update sender voice DSP settings (HPF, AEC3, noise suppression, AGC2) and persist them.
+    SetDspConfig(VoiceDspConfig),
+    /// Select OS microphone device (`None` = system default) and restart active audio if needed.
+    SetCaptureDevice(Option<String>),
+    /// Select OS speaker/headset device (`None` = system default) and restart active audio if needed.
+    SetPlaybackDevice(Option<String>),
+    /// Re-enumerate available PipeWire / WASAPI audio input and output devices.
+    RefreshDevices,
+    /// Start local mic -> DSP -> VAD/PTT -> Opus -> speaker loopback test in Settings.
+    StartMicTest,
+    /// Stop local microphone loopback test.
+    StopMicTest,
+    /// Adjust a remote participant's linear playback volume (`0.0..=2.0`).
+    SetTrackVolume {
+        /// SFU-assigned track ID of the remote speaker.
+        track_id: u32,
+        /// Linear gain (`0.0..=2.0`, i.e. `0%..=200%`).
+        volume: f32,
+    },
+    /// Locally mute or unmute a specific remote participant.
+    SetTrackMuted {
+        /// SFU-assigned track ID of the remote speaker.
+        track_id: u32,
+        /// Local mute state.
+        muted: bool,
+    },
+    /// Request the server to mint a new invite code (Admin/Owner only).
+    CreateInvite {
+        /// Role assigned to users redeeming the invite.
+        role: Role,
+        /// Maximum uses (`0` = unlimited).
+        max_uses: u32,
+        /// Optional lifetime in seconds (`0` = never expires).
+        expires_in_secs: u64,
+    },
+    /// Create a new text or voice channel (Admin/Owner only).
+    CreateChannel {
+        /// Channel display name.
+        name: String,
+        /// Text or Voice channel kind.
+        kind: ChannelKind,
+        /// Voice bitrate cap in kbps.
+        bitrate_cap_kbps: u32,
+    },
+    /// Refresh channels and online user roster from the active server.
+    RefreshState,
+    /// Load a page of historical messages for a text channel.
+    LoadMessages {
+        /// Target text channel ID.
+        channel_id: String,
+        /// Optional ULID cursor to load messages strictly older than this ID.
+        before_message_id: Option<String>,
+        /// Maximum number of messages to fetch (server clamps to `1..=100`).
+        limit: u32,
+    },
+    /// Send a new Markdown text message in a text channel.
+    SendMessage {
+        /// Target text channel ID.
+        channel_id: String,
+        /// Message text body.
+        content: String,
+        /// Optional parent message ID being replied to.
+        reply_to_id: Option<String>,
+    },
+    /// Edit one of the local user's existing messages.
+    EditMessage {
+        /// Target message ID.
+        message_id: String,
+        /// Updated message text body.
+        content: String,
+    },
+    /// Soft-delete a message (own message or Admin/Owner moderation).
+    DeleteMessage {
+        /// Target message ID.
+        message_id: String,
+    },
+    /// Toggle an emoji reaction on a message.
+    ToggleReaction {
+        /// Target message ID.
+        message_id: String,
+        /// Unicode emoji string.
+        emoji: String,
+    },
+    /// Persist the local user's latest read message ID for a text channel.
+    MarkRead {
+        /// Target text channel ID.
+        channel_id: String,
+        /// ULID of the latest read message.
+        last_read_message_id: String,
+    },
+    /// Re-enumerate OS screen capture targets (Windows WGC) and per-app audio capture sources.
+    RefreshVideoSources,
+    /// Open OS screen/window capture and begin publishing a live video (+ optional audio) stream.
+    StartScreenShare(ScreenShareConfig),
+    /// Stop the local user's active screen/game stream.
+    StopScreenShare,
+    /// Adjust live target video bitrate in kbps for the active outgoing screen share.
+    SetScreenShareBitrateKbps(u32),
+    /// Opt in to watching an active remote video stream (and optional paired game/app audio).
+    WatchVideoStream {
+        /// SFU-assigned video track ID of the remote stream.
+        track_id: u32,
+        /// Whether to also receive the stream's paired stereo Opus audio track.
+        include_audio: bool,
+    },
+    /// Stop watching a remote video stream (releases decoder and unsubscribes on the SFU).
+    StopWatchingVideoStream {
+        /// SFU-assigned video track ID of the remote stream.
+        track_id: u32,
+    },
+    /// Configure automatic ducking of screen/game audio while friends are speaking.
+    SetStreamDucking {
+        /// Enable or disable voice ducking on screen audio tracks.
+        enabled: bool,
+        /// Linear attenuation gain while friends speak (`0.05..=1.0`).
+        gain: f32,
+    },
+}
+
+/// State transitions and live snapshots emitted by the headless client actor to the UI.
+#[derive(Debug, Clone)]
+pub enum ClientUpdate {
+    /// Initial persisted config and Ed25519 identity loaded on startup.
+    ProfileLoaded {
+        /// Loaded client preferences and saved servers.
+        config: ClientConfig,
+        /// Short hex prefix of the client's Ed25519 public key for identity display.
+        public_key_short: String,
+    },
+    /// Available OS audio input and output devices enumerated from PipeWire / WASAPI.
+    DevicesUpdated(Vec<AudioDeviceInfo>),
+    /// Status update for global OS Push-to-Talk hotkey registration.
+    PttStatusChanged(PttStatus),
+    /// Live Push-to-Talk pressed/released indicator for UI feedback.
+    PttPressedChanged(bool),
+    /// Local microphone loopback test started, stopped, or emitted a 20 Hz level sample.
+    MicTestUpdate {
+        /// True while the local loopback test is running.
+        running: bool,
+        /// Latest post-DSP RMS, dBFS, and gate state.
+        snapshot: MicTestSnapshot,
+    },
+    /// QUIC connection + Ed25519 handshake is in progress.
+    Connecting {
+        /// Target `host:port`.
+        target: String,
+    },
+    /// Authenticated to a server with initial channels and member roster.
+    Connected {
+        /// Server display name.
+        server_name: String,
+        /// Connected host.
+        host: String,
+        /// Connected UDP port.
+        port: u16,
+        /// Verified leaf TLS certificate SHA-256 fingerprint.
+        server_fingerprint: CertFingerprint,
+        /// Authenticated user's own profile.
+        self_user: UserInfo,
+        /// Initial channel list.
+        channels: Vec<ChannelInfo>,
+        /// Initial user roster with live presence.
+        users: Vec<UserInfo>,
+        /// Initial per-channel read markers for unread badge computation.
+        read_states: Vec<ReadStateInfo>,
+        /// Updated list of saved server bookmarks.
+        saved_servers: Vec<SavedServer>,
+    },
+    /// Disconnected from the server.
+    Disconnected {
+        /// Optional human-readable disconnect reason.
+        reason: Option<String>,
+    },
+    /// Updated channel list.
+    ChannelsUpdated(Vec<ChannelInfo>),
+    /// Updated member roster.
+    UsersUpdated(Vec<UserInfo>),
+    /// Joined a voice channel and started the full-duplex audio engine.
+    VoiceJoined {
+        /// Joined voice channel ID.
+        channel_id: String,
+        /// SFU-assigned voice track ID for the local user.
+        assigned_track_id: u32,
+        /// Current participants in the voice room.
+        participants: Vec<VoiceParticipant>,
+        /// Currently active screen/webcam streams in the joined voice room.
+        active_streams: Vec<VideoStreamInfo>,
+    },
+    /// Participant joined, left, or updated mute/deafen state in the active voice room.
+    VoiceParticipantsUpdated(Vec<VoiceParticipant>),
+    /// Active video streams in the joined voice room changed (started or stopped).
+    VideoStreamsUpdated(Vec<VideoStreamInfo>),
+    /// Left the active voice channel.
+    VoiceLeft,
+    /// Periodic 20 Hz speaking-level and jitter telemetry while in voice.
+    VoiceTelemetry(VoiceTelemetrySnapshot),
+    /// Periodic live video publish and watched-stream telemetry while in voice.
+    VideoTelemetry(VideoTelemetrySnapshot),
+    /// Available OS capture targets, per-app audio sources, and probed video hardware codecs.
+    VideoSourcesUpdated {
+        /// Direct capture targets (monitors/windows on Windows; empty on Linux XDG Portal).
+        capture_targets: Vec<CaptureTargetInfo>,
+        /// Selectable system loopback and per-application audio sources.
+        app_audio_sources: Vec<AudioAppSource>,
+        /// Probed local video encoder and decoder capabilities.
+        capabilities: VideoCapabilities,
+    },
+    /// Local screen share started successfully and is publishing to the SFU.
+    ScreenShareStarted {
+        /// SFU stream descriptor assigned to the local screen share.
+        info: VideoStreamInfo,
+        /// Human-readable encoder backend label (e.g. `"av1_vaapi (VA-API)"`).
+        backend_label: String,
+        /// Downscaled NV12 frames of the local capture for a self-preview; the UI renders
+        /// directly from it.
+        preview: VideoFrameSlot,
+    },
+    /// User dismissed or cancelled the OS screen picker without starting a stream.
+    ScreenShareCancelled,
+    /// Local screen share stopped.
+    ScreenShareStopped,
+    /// Started watching a remote video stream; UI renders directly from `frame_slot`.
+    VideoStreamWatching {
+        /// SFU-assigned video track ID.
+        track_id: u32,
+        /// Double-buffered NV12 decoded frame slot for the `wgpu` shader widget.
+        frame_slot: VideoFrameSlot,
+    },
+    /// Stopped watching a remote video stream (manually or because the publisher stopped).
+    VideoStreamUnwatched {
+        /// SFU-assigned video track ID.
+        track_id: u32,
+    },
+    /// Server minted a shareable `entmoot://` invite URI.
+    InviteCreated {
+        /// Ready-to-share TOFU-pinned invite URI.
+        uri: InviteUri,
+    },
+    /// Page of historical messages fetched for a text channel.
+    MessagesLoaded {
+        /// Channel whose messages were loaded.
+        channel_id: String,
+        /// Cursor that was queried (`None` = newest page).
+        before_message_id: Option<String>,
+        /// Messages in oldest-to-newest chronological order.
+        messages: Vec<ChatMessage>,
+        /// True when even older messages exist before the first item.
+        has_more: bool,
+    },
+    /// Real-time text chat event broadcast by the server.
+    ChatEvent(ChatEvent),
+    /// Recoverable error message for inline UI notification.
+    Error(String),
+}
+
+struct ActiveConnection {
+    session: ClientSession,
+    host: String,
+    port: u16,
+    /// Pinned TOFU SHA-256 fingerprint (`None` when connected via WebPKI CA validation).
+    pinned_fingerprint: Option<CertFingerprint>,
+    voice: Option<ActiveVoice>,
+}
+
+struct ActiveVoice {
+    channel_id: String,
+    assigned_track_id: u32,
+    participants: Vec<VoiceParticipant>,
+    active_streams: Vec<VideoStreamInfo>,
+    track_volumes: HashMap<u32, f32>,
+    track_mutes: HashMap<u32, bool>,
+    /// Maps watched `video_track_id` -> optional paired `audio_track_id` for cleanup on unwatch.
+    watched_audio_tracks: HashMap<u32, u32>,
+    engine: VoiceCallEngine,
+    video_publisher: Option<(VideoStreamInfo, VideoPublishEngine)>,
+    video_viewers: VideoViewerManager,
+}
+
+impl ActiveVoice {
+    fn shutdown(mut self) {
+        if let Some((_, publisher)) = self.video_publisher.take() {
+            publisher.stop();
+        }
+        self.video_viewers.stop();
+        self.engine.stop();
+    }
+}
+
+struct PendingCaptureCompletion {
+    origin_channel_id: String,
+    config: ScreenShareConfig,
+    result: Result<ScreenCaptureStream, CaptureError>,
+}
+
+/// Runs the headless Entmoot client event loop until `cmd_rx` is closed.
+///
+/// Uses an unbounded command channel so high-frequency UI interactions (e.g. volume sliders)
+/// can never drop critical state-changing commands such as mute or disconnect.
+pub async fn run_client_actor(
+    store: ClientProfileStore,
+    mut cmd_rx: mpsc::UnboundedReceiver<ClientCommand>,
+    update_tx: mpsc::Sender<ClientUpdate>,
+) {
+    let identity = match store.load_or_create_identity() {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = update_tx
+                .send(ClientUpdate::Error(format!(
+                    "Failed to load Ed25519 identity: {e}"
+                )))
+                .await;
+            ClientIdentity::generate()
+        }
+    };
+    let config = store.load_config().unwrap_or_default();
+
+    let pk = identity.public_key_bytes();
+    let public_key_short = format!(
+        "{:02x}{:02x}{:02x}{:02x}…{:02x}{:02x}",
+        pk[0], pk[1], pk[2], pk[3], pk[30], pk[31]
+    );
+    let _ = update_tx
+        .send(ClientUpdate::ProfileLoaded {
+            config: config.clone(),
+            public_key_short,
+        })
+        .await;
+
+    let (ptt_event_tx, mut ptt_event_rx) = mpsc::channel::<bool>(32);
+    let (video_pli_tx, mut video_pli_rx) = mpsc::unbounded_channel::<u32>();
+    let (capture_ready_tx, mut capture_ready_rx) = mpsc::channel::<PendingCaptureCompletion>(4);
+
+    let video_capabilities = tokio::task::spawn_blocking(probe_capabilities)
+        .await
+        .unwrap_or_default();
+
+    let mut actor = ActorState {
+        store,
+        identity,
+        config,
+        active: None,
+        mic_test: None,
+        ptt_listener: None,
+        ptt_event_tx,
+        video_pli_tx,
+        capture_ready_tx,
+        pending_screen_share: false,
+        video_capabilities,
+        self_muted: false,
+        self_deafened: false,
+        stream_ducking_enabled: true,
+        stream_ducking_gain: 0.35,
+        update_tx,
+    };
+
+    actor.emit_device_list().await;
+    actor.emit_video_sources().await;
+    if actor.config.input_mode == SavedInputMode::PushToTalk {
+        actor.rebind_global_ptt().await;
+    }
+
+    let mut telemetry_tick = tokio::time::interval(Duration::from_millis(50));
+    telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        let needs_ticks =
+            actor.active.as_ref().is_some_and(|c| c.voice.is_some()) || actor.mic_test.is_some();
+
+        tokio::select! {
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    break;
+                };
+                actor.handle_command(cmd).await;
+            }
+            maybe_ptt = ptt_event_rx.recv() => {
+                if let Some(pressed) = maybe_ptt {
+                    actor.apply_ptt_pressed(pressed).await;
+                }
+            }
+            maybe_pli_track = video_pli_rx.recv() => {
+                if let Some(track_id) = maybe_pli_track
+                    && let Some(conn) = actor.active.as_mut()
+                    && conn
+                        .voice
+                        .as_ref()
+                        .is_some_and(|v| v.video_viewers.is_watching(track_id))
+                    && let Err(e) = conn.session.request_keyframe(track_id).await
+                {
+                    warn!(track_id, error = %e, "failed to send recovery keyframe request");
+                }
+            }
+            maybe_cap = capture_ready_rx.recv() => {
+                if let Some(done) = maybe_cap {
+                    actor.finish_start_screen_share(done).await;
+                }
+            }
+            maybe_event = async {
+                match actor.active.as_mut() {
+                    Some(conn) => conn.session.next_event().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match maybe_event {
+                    Some(ServerEvent::VoiceRoom(ev)) => {
+                        actor.handle_voice_room_event(ev).await;
+                    }
+                    Some(ServerEvent::Chat(ev)) => {
+                        let _ = actor.update_tx.send(ClientUpdate::ChatEvent(ev)).await;
+                    }
+                    None => {
+                        warn!("server control stream closed unexpectedly");
+                        if let Some(conn) = actor.active.take() {
+                            if let Some(voice) = conn.voice {
+                                voice.shutdown();
+                            }
+                            conn.session.close().await;
+                        }
+                        let _ = actor
+                            .update_tx
+                            .send(ClientUpdate::Disconnected {
+                                reason: Some("Connection to server closed".into()),
+                            })
+                            .await;
+                    }
+                }
+            }
+            _ = telemetry_tick.tick(), if needs_ticks => {
+                if let Some(conn) = actor.active.as_ref()
+                    && let Some(voice) = conn.voice.as_ref()
+                {
+                    let mut snap = voice.engine.control().telemetry_snapshot();
+                    snap.path = conn.session.path_telemetry();
+                    let _ = actor.update_tx.try_send(ClientUpdate::VoiceTelemetry(snap));
+
+                    let video_snap = VideoTelemetrySnapshot {
+                        publishing: voice
+                            .video_publisher
+                            .as_ref()
+                            .map(|(_, eng)| eng.control().telemetry_snapshot()),
+                        watching: voice.video_viewers.telemetry_snapshot(),
+                    };
+                    if video_snap.publishing.is_some() || !video_snap.watching.is_empty() {
+                        let _ = actor
+                            .update_tx
+                            .try_send(ClientUpdate::VideoTelemetry(video_snap));
+                    }
+                }
+                if let Some(test) = actor.mic_test.as_ref() {
+                    let snap = test.handle().snapshot();
+                    let _ = actor.update_tx.try_send(ClientUpdate::MicTestUpdate {
+                        running: true,
+                        snapshot: snap,
+                    });
+                }
+            }
+        }
+    }
+
+    // Clean shutdown when UI exits.
+    actor.ptt_listener = None;
+    if let Some(test) = actor.mic_test.take() {
+        test.stop();
+    }
+    if let Some(conn) = actor.active.take() {
+        if let Some(voice) = conn.voice {
+            voice.shutdown();
+        }
+        conn.session.close().await;
+    }
+}
+
+struct ActorState {
+    store: ClientProfileStore,
+    identity: ClientIdentity,
+    config: ClientConfig,
+    active: Option<ActiveConnection>,
+    mic_test: Option<LocalMicTest>,
+    ptt_listener: Option<GlobalPttListener>,
+    ptt_event_tx: mpsc::Sender<bool>,
+    video_pli_tx: mpsc::UnboundedSender<u32>,
+    capture_ready_tx: mpsc::Sender<PendingCaptureCompletion>,
+    pending_screen_share: bool,
+    video_capabilities: VideoCapabilities,
+    self_muted: bool,
+    self_deafened: bool,
+    stream_ducking_enabled: bool,
+    stream_ducking_gain: f32,
+    update_tx: mpsc::Sender<ClientUpdate>,
+}
+
+impl ActorState {
+    fn voice_profile(&self) -> AudioProfile {
+        if self.config.stereo_voice {
+            AudioProfile::VoiceStereo {
+                bitrate_kbps: self.config.audio_bitrate_kbps,
+            }
+        } else {
+            AudioProfile::VoiceMono {
+                bitrate_kbps: self.config.audio_bitrate_kbps,
+            }
+        }
+    }
+
+    fn build_voice_config(&self) -> VoiceEngineConfig {
+        VoiceEngineConfig {
+            profile: self.voice_profile(),
+            frame_mode: FrameDurationMode::Ms20,
+            input_mode: self.config.effective_input_mode(),
+            dsp: self.config.dsp,
+            capture_device_id: self.config.capture_device_id.clone(),
+            playback_device_id: self.config.playback_device_id.clone(),
+            stream_ducking_enabled: self.stream_ducking_enabled,
+            stream_ducking_gain: self.stream_ducking_gain,
+            ..VoiceEngineConfig::default()
+        }
+    }
+
+    async fn emit_video_sources(&self) {
+        let caps = self.video_capabilities.clone();
+        let enumerated = tokio::task::spawn_blocking(|| {
+            let capture_targets = list_capture_targets().unwrap_or_default();
+            let app_audio_sources = default_backend()
+                .list_app_audio_sources()
+                .unwrap_or_default();
+            (capture_targets, app_audio_sources)
+        })
+        .await;
+
+        if let Ok((capture_targets, app_audio_sources)) = enumerated {
+            let _ = self
+                .update_tx
+                .send(ClientUpdate::VideoSourcesUpdated {
+                    capture_targets,
+                    app_audio_sources,
+                    capabilities: caps,
+                })
+                .await;
+        }
+    }
+
+    async fn emit_device_list(&self) {
+        let backend = default_backend();
+        match tokio::task::spawn_blocking(move || backend.list_devices()).await {
+            Ok(Ok(devices)) => {
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::DevicesUpdated(devices))
+                    .await;
+            }
+            Ok(Err(e)) => {
+                warn!(error = %e, "audio device enumeration failed");
+            }
+            Err(e) => {
+                warn!(error = %e, "audio device enumeration task failed");
+            }
+        }
+    }
+
+    async fn rebind_global_ptt(&mut self) {
+        self.ptt_listener = None;
+        if self.config.input_mode != SavedInputMode::PushToTalk {
+            let _ = self
+                .update_tx
+                .send(ClientUpdate::PttStatusChanged(PttStatus::Inactive))
+                .await;
+            return;
+        }
+
+        let tx = self.ptt_event_tx.clone();
+        let on_state: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |pressed| {
+            let _ = tx.try_send(pressed);
+        });
+        let (listener, status) = GlobalPttListener::start(self.config.ptt_key, on_state).await;
+        self.ptt_listener = listener;
+        let _ = self
+            .update_tx
+            .send(ClientUpdate::PttStatusChanged(status))
+            .await;
+    }
+
+    async fn apply_ptt_pressed(&self, pressed: bool) {
+        if let Some(voice) = self.active.as_ref().and_then(|c| c.voice.as_ref()) {
+            voice.engine.control().set_ptt_pressed(pressed);
+        }
+        if let Some(test) = self.mic_test.as_ref() {
+            test.handle().set_ptt_pressed(pressed);
+        }
+        let _ = self
+            .update_tx
+            .try_send(ClientUpdate::PttPressedChanged(pressed));
+    }
+
+    fn sync_input_mode_live(&self) {
+        let mode: InputMode = self.config.effective_input_mode();
+        if let Some(voice) = self.active.as_ref().and_then(|c| c.voice.as_ref()) {
+            voice.engine.control().set_input_mode(mode);
+        }
+        if let Some(test) = self.mic_test.as_ref() {
+            test.handle().set_input_mode(mode);
+        }
+    }
+
+    async fn stop_mic_test(&mut self) {
+        if let Some(test) = self.mic_test.take() {
+            test.stop();
+            let _ = self
+                .update_tx
+                .send(ClientUpdate::MicTestUpdate {
+                    running: false,
+                    snapshot: MicTestSnapshot::default(),
+                })
+                .await;
+        }
+    }
+
+    async fn restart_active_audio_streams(&mut self) {
+        // Restart active voice engine if currently in a voice channel, preserving any active
+        // screen share and watched video streams uninterrupted.
+        let voice_cfg = self.build_voice_config();
+        if let Some(conn) = self.active.as_mut()
+            && let Some(prev_voice) = conn.voice.take()
+        {
+            let channel_id = prev_voice.channel_id;
+            let assigned_track_id = prev_voice.assigned_track_id;
+            let participants = prev_voice.participants;
+            let active_streams = prev_voice.active_streams;
+            let track_volumes = prev_voice.track_volumes;
+            let track_mutes = prev_voice.track_mutes;
+            let watched_audio_tracks = prev_voice.watched_audio_tracks;
+            let video_publisher = prev_voice.video_publisher;
+            let video_viewers = prev_voice.video_viewers;
+            prev_voice.engine.stop();
+
+            let backend = default_backend();
+            match VoiceCallEngine::start(
+                &backend,
+                conn.session.datagram_transport(),
+                assigned_track_id,
+                self.self_muted,
+                self.self_deafened,
+                voice_cfg,
+            ) {
+                Ok(engine) => {
+                    let ctl = engine.control();
+                    for (&track_id, &volume) in &track_volumes {
+                        ctl.set_track_volume(track_id, volume);
+                    }
+                    for (&track_id, &muted) in &track_mutes {
+                        ctl.set_track_muted(track_id, muted);
+                    }
+                    conn.voice = Some(ActiveVoice {
+                        channel_id,
+                        assigned_track_id,
+                        participants,
+                        active_streams,
+                        track_volumes,
+                        track_mutes,
+                        watched_audio_tracks,
+                        engine,
+                        video_publisher,
+                        video_viewers,
+                    });
+                }
+                Err(e) => {
+                    warn!(error = %e, "failed to reopen voice audio streams on new device");
+                    if let Some((_, publisher)) = video_publisher {
+                        publisher.stop();
+                    }
+                    video_viewers.stop();
+                    let _ = conn.session.leave_voice().await;
+                    let _ = self.update_tx.send(ClientUpdate::VoiceLeft).await;
+                    let _ = self
+                        .update_tx
+                        .send(ClientUpdate::Error(format!("Audio device error: {e}")))
+                        .await;
+                }
+            }
+        }
+
+        // Restart local mic test if currently running.
+        if self.mic_test.is_some() {
+            self.stop_mic_test().await;
+            self.start_mic_test().await;
+        }
+    }
+
+    async fn start_mic_test(&mut self) {
+        if self.active.as_ref().is_some_and(|c| c.voice.is_some()) {
+            let _ = self
+                .update_tx
+                .send(ClientUpdate::Error(
+                    "Leave the active voice channel before running Mic Test".into(),
+                ))
+                .await;
+            return;
+        }
+
+        self.stop_mic_test().await;
+        let backend = default_backend();
+        match LocalMicTest::start(
+            &backend,
+            self.config.capture_device_id.clone(),
+            self.config.playback_device_id.clone(),
+            self.voice_profile(),
+            self.config.dsp,
+            self.config.effective_input_mode(),
+        ) {
+            Ok(test) => {
+                self.mic_test = Some(test);
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::MicTestUpdate {
+                        running: true,
+                        snapshot: MicTestSnapshot::default(),
+                    })
+                    .await;
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to start local mic test");
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::Error(format!("Mic test failed: {e}")))
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_command(&mut self, cmd: ClientCommand) {
+        match cmd {
+            ClientCommand::Connect { uri, display_name } => {
+                if let Some(prev) = self.active.take() {
+                    if let Some(voice) = prev.voice {
+                        voice.shutdown();
+                    }
+                    prev.session.close().await;
+                }
+
+                let target = uri.socket_host_port();
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::Connecting {
+                        target: target.clone(),
+                    })
+                    .await;
+
+                let name = display_name.trim().to_string();
+                let caps = capabilities_to_proto(&self.video_capabilities);
+
+                match ClientSession::connect(&uri, &self.identity, &name, caps).await {
+                    Ok(session) => {
+                        let server_name = session.server_name().to_string();
+                        let server_fingerprint = session.server_fingerprint();
+                        let self_user = session.self_user().clone();
+                        let channels = session.initial_channels().to_vec();
+                        let users = session.initial_users().to_vec();
+                        let read_states = session.initial_read_states().to_vec();
+
+                        if !name.is_empty() {
+                            self.config.display_name = name;
+                        }
+                        // Preserve WebPKI trust (`None`) for CA-signed domains so certificate
+                        // renewals do not break reconnect; pin SHA-256 only for TOFU URIs.
+                        let pinned_fingerprint = uri.fingerprint.map(|_| server_fingerprint);
+                        self.config.upsert_server(SavedServer {
+                            name: server_name.clone(),
+                            host: uri.host.clone(),
+                            port: uri.port,
+                            fingerprint: pinned_fingerprint,
+                        });
+                        if let Err(e) = self.store.save_config(&self.config) {
+                            warn!(error = %e, "failed to persist client config");
+                        }
+
+                        let host = uri.host;
+                        let port = uri.port;
+                        self.active = Some(ActiveConnection {
+                            session,
+                            host: host.clone(),
+                            port,
+                            pinned_fingerprint,
+                            voice: None,
+                        });
+
+                        let _ = self
+                            .update_tx
+                            .send(ClientUpdate::Connected {
+                                server_name,
+                                host,
+                                port,
+                                server_fingerprint,
+                                self_user,
+                                channels,
+                                users,
+                                read_states,
+                                saved_servers: self.config.servers.clone(),
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        warn!(%target, error = %e, "failed to connect to server");
+                        let _ = self
+                            .update_tx
+                            .send(ClientUpdate::Error(format!("Connection failed: {e}")))
+                            .await;
+                    }
+                }
+            }
+
+            ClientCommand::Disconnect => {
+                if let Some(conn) = self.active.take() {
+                    if let Some(voice) = conn.voice {
+                        voice.shutdown();
+                    }
+                    conn.session.close().await;
+                }
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::Disconnected { reason: None })
+                    .await;
+            }
+
+            ClientCommand::JoinVoice { channel_id } => {
+                self.stop_mic_test().await;
+                let voice_cfg = self.build_voice_config();
+
+                let Some(conn) = self.active.as_mut() else {
+                    return;
+                };
+                if let Some(prev_voice) = conn.voice.take() {
+                    prev_voice.shutdown();
+                }
+
+                match conn
+                    .session
+                    .join_voice(&channel_id, self.self_muted, self.self_deafened)
+                    .await
+                {
+                    Ok(resp) => {
+                        let backend = default_backend();
+                        match VoiceCallEngine::start(
+                            &backend,
+                            conn.session.datagram_transport(),
+                            resp.assigned_voice_track_id,
+                            self.self_muted,
+                            self.self_deafened,
+                            voice_cfg,
+                        ) {
+                            Ok(engine) => {
+                                info!(channel_id = %resp.channel_id, track_id = resp.assigned_voice_track_id, "joined voice channel with live audio");
+                                let video_viewers = VideoViewerManager::new(
+                                    conn.session.video_transport(),
+                                    self.video_pli_tx.clone(),
+                                    true,
+                                );
+                                conn.voice = Some(ActiveVoice {
+                                    channel_id: resp.channel_id.clone(),
+                                    assigned_track_id: resp.assigned_voice_track_id,
+                                    participants: resp.participants.clone(),
+                                    active_streams: resp.active_streams.clone(),
+                                    track_volumes: HashMap::new(),
+                                    track_mutes: HashMap::new(),
+                                    watched_audio_tracks: HashMap::new(),
+                                    engine,
+                                    video_publisher: None,
+                                    video_viewers,
+                                });
+                                let _ = self
+                                    .update_tx
+                                    .send(ClientUpdate::VoiceJoined {
+                                        channel_id: resp.channel_id,
+                                        assigned_track_id: resp.assigned_voice_track_id,
+                                        participants: resp.participants,
+                                        active_streams: resp.active_streams,
+                                    })
+                                    .await;
+                            }
+                            Err(e) => {
+                                warn!(error = %e, "failed to open OS audio streams; leaving voice");
+                                let _ = conn.session.leave_voice().await;
+                                let _ = self
+                                    .update_tx
+                                    .send(ClientUpdate::Error(format!("Audio device error: {e}")))
+                                    .await;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self
+                            .update_tx
+                            .send(ClientUpdate::Error(format!("Join voice failed: {e}")))
+                            .await;
+                    }
+                }
+            }
+
+            ClientCommand::LeaveVoice => {
+                if let Some(conn) = self.active.as_mut() {
+                    if let Some(voice) = conn.voice.take() {
+                        voice.shutdown();
+                    }
+                    let _ = conn.session.leave_voice().await;
+                }
+                let _ = self.update_tx.send(ClientUpdate::VoiceLeft).await;
+            }
+
+            ClientCommand::SetSelfMuted(muted) => {
+                self.self_muted = muted;
+                if let Some(conn) = self.active.as_mut()
+                    && let Some(voice) = conn.voice.as_mut()
+                {
+                    voice.engine.control().set_self_muted(self.self_muted);
+                    if let Err(e) = conn
+                        .session
+                        .set_voice_state(self.self_muted, self.self_deafened)
+                        .await
+                    {
+                        warn!(error = %e, "failed to sync mute state to SFU");
+                    } else {
+                        update_local_participant(
+                            voice,
+                            &conn.session.self_user().id,
+                            self.self_muted,
+                            self.self_deafened,
+                        );
+                        let _ = self
+                            .update_tx
+                            .send(ClientUpdate::VoiceParticipantsUpdated(
+                                voice.participants.clone(),
+                            ))
+                            .await;
+                    }
+                }
+            }
+
+            ClientCommand::SetSelfDeafened(deafened) => {
+                self.self_deafened = deafened;
+                if self.self_deafened {
+                    self.self_muted = true;
+                }
+                if let Some(conn) = self.active.as_mut()
+                    && let Some(voice) = conn.voice.as_mut()
+                {
+                    let ctl = voice.engine.control();
+                    ctl.set_self_muted(self.self_muted);
+                    ctl.set_self_deafened(self.self_deafened);
+                    if let Err(e) = conn
+                        .session
+                        .set_voice_state(self.self_muted, self.self_deafened)
+                        .await
+                    {
+                        warn!(error = %e, "failed to sync deafen state to SFU");
+                    } else {
+                        update_local_participant(
+                            voice,
+                            &conn.session.self_user().id,
+                            self.self_muted,
+                            self.self_deafened,
+                        );
+                        let _ = self
+                            .update_tx
+                            .send(ClientUpdate::VoiceParticipantsUpdated(
+                                voice.participants.clone(),
+                            ))
+                            .await;
+                    }
+                }
+            }
+
+            ClientCommand::SetPttPressed(pressed) => {
+                self.apply_ptt_pressed(pressed).await;
+            }
+
+            ClientCommand::SetSavedInputMode(mode) => {
+                self.config.input_mode = mode;
+                let _ = self.store.save_config(&self.config);
+                self.sync_input_mode_live();
+                self.rebind_global_ptt().await;
+            }
+
+            ClientCommand::SetVadThresholdDbfs(threshold) => {
+                self.config.vad_threshold_dbfs = threshold.clamp(-65.0, -10.0);
+                let _ = self.store.save_config(&self.config);
+                self.sync_input_mode_live();
+            }
+
+            ClientCommand::SetPttKey(key) => {
+                self.config.ptt_key = key;
+                let _ = self.store.save_config(&self.config);
+                if self.config.input_mode == SavedInputMode::PushToTalk {
+                    self.rebind_global_ptt().await;
+                }
+            }
+
+            ClientCommand::SetBitrateKbps(kbps) => {
+                self.config.audio_bitrate_kbps = kbps.clamp(16, 510);
+                let _ = self.store.save_config(&self.config);
+                if let Some(voice) = self.active.as_ref().and_then(|c| c.voice.as_ref()) {
+                    voice
+                        .engine
+                        .control()
+                        .set_bitrate_kbps(self.config.audio_bitrate_kbps);
+                }
+                if let Some(test) = self.mic_test.as_ref() {
+                    test.handle()
+                        .set_bitrate_kbps(self.config.audio_bitrate_kbps);
+                }
+            }
+
+            ClientCommand::SetDspConfig(dsp_cfg) => {
+                self.config.dsp = dsp_cfg;
+                let _ = self.store.save_config(&self.config);
+                if let Some(voice) = self.active.as_ref().and_then(|c| c.voice.as_ref()) {
+                    voice.engine.control().set_dsp_config(dsp_cfg);
+                }
+                if let Some(test) = self.mic_test.as_ref() {
+                    test.handle().set_dsp_config(dsp_cfg);
+                }
+            }
+
+            ClientCommand::SetCaptureDevice(device_id) => {
+                self.config.capture_device_id = device_id;
+                let _ = self.store.save_config(&self.config);
+                self.restart_active_audio_streams().await;
+            }
+
+            ClientCommand::SetPlaybackDevice(device_id) => {
+                self.config.playback_device_id = device_id;
+                let _ = self.store.save_config(&self.config);
+                self.restart_active_audio_streams().await;
+            }
+
+            ClientCommand::RefreshDevices => {
+                self.emit_device_list().await;
+            }
+
+            ClientCommand::StartMicTest => {
+                self.start_mic_test().await;
+            }
+
+            ClientCommand::StopMicTest => {
+                self.stop_mic_test().await;
+            }
+
+            ClientCommand::SetTrackVolume { track_id, volume } => {
+                if let Some(voice) = self.active.as_mut().and_then(|c| c.voice.as_mut()) {
+                    voice.track_volumes.insert(track_id, volume);
+                    voice.engine.control().set_track_volume(track_id, volume);
+                }
+            }
+
+            ClientCommand::SetTrackMuted { track_id, muted } => {
+                if let Some(voice) = self.active.as_mut().and_then(|c| c.voice.as_mut()) {
+                    voice.track_mutes.insert(track_id, muted);
+                    voice.engine.control().set_track_muted(track_id, muted);
+                }
+            }
+
+            ClientCommand::CreateInvite {
+                role,
+                max_uses,
+                expires_in_secs,
+            } => {
+                let Some(conn) = self.active.as_mut() else {
+                    return;
+                };
+                match conn
+                    .session
+                    .create_invite(role, max_uses, expires_in_secs)
+                    .await
+                {
+                    Ok(resp) => {
+                        let (host, port) = invite_address(
+                            &resp.public_host,
+                            resp.public_port,
+                            &conn.host,
+                            conn.port,
+                        );
+                        let uri =
+                            InviteUri::new(host, port, conn.pinned_fingerprint, Some(resp.code));
+                        let _ = self
+                            .update_tx
+                            .send(ClientUpdate::InviteCreated { uri })
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = self
+                            .update_tx
+                            .send(ClientUpdate::Error(format!("Create invite failed: {e}")))
+                            .await;
+                    }
+                }
+            }
+
+            ClientCommand::CreateChannel {
+                name,
+                kind,
+                bitrate_cap_kbps,
+            } => {
+                let Some(conn) = self.active.as_mut() else {
+                    return;
+                };
+                match conn
+                    .session
+                    .create_channel(name, kind, bitrate_cap_kbps)
+                    .await
+                {
+                    Ok(_) => {
+                        if let Ok(channels) = conn.session.list_channels().await {
+                            let _ = self
+                                .update_tx
+                                .send(ClientUpdate::ChannelsUpdated(channels))
+                                .await;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = self
+                            .update_tx
+                            .send(ClientUpdate::Error(format!("Create channel failed: {e}")))
+                            .await;
+                    }
+                }
+            }
+
+            ClientCommand::RefreshState => {
+                let Some(conn) = self.active.as_mut() else {
+                    return;
+                };
+                if let Ok(channels) = conn.session.list_channels().await {
+                    let _ = self
+                        .update_tx
+                        .send(ClientUpdate::ChannelsUpdated(channels))
+                        .await;
+                }
+                if let Ok(users) = conn.session.list_users().await {
+                    let _ = self.update_tx.send(ClientUpdate::UsersUpdated(users)).await;
+                }
+            }
+
+            ClientCommand::LoadMessages {
+                channel_id,
+                before_message_id,
+                limit,
+            } => {
+                let Some(conn) = self.active.as_mut() else {
+                    return;
+                };
+                match conn
+                    .session
+                    .list_messages(&channel_id, before_message_id.clone(), limit)
+                    .await
+                {
+                    Ok((messages, has_more)) => {
+                        let _ = self
+                            .update_tx
+                            .send(ClientUpdate::MessagesLoaded {
+                                channel_id,
+                                before_message_id,
+                                messages,
+                                has_more,
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        let _ = self
+                            .update_tx
+                            .send(ClientUpdate::Error(format!("Load messages failed: {e}")))
+                            .await;
+                    }
+                }
+            }
+
+            ClientCommand::SendMessage {
+                channel_id,
+                content,
+                reply_to_id,
+            } => {
+                let Some(conn) = self.active.as_mut() else {
+                    return;
+                };
+                if let Err(e) = conn
+                    .session
+                    .send_message(channel_id, content, reply_to_id)
+                    .await
+                {
+                    let _ = self
+                        .update_tx
+                        .send(ClientUpdate::Error(format!("Send message failed: {e}")))
+                        .await;
+                }
+            }
+
+            ClientCommand::EditMessage {
+                message_id,
+                content,
+            } => {
+                let Some(conn) = self.active.as_mut() else {
+                    return;
+                };
+                if let Err(e) = conn.session.edit_message(message_id, content).await {
+                    let _ = self
+                        .update_tx
+                        .send(ClientUpdate::Error(format!("Edit message failed: {e}")))
+                        .await;
+                }
+            }
+
+            ClientCommand::DeleteMessage { message_id } => {
+                let Some(conn) = self.active.as_mut() else {
+                    return;
+                };
+                if let Err(e) = conn.session.delete_message(message_id).await {
+                    let _ = self
+                        .update_tx
+                        .send(ClientUpdate::Error(format!("Delete message failed: {e}")))
+                        .await;
+                }
+            }
+
+            ClientCommand::ToggleReaction { message_id, emoji } => {
+                let Some(conn) = self.active.as_mut() else {
+                    return;
+                };
+                if let Err(e) = conn.session.toggle_reaction(message_id, emoji).await {
+                    let _ = self
+                        .update_tx
+                        .send(ClientUpdate::Error(format!("Toggle reaction failed: {e}")))
+                        .await;
+                }
+            }
+
+            ClientCommand::MarkRead {
+                channel_id,
+                last_read_message_id,
+            } => {
+                let Some(conn) = self.active.as_mut() else {
+                    return;
+                };
+                if let Err(e) = conn
+                    .session
+                    .mark_read(channel_id, last_read_message_id)
+                    .await
+                {
+                    warn!(error = %e, "failed to update channel read state");
+                }
+            }
+
+            ClientCommand::RefreshVideoSources => {
+                self.emit_video_sources().await;
+            }
+
+            ClientCommand::StartScreenShare(config) => {
+                let Some(origin_channel_id) = self
+                    .active
+                    .as_ref()
+                    .and_then(|c| c.voice.as_ref())
+                    .map(|v| v.channel_id.clone())
+                else {
+                    let _ = self
+                        .update_tx
+                        .send(ClientUpdate::Error(
+                            "Join a voice channel before starting a screen share".into(),
+                        ))
+                        .await;
+                    return;
+                };
+                if self.pending_screen_share {
+                    return;
+                }
+                self.pending_screen_share = true;
+
+                let cap_cfg = CaptureConfig {
+                    target_fps: config.fps_num.clamp(1, 240),
+                    include_cursor: config.include_cursor,
+                    source_id: config.capture_source_id.clone(),
+                    restore_token: None,
+                };
+                let tx = self.capture_ready_tx.clone();
+                // Spawn capture startup (which displays the interactive portal picker on Linux)
+                // so mute, chat, and voice events stay completely responsive while choosing.
+                tokio::spawn(async move {
+                    let result = start_screen_capture(cap_cfg).await;
+                    let _ = tx
+                        .send(PendingCaptureCompletion {
+                            origin_channel_id,
+                            config,
+                            result,
+                        })
+                        .await;
+                });
+            }
+
+            ClientCommand::StopScreenShare => {
+                self.stop_local_screen_share().await;
+            }
+
+            ClientCommand::SetScreenShareBitrateKbps(kbps) => {
+                if let Some(voice) = self.active.as_ref().and_then(|c| c.voice.as_ref())
+                    && let Some((_, publisher)) = voice.video_publisher.as_ref()
+                {
+                    publisher.control().set_bitrate_kbps(kbps);
+                }
+            }
+
+            ClientCommand::WatchVideoStream {
+                track_id,
+                include_audio,
+            } => {
+                let Some(conn) = self.active.as_mut() else {
+                    return;
+                };
+                let Some(voice) = conn.voice.as_mut() else {
+                    return;
+                };
+
+                let frame_slot = match voice.video_viewers.watch_track(track_id) {
+                    Ok(slot) => slot,
+                    Err(e) => {
+                        warn!(track_id, error = %e, "failed to start video viewer decoder");
+                        let _ = self
+                            .update_tx
+                            .send(ClientUpdate::Error(format!(
+                                "Failed to start video decoder: {e}"
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                match conn.session.subscribe_video(track_id, include_audio).await {
+                    Ok(info) => {
+                        if include_audio && info.audio_track_id > 0 {
+                            voice
+                                .watched_audio_tracks
+                                .insert(track_id, info.audio_track_id);
+                        } else if let Some(audio_track_id) =
+                            voice.watched_audio_tracks.remove(&track_id)
+                        {
+                            voice.engine.control().remove_track(audio_track_id);
+                        }
+                        let _ = self
+                            .update_tx
+                            .send(ClientUpdate::VideoStreamWatching {
+                                track_id,
+                                frame_slot,
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        voice.video_viewers.unwatch_track(track_id);
+                        warn!(track_id, error = %e, "subscribe_video RPC failed");
+                        let _ = self
+                            .update_tx
+                            .send(ClientUpdate::Error(format!("Watch stream failed: {e}")))
+                            .await;
+                    }
+                }
+            }
+
+            ClientCommand::StopWatchingVideoStream { track_id } => {
+                let Some(conn) = self.active.as_mut() else {
+                    return;
+                };
+                let Some(voice) = conn.voice.as_mut() else {
+                    return;
+                };
+                voice.video_viewers.unwatch_track(track_id);
+                if let Some(audio_track_id) = voice.watched_audio_tracks.remove(&track_id) {
+                    voice.engine.control().remove_track(audio_track_id);
+                }
+                if let Err(e) = conn.session.unsubscribe_video(track_id).await {
+                    warn!(track_id, error = %e, "unsubscribe_video RPC failed");
+                }
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::VideoStreamUnwatched { track_id })
+                    .await;
+            }
+
+            ClientCommand::SetStreamDucking { enabled, gain } => {
+                self.stream_ducking_enabled = enabled;
+                self.stream_ducking_gain = gain.clamp(0.05, 1.0);
+                if let Some(voice) = self.active.as_ref().and_then(|c| c.voice.as_ref()) {
+                    voice
+                        .engine
+                        .control()
+                        .set_stream_ducking(self.stream_ducking_enabled, self.stream_ducking_gain);
+                }
+            }
+        }
+    }
+
+    async fn stop_local_screen_share(&mut self) {
+        let Some(conn) = self.active.as_mut() else {
+            return;
+        };
+        let Some(voice) = conn.voice.as_mut() else {
+            return;
+        };
+        let Some((info, publisher)) = voice.video_publisher.take() else {
+            return;
+        };
+        publisher.stop();
+        if let Err(e) = conn.session.stop_video_stream(info.video_track_id).await {
+            warn!(
+                track_id = info.video_track_id,
+                error = %e,
+                "stop_video_stream RPC failed"
+            );
+        }
+        voice
+            .active_streams
+            .retain(|s| s.video_track_id != info.video_track_id);
+        let _ = self.update_tx.send(ClientUpdate::ScreenShareStopped).await;
+        let _ = self
+            .update_tx
+            .send(ClientUpdate::VideoStreamsUpdated(
+                voice.active_streams.clone(),
+            ))
+            .await;
+    }
+
+    async fn finish_start_screen_share(&mut self, done: PendingCaptureCompletion) {
+        self.pending_screen_share = false;
+        let capture = match done.result {
+            Ok(stream) => stream,
+            Err(CaptureError::Cancelled) => {
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::ScreenShareCancelled)
+                    .await;
+                return;
+            }
+            Err(e) => {
+                warn!(error = %e, "screen capture failed to start");
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::Error(format!("Screen capture failed: {e}")))
+                    .await;
+                return;
+            }
+        };
+
+        // Ensure the user is still in the same voice channel where they clicked Share Screen.
+        let still_same_room = self
+            .active
+            .as_ref()
+            .and_then(|c| c.voice.as_ref())
+            .is_some_and(|v| v.channel_id == done.origin_channel_id);
+        if !still_same_room {
+            capture.stop();
+            return;
+        }
+
+        // Replace any previous local screen share cleanly before publishing the new one.
+        self.stop_local_screen_share().await;
+
+        let cap_info = capture.info().clone();
+        let (encode_w, encode_h) = compute_encode_dimensions(
+            cap_info.width,
+            cap_info.height,
+            done.config.target_width,
+            done.config.target_height,
+        );
+        let fps_num = done.config.fps_num.clamp(1, 240);
+        let bitrate_kbps = done.config.bitrate_kbps.clamp(200, 150_000);
+        let gop_secs = done.config.gop_secs.clamp(1, 10);
+
+        // Prefer a codec with a hardware encoder (AV1 -> HEVC -> H.264) before any software one.
+        // Viewers' decoders are not known yet (the server does not relay `ClientCapabilities`),
+        // so no viewer constraints are passed.
+        let chosen_codec = done
+            .config
+            .codec
+            .unwrap_or_else(|| self.video_capabilities.best_codec_for_viewers(&[]));
+
+        let enc_cfg = VideoEncoderConfig {
+            codec: chosen_codec,
+            width: encode_w,
+            height: encode_h,
+            fps_num,
+            bitrate_kbps,
+            gop_secs,
+            chroma_444: done.config.chroma_444,
+            prefer_hardware: done.config.prefer_hardware,
+        };
+
+        let encoder =
+            match tokio::task::spawn_blocking(move || FfmpegVideoEncoder::open(enc_cfg)).await {
+                Ok(Ok(enc)) => enc,
+                Ok(Err(e)) => {
+                    warn!(?chosen_codec, error = %e, "failed to open video encoder");
+                    capture.stop();
+                    let _ = self
+                        .update_tx
+                        .send(ClientUpdate::Error(format!(
+                            "Video encoder failed to start: {e}"
+                        )))
+                        .await;
+                    return;
+                }
+                Err(_) => {
+                    capture.stop();
+                    return;
+                }
+            };
+
+        // Open optional paired app/system audio capture before signaling `has_audio` to the SFU.
+        let audio_capture = if let Some(source_id) = done.config.audio_source_id.clone() {
+            match tokio::task::spawn_blocking(move || {
+                default_backend().open_app_audio_capture(
+                    &source_id,
+                    StreamConfig::new("Entmoot Stream Audio", 2),
+                )
+            })
+            .await
+            {
+                Ok(Ok(stream)) => Some(stream),
+                Ok(Err(e)) => {
+                    warn!(error = %e, "failed to open paired stream audio capture; continuing video-only");
+                    None
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+
+        let has_audio = audio_capture.is_some();
+        let backend_label = encoder.backend_label();
+        let wire_codec = proto_codec_from_video(encoder.codec());
+
+        let Some(conn) = self.active.as_mut() else {
+            capture.stop();
+            return;
+        };
+        if conn
+            .voice
+            .as_ref()
+            .is_none_or(|v| v.channel_id != done.origin_channel_id)
+        {
+            capture.stop();
+            return;
+        }
+
+        let stream_info = match conn
+            .session
+            .start_video_stream(StartVideoStreamRequest {
+                kind: VideoStreamKind::VideoStreamScreen as i32,
+                codec: wire_codec as i32,
+                width: encode_w,
+                height: encode_h,
+                fps_num,
+                chroma_444: done.config.chroma_444,
+                with_audio: has_audio,
+            })
+            .await
+        {
+            Ok(info) => info,
+            Err(e) => {
+                warn!(error = %e, "start_video_stream RPC failed");
+                capture.stop();
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::Error(format!(
+                        "Failed to publish video stream: {e}"
+                    )))
+                    .await;
+                return;
+            }
+        };
+
+        let attached_audio = audio_capture.and_then(|cap| {
+            if stream_info.audio_track_id > 0 {
+                Some(AttachedStreamAudio {
+                    capture: cap,
+                    audio_track_id: stream_info.audio_track_id,
+                    bitrate_kbps: done.config.audio_bitrate_kbps.clamp(64, 510),
+                    transport: conn.session.datagram_transport(),
+                })
+            } else {
+                None
+            }
+        });
+
+        let video_transport = conn.session.video_transport();
+        match VideoPublishEngine::start(
+            capture,
+            Box::new(encoder),
+            VideoPublishStartParams {
+                video_track_id: stream_info.video_track_id,
+                width: encode_w,
+                height: encode_h,
+                fps_num,
+                bitrate_kbps,
+                chroma_444: done.config.chroma_444,
+                video_transport,
+                attached_audio,
+            },
+        ) {
+            Ok(publisher) => {
+                let preview = publisher.preview_slot();
+                if let Some(voice) = conn.voice.as_mut() {
+                    voice
+                        .active_streams
+                        .retain(|s| s.video_track_id != stream_info.video_track_id);
+                    voice.active_streams.push(stream_info.clone());
+                    voice.video_publisher = Some((stream_info.clone(), publisher));
+                    let streams = voice.active_streams.clone();
+                    let _ = self
+                        .update_tx
+                        .send(ClientUpdate::ScreenShareStarted {
+                            info: stream_info,
+                            backend_label,
+                            preview,
+                        })
+                        .await;
+                    let _ = self
+                        .update_tx
+                        .send(ClientUpdate::VideoStreamsUpdated(streams))
+                        .await;
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to launch VideoPublishEngine");
+                let _ = conn
+                    .session
+                    .stop_video_stream(stream_info.video_track_id)
+                    .await;
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::Error(format!(
+                        "Failed to start video publisher: {e}"
+                    )))
+                    .await;
+            }
+        }
+    }
+
+    async fn handle_voice_room_event(&mut self, ev: entmoot_proto::wire::VoiceRoomEvent) {
+        let Some(conn) = self.active.as_mut() else {
+            return;
+        };
+        let Some(voice) = conn.voice.as_mut() else {
+            return;
+        };
+        if voice.channel_id != ev.channel_id {
+            return;
+        }
+
+        match ev.event {
+            Some(voice_room_event::Event::Joined(peer)) => {
+                voice.participants.retain(|p| p.user_id != peer.user_id);
+                voice.participants.push(peer);
+                voice
+                    .participants
+                    .sort_by(|a, b| a.display_name.cmp(&b.display_name));
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::VoiceParticipantsUpdated(
+                        voice.participants.clone(),
+                    ))
+                    .await;
+            }
+            Some(voice_room_event::Event::LeftUserId(uid)) => {
+                if let Some(leaving) = voice.participants.iter().find(|p| p.user_id == uid) {
+                    let track_id = leaving.voice_track_id;
+                    voice.track_volumes.remove(&track_id);
+                    voice.track_mutes.remove(&track_id);
+                    voice.engine.control().remove_track(track_id);
+                }
+                voice.participants.retain(|p| p.user_id != uid);
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::VoiceParticipantsUpdated(
+                        voice.participants.clone(),
+                    ))
+                    .await;
+            }
+            Some(voice_room_event::Event::StateUpdated(peer)) => {
+                if let Some(existing) = voice
+                    .participants
+                    .iter_mut()
+                    .find(|p| p.user_id == peer.user_id)
+                {
+                    *existing = peer;
+                }
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::VoiceParticipantsUpdated(
+                        voice.participants.clone(),
+                    ))
+                    .await;
+            }
+            Some(voice_room_event::Event::StreamStarted(info)) => {
+                voice
+                    .active_streams
+                    .retain(|s| s.video_track_id != info.video_track_id);
+                voice.active_streams.push(info);
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::VideoStreamsUpdated(
+                        voice.active_streams.clone(),
+                    ))
+                    .await;
+            }
+            Some(voice_room_event::Event::StreamStoppedTrackId(track_id)) => {
+                voice
+                    .active_streams
+                    .retain(|s| s.video_track_id != track_id);
+
+                let mut unwatched = false;
+                if voice.video_viewers.is_watching(track_id) {
+                    voice.video_viewers.unwatch_track(track_id);
+                    unwatched = true;
+                }
+                if let Some(audio_track_id) = voice.watched_audio_tracks.remove(&track_id) {
+                    voice.engine.control().remove_track(audio_track_id);
+                }
+
+                let mut stopped_own = false;
+                if voice
+                    .video_publisher
+                    .as_ref()
+                    .is_some_and(|(info, _)| info.video_track_id == track_id)
+                    && let Some((_, publisher)) = voice.video_publisher.take()
+                {
+                    publisher.stop();
+                    stopped_own = true;
+                }
+
+                let streams = voice.active_streams.clone();
+                if unwatched {
+                    let _ = self
+                        .update_tx
+                        .send(ClientUpdate::VideoStreamUnwatched { track_id })
+                        .await;
+                }
+                if stopped_own {
+                    let _ = self.update_tx.send(ClientUpdate::ScreenShareStopped).await;
+                }
+                let _ = self
+                    .update_tx
+                    .send(ClientUpdate::VideoStreamsUpdated(streams))
+                    .await;
+            }
+            Some(voice_room_event::Event::KeyframeRequestedTrackId(track_id)) => {
+                if let Some((info, publisher)) = voice.video_publisher.as_ref()
+                    && info.video_track_id == track_id
+                {
+                    publisher.control().request_keyframe();
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+fn update_local_participant(
+    voice: &mut ActiveVoice,
+    self_user_id: &str,
+    self_muted: bool,
+    self_deafened: bool,
+) {
+    if let Some(p) = voice
+        .participants
+        .iter_mut()
+        .find(|p| p.user_id == self_user_id)
+    {
+        p.self_muted = self_muted;
+        p.self_deafened = self_deafened;
+    }
+}
+
+/// Host and port to put in an invite: the server's configured public address, unless it is
+/// unset or loopback (the default `public_host`), in which case the address this client used.
+///
+/// A server owner usually connects through `127.0.0.1`, which is useless to anyone else, while
+/// a member connecting from outside knows a working address even if the owner never set one.
+fn invite_address(
+    public_host: &str,
+    public_port: u32,
+    connected_host: &str,
+    connected_port: u16,
+) -> (String, u16) {
+    let host = public_host.trim();
+    let unusable = host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
+    match u16::try_from(public_port) {
+        Ok(port) if port != 0 && !unusable => (host.to_string(), port),
+        _ => (connected_host.to_string(), connected_port),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::invite_address;
+
+    #[test]
+    fn invite_address_prefers_configured_public_host() {
+        assert_eq!(
+            invite_address("voice.example.org", 4433, "127.0.0.1", 4433),
+            ("voice.example.org".to_string(), 4433)
+        );
+        assert_eq!(
+            invite_address("203.0.113.7", 5000, "127.0.0.1", 4433),
+            ("203.0.113.7".to_string(), 5000)
+        );
+    }
+
+    #[test]
+    fn invite_address_falls_back_to_connected_address_when_unconfigured() {
+        for host in ["", "127.0.0.1", "localhost", "::1", "[::1]", "0.0.0.0"] {
+            assert_eq!(
+                invite_address(host, 4433, "198.51.100.2", 4433),
+                ("198.51.100.2".to_string(), 4433),
+                "public_host {host:?}"
+            );
+        }
+        // Servers that predate the fields send no port.
+        assert_eq!(
+            invite_address("voice.example.org", 0, "198.51.100.2", 4433),
+            ("198.51.100.2".to_string(), 4433)
+        );
+    }
+}

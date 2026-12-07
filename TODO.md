@@ -1,0 +1,65 @@
+# Entmoot TODO
+
+Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
+
+## Phase 1 — Voice MVP
+- [ ] SFU active-speaker events (speaking state is currently computed only on each client).
+- [ ] X11 global Push-to-Talk fallback when not on Wayland (only the `GlobalShortcuts` portal and an in-app fallback exist today).
+- [ ] Milestone: hop in voice with friends and A/B test audio quality against Discord.
+
+## Phase 2 — Studio Audio DSP & Diagnostics
+- [ ] 48 kHz DeepFilterNet3 neural noise suppression (`deep-filter-rt`), keeping RNNoise (`nnnoiseless`) as the low-CPU fallback.
+- [ ] Audio device hot-plug recovery.
+- [ ] Complete the voice diagnostics overlay: downlink loss % (only the server sees it) and each track's bitrate and codec settings. Packet counts, xruns, AEC ERLE, per-track jitter, RTT, uplink loss and connection throughput are shown.
+
+## Phase 3 — Text Chat & File Sharing
+- [ ] Live presence: push online/offline changes to connected clients (presence is only a snapshot at auth and on refresh).
+- [ ] Channel creation and management dialogs in `entmoot-app`.
+- [ ] Syntax highlighting in Markdown code blocks (`iced` `"highlighter"` feature).
+- [ ] Chunked file uploads and downloads on dedicated QUIC bi-di streams, at the lowest priority so large uploads never cause voice jitter.
+- [ ] `blake3` content-addressed blob store (`./data/blobs/<xx>/<blake3>`) with deduplication, a per-file size limit and a total disk quota.
+- [ ] Server-side WebP thumbnails for uploaded images, and attachment linking on `SendMessage` (`attachments` table).
+- [ ] Inline image viewer, attachment cards, file picker, drag-and-drop and clipboard image paste in `entmoot-app`.
+- [ ] User avatars (set on join, stored as a blob; `users.avatar_blob_hash` is unused today).
+
+## Phase 4 — Screen & Game Streaming + Per-App Audio
+- [x] `entmoot-video` crate with `VideoEncoder` / `VideoDecoder` traits over CPU `VideoFrame`s (GPU handles are part of Phase 5's Stage 2).
+- [x] SFU video tracks: GOP-per-QUIC-uni-stream forwarding, opt-in "Watch Stream" subscriptions, rate-limited PLI keyframe forwarding (`RequestKeyframe`, plus automatic PLI when a viewer falls behind), and `reset()` of stale GOP streams when a new keyframe starts.
+- [x] Hardware AV1/HEVC/H.264 encode and decode via FFmpeg (`bindgen`) with NVENC, VA-API, AMF and QuickSync, falling back to `libsvtav1`/`libx265`/`libx264` and `libdav1d`.
+- [x] Encoder settings: quality presets (1080p60 @ 12 Mbps up to 4K60 / 1440p120 @ 35 Mbps), runtime bitrate changes, 0 B-frames, `zerolatency`, 2 s GOP, on-demand IDR for new viewers, optional 4:4:4 "Sharp Text" mode.
+- [x] `screen_encode_bench` example in `entmoot-video`.
+- [x] Client video pipeline in `entmoot-client-core`: `ClientCommand`s to start/stop/watch streams, stream and keyframe-request events, and publisher (capture → encode → GOP streams) and viewer (GOP streams → decode → `VideoFrameSlot`) tasks.
+- [x] Linux capture: `ashpd` ScreenCast portal + PipeWire frames (CPU buffers; DMA-BUF zero-copy is Phase 5's Stage 2), with PipeWire per-app audio sources.
+- [x] Stereo screen/game audio track (Opus `OPUS_APPLICATION_AUDIO`, 256–320 kbps) sent with the stream and mixed with voice ducking.
+- [ ] Test NVENC, AMF and QuickSync on real hardware (only VA-API and the software encoders are verified).
+- [ ] Verify Windows capture on Windows: Windows Graphics Capture with HWND → PID lookup and WASAPI process loopback are written but have never been compiled or run.
+- [ ] Linux "System Audio" without Entmoot's own playback (e.g. a virtual sink linked to every app stream except Entmoot's). It is disabled on Linux until then, because the sink monitor would echo the voice call to viewers.
+- [ ] Codec negotiation: the server should relay viewers' `ClientCapabilities` (probed and advertised, but ignored today) so the publisher can pass them to `best_codec_for_viewers` (it currently only prefers hardware encoders).
+- [x] Minimal stream UI in `entmoot-app`: Share Screen / Stop Sharing, the voice channel's stream list with Watch / Stop Watching, and a video tile with stats per watched stream.
+- [x] Self-preview of your own share: capture frames downscaled to at most 720p at about 30 fps on a separate worker, converted only while the preview is on screen.
+- [ ] Stream UI polish: app-audio picker, quality preset picker and custom bitrate slider, and an include-audio toggle when watching (always on today).
+- [ ] Sync stream audio to video PTS on the viewer.
+- [ ] Save the ScreenCast portal restore token so the source picker isn't shown on every share.
+- [ ] Handle captured window resizes: encode dimensions are fixed at start (frames get stretched), and the WGC frame pool is never recreated.
+- [ ] Publisher congestion control: lower the bitrate when the uplink queue fills instead of only requesting keyframes.
+- [ ] Keep video from delaying voice: a separate media connection on the same UDP port, or SFU egress pacing with priority queues.
+- [x] `wgpu` NV12 → RGB (BT.709 limited range) shader widget in Iced (`entmoot-app/src/video_tile.rs`), fed by the `VideoFrameSlot` outside Elm messages; textures are re-uploaded only on a new generation.
+- [ ] Downscale large streams cleanly in small tiles (bilinear sampling without mipmaps aliases text when 4K is shown at a fraction of its size).
+- [ ] Milestone: 1440p60 / 4K60 at 15–35 Mbps game streaming with crisp text and per-app audio.
+
+## Phase 5 — Webcams, Polish & Release
+- [ ] Webcam capture (Media Foundation on Windows, PipeWire Camera portal / V4L2 on Linux).
+- [ ] Multi-tile video grid: spotlight, filmstrip and fullscreen popout.
+- [ ] Optional dual-layer simulcast (source + 720p30), with per-viewer layer selection in the SFU.
+- [ ] Enforce the server egress cap (`max_egress_mbps` exists in config but is unused).
+- [ ] `sfu_loadtest` example in `entmoot-sfu`.
+- [ ] Packaging: Linux binary/AppImage, Windows installer, `entmoot-server` Docker image + `docker-compose.yml` + systemd unit (`deploy/`).
+- [ ] Docs: self-hosting guide, protocol spec and ADRs (`docs/`).
+- [ ] Optional Stage 2: Vulkan Video (`gpu-video`) + D3D11/DMA-BUF zero-copy GPU pipeline.
+
+## Identity, TLS & Server
+- [ ] Store the Ed25519 identity in the OS keyring or an encrypted keyfile (it is a plain 0600 PEM today).
+- [ ] Optional 24-word recovery backup for the identity key.
+- [ ] Automatic ACME (Let's Encrypt) certificates for domain-hosted servers (loading cert files already works).
+- [ ] Full-text message search (SQLite FTS5).
+- [ ] Granular Discord-style channel permission bitmasks on top of the Owner/Admin/Member roles.
