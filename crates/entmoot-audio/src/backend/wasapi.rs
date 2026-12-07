@@ -517,7 +517,7 @@ fn run_playback_loop(
 
         // Pre-fill silence before starting stream per Microsoft CoreAudio guidelines.
         let block_align = usize::from(cfg.channels) * 4;
-        let mut scratch = vec![0u8; buf_frames * block_align];
+        let scratch = vec![0u8; buf_frames * block_align];
         let initial_frames = audio_client
             .get_available_space_in_frames()
             .map_err(|e| e.to_string())? as usize;

@@ -736,12 +736,18 @@ fn configure_backend_options(
             opts.set("async_depth", "1");
         }
         EncoderBackendKind::Amf => {
+            // Makes FFmpeg's AMF wrapper wait for the GPU to finish each frame. Without it, every
+            // packet surfaces one `encode` call late, so a PLI re-encode of a static screen is
+            // never emitted.
+            ctx.as_mut().flags |= raw::AV_CODEC_FLAG_LOW_DELAY as c_int;
             if ffmpeg_name == "av1_amf" {
                 opts.set("usage", "lowlatency_high_quality");
             } else {
                 opts.set("usage", "ultralowlatency");
-                opts.set("forced_idr", "1");
             }
+            // Without this, AMF turns a forced I-frame into a non-IDR frame that is not flagged
+            // as a keyframe, so PLI requests never yield a decodable entry point.
+            opts.set("forced_idr", "1");
             opts.set("quality", "speed");
             opts.set("rc", "cbr");
             if ffmpeg_name == "hevc_amf" {

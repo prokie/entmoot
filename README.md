@@ -1,0 +1,80 @@
+# Entmoot
+
+Self-hosted voice and chat. A native Rust desktop client (Iced) and a single-binary server, talking QUIC over one UDP port.
+
+## Dependencies
+
+All platforms:
+
+- Rust 1.100.1+ (`rustup`)
+- `protoc` (Protocol Buffers compiler)
+- A C toolchain and CMake
+- Clang / libclang (for `bindgen`)
+
+The server only needs the above. The client and the full workspace also need:
+
+- FFmpeg 6.1+ development libraries (`libavcodec`, `libavutil`, `libswscale`)
+- Linux: PipeWire and Opus development libraries, `pkg-config`
+
+### Arch Linux
+
+```sh
+sudo pacman -S --needed rustup base-devel cmake clang protobuf pkgconf ffmpeg pipewire opus
+```
+
+### Debian / Ubuntu
+
+```sh
+sudo apt install build-essential cmake clang libclang-dev protobuf-compiler pkg-config \
+  libavcodec-dev libavutil-dev libswscale-dev libpipewire-0.3-dev libopus-dev
+```
+
+### Fedora
+
+```sh
+sudo dnf install gcc gcc-c++ cmake clang clang-devel protobuf-compiler pkgconf-pkg-config \
+  ffmpeg-free-devel pipewire-devel opus-devel
+```
+
+### Windows
+
+```powershell
+winget install Rustlang.Rustup Kitware.CMake LLVM.LLVM Google.Protobuf Gyan.FFmpeg.Shared
+# Point the build at FFmpeg's include/ and lib/ (winget already adds its bin/ to PATH)
+$ff = (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\Gyan.FFmpeg.Shared*\ffmpeg*" -Directory)[0].FullName
+[Environment]::SetEnvironmentVariable('FFMPEG_DIR', $ff, 'User')
+```
+
+- Install the Visual Studio Build Tools with the "Desktop development with C++" workload.
+- Use the standalone CMake from winget, not the one bundled with Visual Studio. With Visual Studio 2026 installed, CMake 4.2+ is required (older versions fail with `Could not create named generator Visual Studio 18 2026`). Open a new terminal after installing so it is on `PATH`.
+- FFmpeg must be a **shared** 6.1+ build. Restart your terminal after the commands above so `PATH` and `FFMPEG_DIR` take effect.
+- If `bindgen` cannot find libclang, set `LIBCLANG_PATH` (e.g. `C:\Program Files\LLVM\bin`).
+
+Opus is built from source on Windows. On Linux you can do the same with `--features entmoot-audio/bundled-opus` instead of installing `libopus`.
+
+## Build
+
+```sh
+cargo build --release
+```
+
+## Run
+
+Server (reads `entmoot.toml`, listens on UDP 4433 by default):
+
+```sh
+cargo run --release -p entmoot-server -- serve
+cargo run --release -p entmoot-server -- invite create   # prints an entmoot:// invite URI
+```
+
+Client:
+
+```sh
+cargo run --release -p entmoot-app
+```
+
+## Test
+
+```sh
+cargo test --workspace
+```

@@ -12,7 +12,7 @@ use tracing::{info, warn};
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
     IsWindowVisible,
 };
-use windows::core::{HSTRING, Interface};
+use windows::core::{BOOL, HSTRING, Interface, Ref};
 
 use super::{
     CaptureConfig, CaptureError, CaptureSessionInfo, CaptureSourceKind, CaptureStopHandle,
@@ -139,12 +139,7 @@ pub fn list_capture_targets() -> Result<Vec<CaptureTargetInfo>, CaptureError> {
 
     let list_ptr = (&mut targets as *mut Vec<CaptureTargetInfo>) as isize;
     unsafe {
-        let _ = EnumDisplayMonitors(
-            HDC::default(),
-            None,
-            Some(enum_monitor_cb),
-            LPARAM(list_ptr),
-        );
+        let _ = EnumDisplayMonitors(None, None, Some(enum_monitor_cb), LPARAM(list_ptr));
         let _ = EnumWindows(Some(enum_window_cb), LPARAM(list_ptr));
     }
 
@@ -236,7 +231,7 @@ fn run_wgc_loop(
             D3D11CreateDevice(
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
-                None,
+                HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
                 D3D11_SDK_VERSION,
@@ -303,11 +298,11 @@ fn run_wgc_loop(
 
         let _token = frame_pool
             .FrameArrived(&TypedEventHandler::new(
-                move |pool: &Option<Direct3D11CaptureFramePool>, _| {
+                move |pool: Ref<Direct3D11CaptureFramePool>, _| {
                     if cb_stop.load(Ordering::Relaxed) {
                         return Ok(());
                     }
-                    let Some(pool) = pool else { return Ok(()) };
+                    let Ok(pool) = pool.ok() else { return Ok(()) };
                     let Ok(frame) = pool.TryGetNextFrame() else {
                         return Ok(());
                     };
