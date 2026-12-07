@@ -14,14 +14,18 @@ use entmoot_server::config::ServerConfig;
 use tempfile::tempdir;
 use tokio::time::timeout;
 
+/// Next voice room event, skipping the voice channel participant updates every client gets.
 async fn recv_voice_event(session: &mut ClientSession) -> VoiceRoomEvent {
-    match timeout(Duration::from_secs(2), session.next_event())
-        .await
-        .expect("timed out waiting for voice room event")
-        .expect("event stream closed unexpectedly")
-    {
-        ServerEvent::VoiceRoom(ev) => ev,
-        other => panic!("expected ServerEvent::VoiceRoom, got {other:?}"),
+    loop {
+        match timeout(Duration::from_secs(2), session.next_event())
+            .await
+            .expect("timed out waiting for voice room event")
+            .expect("event stream closed unexpectedly")
+        {
+            ServerEvent::VoiceRoom(ev) => return ev,
+            ServerEvent::VoiceChannelParticipants(_) => {}
+            other => panic!("expected ServerEvent::VoiceRoom, got {other:?}"),
+        }
     }
 }
 

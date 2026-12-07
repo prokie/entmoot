@@ -5,6 +5,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 ## Phase 1 — Voice MVP
 - [x] SFU active-speaker events: senders flag speech frames (`FLAG_SPEECH`), and the SFU sends the room's speaker set when it changes, so speaking rings also work while deafened.
 - [x] X11 global Push-to-Talk on X11 sessions (polls key and mouse-button state, falling back to the `GlobalShortcuts` portal). Tested against Xvfb, not yet on a real X11 desktop.
+- [x] Show who is in each voice channel (and their mute/deafen state) to everyone connected, not just people in that channel.
 - [ ] Milestone: hop in voice with friends and A/B test audio quality against Discord.
 
 ## Phase 2 — Studio Audio DSP & Diagnostics

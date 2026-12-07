@@ -90,6 +90,8 @@ message AuthSuccess {
   repeated ChannelInfo channels = 3;
   repeated UserInfo users = 4;
   repeated ReadStateInfo read_states = 5;
+  // Who is in each occupied voice channel; later changes arrive as `voice_channel_participants`.
+  repeated VoiceChannelParticipants voice_channels = 6;
 }
 
 message AuthError {
@@ -172,6 +174,14 @@ message VoiceParticipant {
   uint32 voice_track_id = 3;
   bool self_muted = 4;
   bool self_deafened = 5;
+}
+
+// Everyone in one voice channel, pushed to every connected client (in voice or not) whenever
+// someone joins, leaves, mutes or deafens there.
+message VoiceChannelParticipants {
+  string channel_id = 1;
+  // Sorted by display name; empty once the channel is empty.
+  repeated VoiceParticipant participants = 2;
 }
 
 message JoinVoiceRequest {
@@ -428,5 +438,6 @@ message ServerEnvelope {
     StopVideoStreamResponse stop_video_stream = 20;
     SubscribeVideoResponse subscribe_video = 21;
     UnsubscribeVideoResponse unsubscribe_video = 22;
+    VoiceChannelParticipants voice_channel_participants = 23;
   }
 }

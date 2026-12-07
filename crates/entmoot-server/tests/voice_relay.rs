@@ -4,20 +4,46 @@ use std::time::Duration;
 use entmoot_client_core::{ClientError, ClientIdentity, ClientSession, ServerEvent};
 use entmoot_proto::invite::InviteUri;
 use entmoot_proto::media::{AudioCodecId, AudioPacketHeader};
-use entmoot_proto::wire::{ChannelKind, ClientCapabilities, Role, voice_room_event};
+use entmoot_proto::wire::{
+    ChannelKind, ClientCapabilities, Role, VoiceChannelParticipants, VoiceRoomEvent,
+    voice_room_event,
+};
 use entmoot_server::config::ServerConfig;
 use tempfile::tempdir;
 use tokio::time::timeout;
 
+/// Next event, skipping the voice channel participant updates every client gets.
+async fn next_voice_room_event(session: &mut ClientSession) -> VoiceRoomEvent {
+    loop {
+        match timeout(Duration::from_secs(2), session.next_event())
+            .await
+            .expect("timed out waiting for VoiceRoom event")
+            .expect("event stream closed unexpectedly")
+        {
+            ServerEvent::VoiceRoom(ev) => return ev,
+            ServerEvent::VoiceChannelParticipants(_) => {}
+            other => panic!("expected VoiceRoom event, got {other:?}"),
+        }
+    }
+}
+
+/// Next voice channel participant update, skipping voice room events.
+async fn next_channel_update(session: &mut ClientSession) -> VoiceChannelParticipants {
+    loop {
+        match timeout(Duration::from_secs(2), session.next_event())
+            .await
+            .expect("timed out waiting for VoiceChannelParticipants")
+            .expect("event stream closed unexpectedly")
+        {
+            ServerEvent::VoiceChannelParticipants(update) => return update,
+            ServerEvent::VoiceRoom(_) => {}
+            other => panic!("expected VoiceChannelParticipants, got {other:?}"),
+        }
+    }
+}
+
 async fn expect_active_speakers(session: &mut ClientSession, expected: &[String]) {
-    let ev = match timeout(Duration::from_secs(2), session.next_event())
-        .await
-        .expect("timed out waiting for ActiveSpeakers")
-        .expect("event stream closed unexpectedly")
-    {
-        ServerEvent::VoiceRoom(ev) => ev,
-        other => panic!("expected VoiceRoom event, got {other:?}"),
-    };
+    let ev = next_voice_room_event(session).await;
     match ev.event {
         Some(voice_room_event::Event::ActiveSpeakers(speakers)) => {
             assert_eq!(speakers.user_ids, expected);
@@ -101,14 +127,7 @@ async fn two_client_quic_voice_room_and_datagram_relay() {
         alice_join.assigned_voice_track_id
     );
 
-    let ev = match timeout(Duration::from_secs(2), alice.next_event())
-        .await
-        .unwrap()
-        .unwrap()
-    {
-        ServerEvent::VoiceRoom(ev) => ev,
-        other => panic!("expected VoiceRoom event, got {other:?}"),
-    };
+    let ev = next_voice_room_event(&mut alice).await;
     assert_eq!(ev.channel_id, voice_channel.id);
     assert!(matches!(
         ev.event,
@@ -155,14 +174,7 @@ async fn two_client_quic_voice_room_and_datagram_relay() {
 
     // 5. Bob deafens; Alice gets StateUpdated and SFU stops forwarding audio to Bob.
     bob.set_voice_state(false, true).await.unwrap();
-    let ev = match timeout(Duration::from_secs(2), alice.next_event())
-        .await
-        .unwrap()
-        .unwrap()
-    {
-        ServerEvent::VoiceRoom(ev) => ev,
-        other => panic!("expected VoiceRoom event, got {other:?}"),
-    };
+    let ev = next_voice_room_event(&mut alice).await;
     assert!(matches!(
         ev.event,
         Some(voice_room_event::Event::StateUpdated(p))
@@ -195,14 +207,7 @@ async fn two_client_quic_voice_room_and_datagram_relay() {
 
     // 7. Alice leaves voice; Bob receives LeftUserId.
     alice.leave_voice().await.unwrap();
-    let ev = match timeout(Duration::from_secs(2), bob.next_event())
-        .await
-        .unwrap()
-        .unwrap()
-    {
-        ServerEvent::VoiceRoom(ev) => ev,
-        other => panic!("expected VoiceRoom event, got {other:?}"),
-    };
+    let ev = next_voice_room_event(&mut bob).await;
     assert!(matches!(
         ev.event,
         Some(voice_room_event::Event::LeftUserId(uid)) if uid == alice.self_user().id
@@ -306,5 +311,92 @@ async fn reconnected_client_stays_in_voice_when_old_connection_closes() {
 
     alice_new.close().await;
     bob.close().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn voice_channel_participants_are_visible_without_joining() {
+    let dir = tempdir().unwrap();
+    let cfg = ServerConfig {
+        server_name: "VoiceLobby".to_string(),
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        public_host: "127.0.0.1".to_string(),
+        data_dir: dir.path().to_path_buf(),
+        ..ServerConfig::default()
+    };
+    let server = entmoot_server::start(cfg).await.unwrap();
+    let port = server.local_addr().port();
+    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
+
+    let mut alice = ClientSession::connect(
+        &owner_uri,
+        &ClientIdentity::generate(),
+        "Alice",
+        ClientCapabilities::default(),
+    )
+    .await
+    .unwrap();
+    let invite = alice.create_invite(Role::Member, 2, 0).await.unwrap();
+    let member_uri = InviteUri::new(
+        "127.0.0.1",
+        port,
+        Some(server.fingerprint()),
+        Some(invite.code),
+    );
+    let mut carol = ClientSession::connect(
+        &member_uri,
+        &ClientIdentity::generate(),
+        "Carol",
+        ClientCapabilities::default(),
+    )
+    .await
+    .unwrap();
+    assert!(carol.initial_voice_channels().is_empty());
+
+    let voice_channel = alice
+        .list_channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
+        .unwrap();
+    let alice_id = alice.self_user().id.clone();
+
+    // Carol is not in voice but sees Alice join, mute and leave.
+    alice
+        .join_voice(&voice_channel.id, false, false)
+        .await
+        .unwrap();
+    let update = next_channel_update(&mut carol).await;
+    assert_eq!(update.channel_id, voice_channel.id);
+    let people: Vec<_> = update.participants.iter().map(|p| &p.user_id).collect();
+    assert_eq!(people, vec![&alice_id]);
+
+    // Someone connecting now gets the occupied channel in their auth snapshot.
+    let dave = ClientSession::connect(
+        &member_uri,
+        &ClientIdentity::generate(),
+        "Dave",
+        ClientCapabilities::default(),
+    )
+    .await
+    .unwrap();
+    let snapshot = dave.initial_voice_channels();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0].channel_id, voice_channel.id);
+    assert_eq!(snapshot[0].participants[0].user_id, alice_id);
+
+    alice.set_voice_state(true, false).await.unwrap();
+    let update = next_channel_update(&mut carol).await;
+    assert!(update.participants[0].self_muted);
+
+    alice.leave_voice().await.unwrap();
+    let update = next_channel_update(&mut carol).await;
+    assert_eq!(update.channel_id, voice_channel.id);
+    assert!(update.participants.is_empty());
+
+    alice.close().await;
+    carol.close().await;
+    dave.close().await;
     server.shutdown().await;
 }

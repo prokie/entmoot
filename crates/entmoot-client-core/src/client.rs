@@ -21,8 +21,8 @@ use entmoot_proto::wire::{
     ListUsersRequest, MarkReadRequest, Ping, ReactionSummary, ReadStateInfo, RequestKeyframe, Role,
     SendMessageRequest, ServerAuthResponse, ServerChallenge, ServerEnvelope, SetVoiceStateRequest,
     StartVideoStreamRequest, StopVideoStreamRequest, SubscribeVideoRequest, ToggleReactionRequest,
-    UnsubscribeVideoRequest, UserInfo, VideoStreamInfo, VoiceRoomEvent, client_envelope,
-    server_auth_response, server_envelope,
+    UnsubscribeVideoRequest, UserInfo, VideoStreamInfo, VoiceChannelParticipants, VoiceRoomEvent,
+    client_envelope, server_auth_response, server_envelope,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -38,6 +38,9 @@ pub enum ServerEvent {
     VoiceRoom(VoiceRoomEvent),
     /// Real-time text chat creation, edit, deletion, or reaction update.
     Chat(ChatEvent),
+    /// Someone joined, left, muted or deafened in a voice channel (sent whether or not this
+    /// client is in voice).
+    VoiceChannelParticipants(VoiceChannelParticipants),
 }
 
 /// Errors returned while connecting, authenticating, issuing RPCs, or exchanging media datagrams.
@@ -327,6 +330,7 @@ pub struct ClientSession {
     initial_channels: Vec<ChannelInfo>,
     initial_users: Vec<UserInfo>,
     initial_read_states: Vec<ReadStateInfo>,
+    initial_voice_channels: Vec<VoiceChannelParticipants>,
 }
 
 impl ClientSession {
@@ -425,6 +429,16 @@ impl ClientSession {
                                         warn!("client event queue full; dropped ChatEvent");
                                     }
                                 }
+                                Some(server_envelope::Payload::VoiceChannelParticipants(ev)) => {
+                                    if event_tx
+                                        .try_send(ServerEvent::VoiceChannelParticipants(ev))
+                                        .is_err()
+                                    {
+                                        warn!(
+                                            "client event queue full; dropped VoiceChannelParticipants"
+                                        );
+                                    }
+                                }
                                 _ => {}
                             },
                             Err(e) => {
@@ -451,6 +465,7 @@ impl ClientSession {
                     initial_channels: ok.channels,
                     initial_users: ok.users,
                     initial_read_states: ok.read_states,
+                    initial_voice_channels: ok.voice_channels,
                 })
             }
             Some(server_auth_response::Result::Err(err)) => {
@@ -497,6 +512,11 @@ impl ClientSession {
     /// Returns the per-channel read markers received in the initial auth snapshot.
     pub fn initial_read_states(&self) -> &[ReadStateInfo] {
         &self.initial_read_states
+    }
+
+    /// Returns who was in each occupied voice channel at auth time.
+    pub fn initial_voice_channels(&self) -> &[VoiceChannelParticipants] {
+        &self.initial_voice_channels
     }
 
     /// Awaits the next asynchronous server-pushed [`ServerEvent`], or `None` on disconnect.

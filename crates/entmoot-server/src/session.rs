@@ -1,6 +1,6 @@
 //! Authenticated QUIC peer session lifecycle, control RPC handling, and SFU media bridge.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -22,8 +22,8 @@ use entmoot_proto::wire::{
     MessageDeleted, Pong, ReactionsUpdated, Role, SendMessageResponse, ServerAuthResponse,
     ServerChallenge, ServerEnvelope, SetVoiceStateResponse, StartVideoStreamResponse,
     StopVideoStreamResponse, SubscribeVideoResponse, ToggleReactionResponse,
-    UnsubscribeVideoResponse, VideoCodec, VideoStreamKind, VoiceRoomEvent, chat_event,
-    client_envelope, server_auth_response, server_envelope,
+    UnsubscribeVideoResponse, VideoCodec, VideoStreamKind, VoiceChannelParticipants,
+    VoiceRoomEvent, chat_event, client_envelope, server_auth_response, server_envelope,
 };
 use entmoot_sfu::{
     DatagramSendError, DatagramSink, JoinVoicePeer, SfuError, SfuRegistry, StartVideoStreamParams,
@@ -129,7 +129,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
         };
 
         match authenticate(&mut send, &mut recv, &state).await {
-            Ok(Some(user)) => Some((send, recv, user)),
+            Ok(Some(authed)) => Some((send, recv, authed)),
             Ok(None) => {
                 // Flush the ServerAuthResponse::Err frame before dropping the QUIC connection.
                 let _ = send.finish();
@@ -145,7 +145,14 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
     })
     .await;
 
-    let (mut send, mut recv, user) = match handshake {
+    let (
+        mut send,
+        mut recv,
+        Authenticated {
+            user,
+            voice_channels,
+        },
+    ) = match handshake {
         Ok(Some(res)) => res,
         Ok(None) => return,
         Err(_) => {
@@ -171,13 +178,49 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
         let _ = send.finish();
     });
 
-    // Forward asynchronous SFU voice room events and broadcast chat events into the writer.
+    // Forward asynchronous SFU voice room events, voice channel participant changes and broadcast
+    // chat events into the writer.
     let (voice_ev_tx, mut voice_ev_rx) = mpsc::channel::<VoiceRoomEvent>(256);
     let mut chat_rx = state.chat_tx.subscribe();
+    let VoiceChannelFeed {
+        rx: mut voice_channels_rx,
+        mut occupied,
+    } = voice_channels;
+    let mut voice_channels_open = true;
+    let bridge_sfu = Arc::clone(&state.sfu);
     let event_outbound_tx = outbound_tx.clone();
     let event_bridge_task = tokio::spawn(async move {
         loop {
             tokio::select! {
+                update = voice_channels_rx.recv(), if voice_channels_open => {
+                    let updates = match update {
+                        Ok(update) => vec![update],
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(skipped, "voice channel subscriber lagged; resending all channels");
+                            let (rx, snapshot) = bridge_sfu.subscribe_voice_channels().await;
+                            voice_channels_rx = rx;
+                            resync_voice_channels(&occupied, snapshot)
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            voice_channels_open = false;
+                            Vec::new()
+                        }
+                    };
+                    for update in updates {
+                        if update.participants.is_empty() {
+                            occupied.remove(&update.channel_id);
+                        } else {
+                            occupied.insert(update.channel_id.clone());
+                        }
+                        let envelope = ServerEnvelope {
+                            reply_to: 0,
+                            payload: Some(server_envelope::Payload::VoiceChannelParticipants(update)),
+                        };
+                        if event_outbound_tx.send(envelope).await.is_err() {
+                            return;
+                        }
+                    }
+                }
                 maybe_voice = voice_ev_rx.recv() => {
                     let Some(ev) = maybe_voice else { break; };
                     let envelope = ServerEnvelope {
@@ -269,11 +312,41 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
     }
 }
 
+/// A user who passed the handshake, plus their subscription to voice channel changes.
+struct Authenticated {
+    user: UserRow,
+    voice_channels: VoiceChannelFeed,
+}
+
+/// Voice channel participant changes after the snapshot sent in `AuthSuccess`.
+struct VoiceChannelFeed {
+    rx: broadcast::Receiver<VoiceChannelParticipants>,
+    /// Channels the client was last told are occupied.
+    occupied: HashSet<String>,
+}
+
+/// Updates that bring a client that last saw `occupied` channels in step with `snapshot`:
+/// every occupied channel, plus an empty update for each channel that emptied meanwhile.
+fn resync_voice_channels(
+    occupied: &HashSet<String>,
+    snapshot: Vec<VoiceChannelParticipants>,
+) -> Vec<VoiceChannelParticipants> {
+    let emptied: Vec<VoiceChannelParticipants> = occupied
+        .iter()
+        .filter(|id| !snapshot.iter().any(|c| &c.channel_id == *id))
+        .map(|id| VoiceChannelParticipants {
+            channel_id: id.clone(),
+            participants: Vec::new(),
+        })
+        .collect();
+    snapshot.into_iter().chain(emptied).collect()
+}
+
 async fn authenticate(
     send: &mut quinn::SendStream,
     recv: &mut quinn::RecvStream,
     state: &ServerState,
-) -> Result<Option<UserRow>, FramingError> {
+) -> Result<Option<Authenticated>, FramingError> {
     let hello: ClientHello = read_proto_with_limit(recv, MAX_HANDSHAKE_FRAME_BYTES).await?;
     if hello.protocol_version != PROTOCOL_VERSION {
         send_auth_err(
@@ -453,6 +526,12 @@ async fn authenticate(
         }
     };
 
+    let (voice_channels_rx, voice_channels) = state.sfu.subscribe_voice_channels().await;
+    let occupied = voice_channels
+        .iter()
+        .map(|c| c.channel_id.clone())
+        .collect();
+
     write_proto(
         send,
         &ServerAuthResponse {
@@ -462,12 +541,19 @@ async fn authenticate(
                 channels,
                 users,
                 read_states,
+                voice_channels,
             })),
         },
     )
     .await?;
 
-    Ok(Some(user))
+    Ok(Some(Authenticated {
+        user,
+        voice_channels: VoiceChannelFeed {
+            rx: voice_channels_rx,
+            occupied,
+        },
+    }))
 }
 
 struct ControlSessionCtx<'a> {
@@ -1313,5 +1399,41 @@ fn auth_error_message(code: AuthErrorCode) -> &'static str {
         AuthErrorCode::AuthErrorInviteExpired => "invite code has expired",
         AuthErrorCode::AuthErrorInviteExhausted => "invite code has no remaining uses",
         _ => "authentication failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use entmoot_proto::wire::VoiceParticipant;
+
+    use super::*;
+
+    fn channel(id: &str, people: &[&str]) -> VoiceChannelParticipants {
+        VoiceChannelParticipants {
+            channel_id: id.to_string(),
+            participants: people
+                .iter()
+                .map(|user_id| VoiceParticipant {
+                    user_id: user_id.to_string(),
+                    ..VoiceParticipant::default()
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn resync_resends_occupied_channels_and_empties_vacated_ones() {
+        let occupied: HashSet<String> = ["lounge".to_string(), "lobby".to_string()].into();
+        let snapshot = vec![channel("lobby", &["bob"]), channel("studio", &["carol"])];
+        let mut updates = resync_voice_channels(&occupied, snapshot);
+        updates.sort_by(|a, b| a.channel_id.cmp(&b.channel_id));
+        assert_eq!(
+            updates,
+            vec![
+                channel("lobby", &["bob"]),
+                channel("lounge", &[]),
+                channel("studio", &["carol"]),
+            ]
+        );
     }
 }

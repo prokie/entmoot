@@ -29,7 +29,8 @@ use entmoot_client_core::{
 };
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::wire::{
-    ChannelInfo, ChannelKind, Role, UserInfo, VideoCodec, VideoStreamInfo, VoiceParticipant,
+    ChannelInfo, ChannelKind, Role, UserInfo, VideoCodec, VideoStreamInfo,
+    VoiceChannelParticipants, VoiceParticipant,
 };
 use iced::futures::{SinkExt, Stream};
 use iced::keyboard::{self, Key, Location};
@@ -193,6 +194,8 @@ struct ConnectedServerState {
     active_voice_channel: Option<String>,
     assigned_track_id: Option<u32>,
     voice_participants: Vec<VoiceParticipant>,
+    /// Who is in each occupied voice channel, joined or not, keyed by channel ID.
+    voice_channel_participants: HashMap<String, Vec<VoiceParticipant>>,
     /// User IDs the SFU reports as speaking in the joined voice channel.
     active_speakers: Vec<String>,
     /// Streams live in the joined voice channel, including our own.
@@ -789,6 +792,7 @@ impl EntmootApp {
                 channels,
                 users,
                 read_states,
+                voice_channels,
                 saved_servers,
             } => {
                 self.connecting_target = None;
@@ -823,6 +827,10 @@ impl EntmootApp {
                     active_voice_channel: None,
                     assigned_track_id: None,
                     voice_participants: Vec::new(),
+                    voice_channel_participants: voice_channels
+                        .into_iter()
+                        .map(|c| (c.channel_id, c.participants))
+                        .collect(),
                     active_speakers: Vec::new(),
                     video_streams: Vec::new(),
                     watched_streams: Vec::new(),
@@ -886,6 +894,19 @@ impl EntmootApp {
             ClientUpdate::VoiceParticipantsUpdated(participants) => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.voice_participants = participants;
+                }
+            }
+            ClientUpdate::VoiceChannelParticipantsUpdated(VoiceChannelParticipants {
+                channel_id,
+                participants,
+            }) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    if participants.is_empty() {
+                        conn.voice_channel_participants.remove(&channel_id);
+                    } else {
+                        conn.voice_channel_participants
+                            .insert(channel_id, participants);
+                    }
                 }
             }
             ClientUpdate::ActiveSpeakersUpdated(speakers) => {
@@ -1206,36 +1227,44 @@ impl EntmootApp {
                     .on_press(Message::JoinVoiceChannel(ch.id.clone())),
                 );
 
-                if in_this_voice {
-                    for p in &conn.voice_participants {
-                        let is_self = p.user_id == conn.self_user.id;
-                        let speaking = self.is_participant_speaking(p, is_self);
-                        let mut status_tags = String::new();
-                        if p.self_deafened {
-                            status_tags.push_str(" [deaf]");
-                        } else if p.self_muted {
-                            status_tags.push_str(" [muted]");
-                        }
-                        let dot = container(Space::new().width(8).height(8))
-                            .style(theme::speaking_dot_style(speaking));
-                        voice_list = voice_list.push(
-                            container(
-                                row![
-                                    dot,
-                                    text(format!("{}{}", p.display_name, status_tags))
-                                        .size(13)
-                                        .color(if speaking {
-                                            theme::SPEAKING_GREEN
-                                        } else {
-                                            theme::TEXT_MUTED
-                                        }),
-                                ]
-                                .spacing(8)
-                                .align_y(Alignment::Center),
-                            )
-                            .padding([2, 22]),
-                        );
+                // Our own room's list comes from its room events, which also carry our own
+                // mute/deafen changes right away; other rooms come from server-wide updates.
+                let participants: &[VoiceParticipant] = if in_this_voice {
+                    &conn.voice_participants
+                } else {
+                    conn.voice_channel_participants
+                        .get(&ch.id)
+                        .map_or(&[], Vec::as_slice)
+                };
+                for p in participants {
+                    let is_self = p.user_id == conn.self_user.id;
+                    // Speaking state is only known for the room we are in.
+                    let speaking = in_this_voice && self.is_participant_speaking(p, is_self);
+                    let mut status_tags = String::new();
+                    if p.self_deafened {
+                        status_tags.push_str(" [deaf]");
+                    } else if p.self_muted {
+                        status_tags.push_str(" [muted]");
                     }
+                    let dot = container(Space::new().width(8).height(8))
+                        .style(theme::speaking_dot_style(speaking));
+                    voice_list = voice_list.push(
+                        container(
+                            row![
+                                dot,
+                                text(format!("{}{}", p.display_name, status_tags))
+                                    .size(13)
+                                    .color(if speaking {
+                                        theme::SPEAKING_GREEN
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    }),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([2, 22]),
+                    );
                 }
             }
             body = body.push(voice_list);

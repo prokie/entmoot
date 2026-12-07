@@ -15,7 +15,8 @@ use entmoot_audio::{
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::wire::{
     ChannelInfo, ChannelKind, ChatEvent, ChatMessage, ReadStateInfo, Role, StartVideoStreamRequest,
-    UserInfo, VideoStreamInfo, VideoStreamKind, VoiceParticipant, voice_room_event,
+    UserInfo, VideoStreamInfo, VideoStreamKind, VoiceChannelParticipants, VoiceParticipant,
+    voice_room_event,
 };
 use entmoot_video::{
     CaptureConfig, CaptureError, CaptureTargetInfo, FfmpegVideoEncoder, ScreenCaptureStream,
@@ -234,6 +235,8 @@ pub enum ClientUpdate {
         users: Vec<UserInfo>,
         /// Initial per-channel read markers for unread badge computation.
         read_states: Vec<ReadStateInfo>,
+        /// Who is in each occupied voice channel.
+        voice_channels: Vec<VoiceChannelParticipants>,
         /// Updated list of saved server bookmarks.
         saved_servers: Vec<SavedServer>,
     },
@@ -261,6 +264,9 @@ pub enum ClientUpdate {
     },
     /// Participant joined, left, or updated mute/deafen state in the active voice room.
     VoiceParticipantsUpdated(Vec<VoiceParticipant>),
+    /// Someone joined, left, muted or deafened in any voice channel, joined or not; replaces that
+    /// channel's participant list (empty once nobody is left).
+    VoiceChannelParticipantsUpdated(VoiceChannelParticipants),
     /// The SFU's set of participants speaking in the active voice room changed (sorted user IDs).
     ActiveSpeakersUpdated(Vec<String>),
     /// Active video streams in the joined voice room changed (started or stopped).
@@ -482,6 +488,12 @@ pub async fn run_client_actor(
                     }
                     Some(ServerEvent::Chat(ev)) => {
                         let _ = actor.update_tx.send(ClientUpdate::ChatEvent(ev)).await;
+                    }
+                    Some(ServerEvent::VoiceChannelParticipants(ev)) => {
+                        let _ = actor
+                            .update_tx
+                            .send(ClientUpdate::VoiceChannelParticipantsUpdated(ev))
+                            .await;
                     }
                     None => {
                         warn!("server control stream closed unexpectedly");
@@ -830,6 +842,7 @@ impl ActorState {
                         let channels = session.initial_channels().to_vec();
                         let users = session.initial_users().to_vec();
                         let read_states = session.initial_read_states().to_vec();
+                        let voice_channels = session.initial_voice_channels().to_vec();
 
                         if !name.is_empty() {
                             self.config.display_name = name;
@@ -868,6 +881,7 @@ impl ActorState {
                                 channels,
                                 users,
                                 read_states,
+                                voice_channels,
                                 saved_servers: self.config.servers.clone(),
                             })
                             .await;

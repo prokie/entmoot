@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use entmoot_proto::media::{AudioPacketHeader, VideoGopHeader};
 use entmoot_proto::wire::{
-    ActiveSpeakers, VideoCodec, VideoStreamInfo, VideoStreamKind, VoiceParticipant, VoiceRoomEvent,
-    voice_room_event,
+    ActiveSpeakers, VideoCodec, VideoStreamInfo, VideoStreamKind, VoiceChannelParticipants,
+    VoiceParticipant, VoiceRoomEvent, voice_room_event,
 };
 use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
@@ -32,6 +32,10 @@ const SPEAKER_HOLD: Duration = Duration::from_millis(300);
 
 /// Interval between the active-speaker sweeps run by [`SfuRegistry::spawn_active_speaker_task`].
 pub const ACTIVE_SPEAKER_SWEEP_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Updates a [`SfuRegistry::subscribe_voice_channels`] receiver may fall behind by before it
+/// lags and has to resubscribe.
+const VOICE_CHANNEL_UPDATES_CAPACITY: usize = 256;
 
 /// Errors produced when enqueueing an outgoing media datagram onto a peer transport.
 #[derive(Debug, Error)]
@@ -259,6 +263,8 @@ pub struct SfuRegistry {
     started_at: Instant,
     next_track_id: AtomicU32,
     inner: RwLock<RegistryInner>,
+    /// Participant list of a voice channel, sent (under the write lock) whenever it changes.
+    voice_channels_tx: broadcast::Sender<VoiceChannelParticipants>,
 }
 
 impl Default for SfuRegistry {
@@ -270,6 +276,7 @@ impl Default for SfuRegistry {
                 rooms: HashMap::new(),
                 user_room: HashMap::new(),
             }),
+            voice_channels_tx: broadcast::channel(VOICE_CHANNEL_UPDATES_CAPACITY).0,
         }
     }
 }
@@ -283,6 +290,36 @@ impl SfuRegistry {
     /// Returns the number of currently occupied voice rooms.
     pub async fn room_count(&self) -> usize {
         self.inner.read().await.rooms.len()
+    }
+
+    /// Subscribes to voice channel participant changes and returns the participants of every
+    /// occupied channel at the moment of subscribing, sorted by channel ID. The receiver gets
+    /// exactly the changes made after that snapshot; a channel that empties is sent with no
+    /// participants.
+    pub async fn subscribe_voice_channels(
+        &self,
+    ) -> (
+        broadcast::Receiver<VoiceChannelParticipants>,
+        Vec<VoiceChannelParticipants>,
+    ) {
+        // Updates are only sent under the write lock, so none can slip between the two.
+        let inner = self.inner.read().await;
+        let rx = self.voice_channels_tx.subscribe();
+        let mut snapshot: Vec<VoiceChannelParticipants> = inner
+            .rooms
+            .keys()
+            .map(|channel_id| channel_participants(&inner.rooms, channel_id))
+            .collect();
+        snapshot.sort_by(|a, b| a.channel_id.cmp(&b.channel_id));
+        (rx, snapshot)
+    }
+
+    /// Sends `channel_id`'s current participants to [`Self::subscribe_voice_channels`] receivers.
+    fn publish_voice_channel(&self, rooms: &HashMap<String, VoiceRoom>, channel_id: &str) {
+        // Fails only when nobody is subscribed.
+        let _ = self
+            .voice_channels_tx
+            .send(channel_participants(rooms, channel_id));
     }
 
     /// Joins `peer` into `channel_id`, cleanly leaving any previously joined voice channel first.
@@ -300,6 +337,9 @@ impl SfuRegistry {
         // Leave previous room if switching channels or rejoining.
         if let Some(prev_channel) = inner.user_room.remove(&user_id) {
             remove_peer_from_room(&mut inner.rooms, &prev_channel, &user_id);
+            if prev_channel != channel_id {
+                self.publish_voice_channel(&inner.rooms, &prev_channel);
+            }
         }
 
         let connection_id = peer.connection_id;
@@ -342,6 +382,7 @@ impl SfuRegistry {
         let active_speaker_user_ids = active_speaker_ids(room);
 
         inner.user_room.insert(user_id.clone(), channel_id.clone());
+        self.publish_voice_channel(&inner.rooms, &channel_id);
 
         info!(
             %user_id,
@@ -385,6 +426,7 @@ impl SfuRegistry {
         }
         inner.user_room.remove(user_id);
         remove_peer_from_room(&mut inner.rooms, &channel_id, user_id);
+        self.publish_voice_channel(&inner.rooms, &channel_id);
         info!(%user_id, %channel_id, connection_id, "peer left voice room");
         Some(channel_id)
     }
@@ -425,6 +467,7 @@ impl SfuRegistry {
                 send_room_event(&other.events_tx, &other.user_id, event.clone());
             }
         }
+        self.publish_voice_channel(&inner.rooms, &channel_id);
 
         info!(%user_id, %channel_id, self_muted, self_deafened, "updated peer voice state");
         Some(updated)
@@ -1241,6 +1284,22 @@ fn remove_peer_from_room(rooms: &mut HashMap<String, VoiceRoom>, channel_id: &st
     }
 }
 
+/// Everyone in `channel_id`, sorted by display name (none if the room no longer exists).
+fn channel_participants(
+    rooms: &HashMap<String, VoiceRoom>,
+    channel_id: &str,
+) -> VoiceChannelParticipants {
+    let mut participants: Vec<VoiceParticipant> = rooms
+        .get(channel_id)
+        .map(|room| room.peers.values().map(VoicePeer::to_wire).collect())
+        .unwrap_or_default();
+    participants.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+    VoiceChannelParticipants {
+        channel_id: channel_id.to_string(),
+        participants,
+    }
+}
+
 /// Sorted user IDs of the peers the latest active-speaker sweep counted as speaking.
 fn active_speaker_ids(room: &VoiceRoom) -> Vec<String> {
     let mut ids: Vec<String> = room
@@ -1546,6 +1605,80 @@ mod tests {
         sfu.leave_voice("alice", 1).await;
         assert_eq!(speaker_events(&mut bob_ev), vec![Vec::<String>::new()]);
         assert_eq!(speaker_events(&mut carol_ev).last(), Some(&Vec::new()));
+    }
+
+    /// Drains queued voice channel updates as `(channel_id, [(user_id, muted)])`.
+    fn channel_updates(
+        rx: &mut broadcast::Receiver<VoiceChannelParticipants>,
+    ) -> Vec<(String, Vec<(String, bool)>)> {
+        let mut updates = Vec::new();
+        while let Ok(update) = rx.try_recv() {
+            let people = update
+                .participants
+                .into_iter()
+                .map(|p| (p.user_id, p.self_muted))
+                .collect();
+            updates.push((update.channel_id, people));
+        }
+        updates
+    }
+
+    #[tokio::test]
+    async fn voice_channel_participants_are_published_to_subscribers() {
+        let sfu = SfuRegistry::new();
+        let (mut rx, snapshot) = sfu.subscribe_voice_channels().await;
+        assert!(snapshot.is_empty());
+
+        let (alice_peer, _alice_ev, _alice_vrx) = join_peer("alice", 1);
+        sfu.join_voice("lounge", alice_peer).await;
+        let alice = || ("alice".to_string(), false);
+        assert_eq!(
+            channel_updates(&mut rx),
+            vec![("lounge".to_string(), vec![alice()])]
+        );
+
+        // A late subscriber starts from a snapshot instead of the history.
+        let (bob_peer, _bob_ev, _bob_vrx) = join_peer("bob", 2);
+        sfu.join_voice("lobby", bob_peer).await;
+        let (mut late_rx, snapshot) = sfu.subscribe_voice_channels().await;
+        let snapshot: Vec<(String, usize)> = snapshot
+            .into_iter()
+            .map(|c| (c.channel_id, c.participants.len()))
+            .collect();
+        assert_eq!(
+            snapshot,
+            vec![("lobby".to_string(), 1), ("lounge".to_string(), 1)]
+        );
+        assert!(channel_updates(&mut late_rx).is_empty());
+
+        sfu.set_voice_state("alice", 1, true, false).await.unwrap();
+        let alice_muted = ("alice".to_string(), true);
+        let bob = ("bob".to_string(), false);
+        assert_eq!(
+            channel_updates(&mut late_rx),
+            vec![("lounge".to_string(), vec![alice_muted])]
+        );
+
+        // Switching channels updates both; leaving empties the channel.
+        let (alice_peer, _alice_ev2, _alice_vrx2) = join_peer("alice", 1);
+        sfu.join_voice("lobby", alice_peer).await;
+        assert_eq!(
+            channel_updates(&mut late_rx),
+            vec![
+                ("lounge".to_string(), vec![]),
+                ("lobby".to_string(), vec![alice(), bob.clone()]),
+            ]
+        );
+        sfu.leave_voice("alice", 1).await;
+        sfu.leave_voice("bob", 2).await;
+        assert_eq!(
+            channel_updates(&mut late_rx),
+            vec![
+                ("lobby".to_string(), vec![bob]),
+                ("lobby".to_string(), vec![]),
+            ]
+        );
+        assert_eq!(channel_updates(&mut rx).len(), 6);
     }
 
     #[tokio::test]
