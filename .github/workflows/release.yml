@@ -64,6 +64,10 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows-x64
+
       - name: Build
         run: cargo build --release --locked -p entmoot-app -p entmoot-server
 
@@ -95,12 +99,19 @@ jobs:
           Get-ChildItem $out | Format-Table Name, Length
           Compress-Archive -Path $out -DestinationPath "$env:PACKAGE.zip"
 
-      - name: Check that the app finds its DLLs
+      - name: Check that the packaged binaries find their DLLs
         shell: pwsh
         run: |
           # Only the package folder and Windows itself: FFmpeg's own bin/ must not be on PATH.
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-          $exe = Join-Path $env:RUNNER_TEMP "$env:PACKAGE\entmoot-app.exe"
+          $dir = Join-Path $env:RUNNER_TEMP $env:PACKAGE
+
+          & (Join-Path $dir "entmoot-server.exe") --help | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "entmoot-server --help failed (exit code $LASTEXITCODE)"
+          }
+
+          $exe = Join-Path $dir "entmoot-app.exe"
           $app = Start-Process -FilePath $exe -PassThru
           $null = $app.Handle  # Without an open handle, ExitCode stays empty after exit.
           if ($app.WaitForExit(15000)) {
@@ -134,7 +145,14 @@ jobs:
       - uses: docker/setup-buildx-action@v4
 
       - name: Build the static binary
-        run: docker buildx build -f deploy/Dockerfile --target binary --output type=local,dest=dist .
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile
+          target: binary
+          outputs: type=local,dest=dist
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Package
         run: |
@@ -153,7 +171,7 @@ jobs:
   release:
     name: Draft release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [windows, linux-server]
+    needs: [version, windows, linux-server]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -162,22 +180,53 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Release notes
-        uses: orhun/git-cliff-action@v4
+      - uses: taiki-e/install-action@v2
         with:
-          config: cliff.toml
-          args: --latest --strip header
-        env:
-          OUTPUT: release-notes.md
+          tool: git-cliff
 
       - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
 
+      - name: Generate checksums
+        run: |
+          (cd dist && sha256sum entmoot-* > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Write the release notes
+        run: |
+          tag="$GITHUB_REF_NAME"
+          ver="${{ needs.version.outputs.version }}"
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
+          win="entmoot-$ver-windows-x64.zip"
+          srv="entmoot-server-$ver-linux-x64.tar.gz"
+          {
+            echo "## Download"
+            echo
+            echo "| System | Download |"
+            echo "| --- | --- |"
+            echo "| Windows (x86-64, app + server) | [$win]($base/$win) |"
+            echo "| Linux server (x86-64, static) | [$srv]($base/$srv) |"
+            echo "| Checksums | [SHA256SUMS.txt]($base/SHA256SUMS.txt) |"
+            echo
+            echo "On Windows, unzip and run \`entmoot-app.exe\` (SmartScreen will prompt on first run: click **More info** -> **Run anyway**). On Linux, build the desktop app from source; see the [README](https://github.com/$GITHUB_REPOSITORY/blob/$tag/README.md) and [self-hosting guide](https://github.com/$GITHUB_REPOSITORY/blob/$tag/docs/self-hosting.md)."
+            echo
+            git cliff --latest --strip all
+            previous=$(git describe --tags --abbrev=0 "$tag^" 2>/dev/null || true)
+            if [ -n "$previous" ]; then
+              echo
+              echo "**Full changes:** https://github.com/$GITHUB_REPOSITORY/compare/$previous...$tag"
+            fi
+          } > release-notes.md
+          cat release-notes.md
+
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
-            --draft --title "Entmoot $GITHUB_REF_NAME" --notes-file release-notes.md
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --title "Entmoot $GITHUB_REF_NAME" \
+            --notes-file release-notes.md

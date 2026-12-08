@@ -1,9 +1,18 @@
+# Runs formatting, lints, tests, and doc checks on every push to main and pull request
+# that touches build inputs.
 name: CI
 
 on:
   push:
     branches: [main]
+    paths: &rust-paths
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - ".github/workflows/ci.yml"
   pull_request:
+    paths: *rust-paths
   workflow_dispatch:
 
 permissions:
@@ -23,23 +32,18 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  fmt:
-    name: Format
+  linux:
+    name: Linux
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: clippy, rustfmt
 
-      - run: cargo fmt --all -- --check
-
-  linux:
-    name: Linux
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
+      - name: Format
+        run: cargo fmt --all -- --check
 
       - name: Install system dependencies
         run: |
@@ -58,22 +62,18 @@ jobs:
             libopus-dev \
             mesa-vulkan-drivers
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-
       - uses: Swatinem/rust-cache@v2
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Doc
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps
+        run: cargo doc --workspace --no-deps --locked
 
   windows:
     name: Windows
@@ -109,12 +109,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Doc
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps
+        run: cargo doc --workspace --no-deps --locked
