@@ -26,7 +26,7 @@ pub use capture::{
     start_screen_capture, start_webcam_capture,
 };
 pub use decoder::{FfmpegVideoDecoder, VideoDecoder};
-pub use encoder::{FfmpegVideoEncoder, VideoEncoder, VideoEncoderConfig};
+pub use encoder::{EncodeStageTimes, FfmpegVideoEncoder, VideoEncoder, VideoEncoderConfig};
 pub use probe::{
     DecoderBackendKind, EncoderBackendKind, ProbedDecoder, ProbedEncoder, VideoCapabilities,
     probe_capabilities,

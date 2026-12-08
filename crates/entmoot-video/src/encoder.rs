@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::ffi::{CString, c_int};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use entmoot_proto::media::VideoCodecId;
@@ -118,6 +119,17 @@ impl VideoEncoderConfig {
     }
 }
 
+/// Time one [`VideoEncoder::encode`] call spent in each stage, for telemetry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EncodeStageTimes {
+    /// Converting (or copying) the frame into the encoder's input pixel format on the CPU.
+    pub convert: Duration,
+    /// Uploading the converted frame into GPU memory (zero for encoders that read CPU memory).
+    pub upload: Duration,
+    /// Submitting the frame to the codec and collecting the packets it emits.
+    pub encode: Duration,
+}
+
 /// Abstract low-latency video encoder seam (Stage 1: FFmpeg `libavcodec`; Stage 2: Vulkan Video).
 pub trait VideoEncoder: Send {
     /// Bitstream codec produced by this encoder.
@@ -155,6 +167,12 @@ pub trait VideoEncoder: Send {
 
     /// Flushes any delayed packets out of the encoder pipeline at stream shutdown.
     fn flush(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<(), VideoError>;
+
+    /// Stage times of the last successful [`Self::encode`] call (zero if the backend doesn't
+    /// measure them).
+    fn last_stage_times(&self) -> EncodeStageTimes {
+        EncodeStageTimes::default()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -319,6 +337,7 @@ pub struct FfmpegVideoEncoder {
     pending_pts_us: VecDeque<u64>,
     force_keyframe: bool,
     unrecognized_options: Vec<String>,
+    last_stage_times: EncodeStageTimes,
 }
 
 impl FfmpegVideoEncoder {
@@ -505,6 +524,7 @@ impl FfmpegVideoEncoder {
             pending_pts_us: VecDeque::with_capacity(8),
             force_keyframe: true,
             unrecognized_options,
+            last_stage_times: EncodeStageTimes::default(),
         })
     }
 
@@ -677,7 +697,10 @@ impl VideoEncoder for FfmpegVideoEncoder {
         out: &mut Vec<EncodedVideoPacket>,
     ) -> Result<(), VideoError> {
         frame.validate()?;
+        let started = Instant::now();
         self.copy_or_convert_into_sw_frame(frame)?;
+        let converted = Instant::now();
+        let mut uploaded = converted;
 
         let frame_pts = self.next_frame_idx;
         self.next_frame_idx += 1;
@@ -708,6 +731,7 @@ impl VideoEncoder for FfmpegVideoEncoder {
                 raw::av_hwframe_transfer_data(hw_frame.as_ptr(), self.sw_frame.as_ptr(), 0)
             };
             check_av(xfer_rc, "av_hwframe_transfer_data")?;
+            uploaded = Instant::now();
 
             let raw_hw = hw_frame.as_mut();
             raw_hw.pts = frame_pts;
@@ -731,7 +755,13 @@ impl VideoEncoder for FfmpegVideoEncoder {
             return Err(e);
         }
 
-        self.drain_packets(out)
+        self.drain_packets(out)?;
+        self.last_stage_times = EncodeStageTimes {
+            convert: converted - started,
+            upload: uploaded - converted,
+            encode: uploaded.elapsed(),
+        };
+        Ok(())
     }
 
     fn flush(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<(), VideoError> {
@@ -741,6 +771,10 @@ impl VideoEncoder for FfmpegVideoEncoder {
             check_av(rc, "avcodec_send_frame(flush)")?;
         }
         self.drain_packets(out)
+    }
+
+    fn last_stage_times(&self) -> EncodeStageTimes {
+        self.last_stage_times
     }
 }
 

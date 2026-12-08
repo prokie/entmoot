@@ -65,6 +65,15 @@ pub struct VideoPublishTelemetry {
     pub bytes_sent: u64,
     /// Capture frames dropped because a newer frame arrived before encoding finished.
     pub capture_dropped_frames: u64,
+    /// Cumulative frames the capture source delivered (encoded, dropped, or skipped to keep to
+    /// the target frame rate).
+    pub frames_captured: u64,
+    /// Average time to convert a frame to the encoder's pixel format on the CPU, in ms.
+    pub convert_ms: f32,
+    /// Average time to upload a converted frame to the GPU, in ms (zero for CPU encoders).
+    pub upload_ms: f32,
+    /// Average time the codec took to encode a frame, in ms.
+    pub encode_ms: f32,
     /// Cumulative paired screen/game audio Opus datagrams sent.
     pub audio_packets_sent: u64,
 }

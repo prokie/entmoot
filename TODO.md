@@ -48,6 +48,8 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [ ] Keep video from delaying voice: a separate media connection on the same UDP port, or SFU egress pacing with priority queues.
 - [x] `wgpu` NV12 → RGB (BT.709 limited range) shader widget in Iced (`entmoot-app/src/video_tile.rs`), fed by the `VideoFrameSlot` outside Elm messages; textures are re-uploaded only on a new generation.
 - [ ] Downscale large streams cleanly in small tiles (bilinear sampling without mipmaps aliases text when 4K is shown at a fraction of its size).
+- [x] Encode pacing on a fixed frame grid: spacing was counted from the end of the previous encode, so an 8 ms encode capped a 60 fps share at 48 fps. The sharing stats now show the capture rate and the average convert / upload / encode time per frame (`screen_encode_bench [WxH]` measures the same offline).
+- [ ] Multi-threaded colour conversion (`sws_scale_frame` with `threads`, FFmpeg ≥ 5) for 4K60: BGRx → NV12 takes 6.6 ms of the 16.7 ms frame budget at 4K (1.7 ms at 1080p), on top of an 8.5 ms VA-API encode.
 - [ ] Milestone: 1440p60 / 4K60 at 15–35 Mbps game streaming with crisp text and per-app audio.
 
 ## Phase 5 — Webcams, Polish & Release
@@ -62,7 +64,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [ ] Packaging, still open: Linux app (AppImage or Flatpak, which must bundle or match FFmpeg 6.1+), Windows installer and code signing (SmartScreen warns today), a published Docker image.
 - [x] Docs: self-hosting guide (`docs/self-hosting.md`).
 - [ ] Docs: protocol spec and ADRs (`docs/`).
-- [ ] Optional Stage 2: Vulkan Video (`gpu-video`) + D3D11/DMA-BUF zero-copy GPU pipeline.
+- [ ] Optional Stage 2: Vulkan Video (`gpu-video`) + D3D11/DMA-BUF zero-copy GPU pipeline. Linux VA-API first: PipeWire DMA-BUF with DRM modifiers, imported as VA surfaces and converted to NV12 by VA-API video processing, falling back to CPU buffers if the import fails. Removes the compositor's GPU readback, the capture copy, the CPU conversion and the upload.
 
 ## Identity, TLS & Server
 - [ ] Store the Ed25519 identity in the OS keyring or an encrypted keyfile (it is a plain 0600 PEM today).

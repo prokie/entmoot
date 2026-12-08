@@ -325,19 +325,25 @@ impl EntmootApp {
             .align_y(Alignment::Center),
         );
 
-        for (state, telemetry, frames_counter, bytes_counter, verb) in [
+        for (state, telemetry, [frames_counter, bytes_counter, captured_counter], verb) in [
             (
                 &conn.screen_share,
                 self.video_telemetry.publishing.as_ref(),
-                Counter::PublishFrames,
-                Counter::PublishBytes,
+                [
+                    Counter::PublishFrames,
+                    Counter::PublishBytes,
+                    Counter::PublishCaptured,
+                ],
                 "Sharing",
             ),
             (
                 &conn.webcam,
                 self.video_telemetry.webcam_publishing.as_ref(),
-                Counter::WebcamFrames,
-                Counter::WebcamBytes,
+                [
+                    Counter::WebcamFrames,
+                    Counter::WebcamBytes,
+                    Counter::WebcamCaptured,
+                ],
                 "Camera live",
             ),
         ] {
@@ -353,13 +359,24 @@ impl EntmootApp {
                             .rates
                             .rate(frames_counter)
                             .map_or_else(|| "–".to_string(), |fps| format!("{fps:.0}"));
+                        let captured = self
+                            .rates
+                            .rate(captured_counter)
+                            .map_or_else(|| "–".to_string(), |fps| format!("{fps:.0}"));
                         let sent = self
                             .rates
                             .rate(bytes_counter)
                             .map_or_else(|| "–".to_string(), |b| format_bitrate(b * 8.0));
+                        // Where each frame's time goes; the three must fit in 1/target_fps.
+                        let upload = if p.upload_ms > 0.0 {
+                            format!(" + upload {:.1}", p.upload_ms)
+                        } else {
+                            String::new()
+                        };
                         format!(
-                            "  •  {fps}/{} fps  •  {sent} of {} kbps  •  {} capture drops",
-                            p.target_fps, p.bitrate_kbps, p.capture_dropped_frames
+                            "  •  {fps}/{} fps ({captured} captured)  •  {sent} of {} kbps  •  \
+                             convert {:.1}{upload} + encode {:.1} ms",
+                            p.target_fps, p.bitrate_kbps, p.convert_ms, p.encode_ms
                         )
                     })
                     .unwrap_or_default();

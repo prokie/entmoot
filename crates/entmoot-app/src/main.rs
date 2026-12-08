@@ -1067,12 +1067,16 @@ impl EntmootApp {
                         .sample(Counter::PublishFrames, publishing.frames_sent, now);
                     self.rates
                         .sample(Counter::PublishBytes, publishing.bytes_sent, now);
+                    self.rates
+                        .sample(Counter::PublishCaptured, publishing.frames_captured, now);
                 }
                 if let Some(webcam) = &snap.webcam_publishing {
                     self.rates
                         .sample(Counter::WebcamFrames, webcam.frames_sent, now);
                     self.rates
                         .sample(Counter::WebcamBytes, webcam.bytes_sent, now);
+                    self.rates
+                        .sample(Counter::WebcamCaptured, webcam.frames_captured, now);
                 }
                 for (track_id, watching) in &snap.watching {
                     self.rates.sample(
@@ -1105,6 +1109,7 @@ impl EntmootApp {
                 }
                 self.rates.forget(Counter::PublishFrames);
                 self.rates.forget(Counter::PublishBytes);
+                self.rates.forget(Counter::PublishCaptured);
             }
             ClientUpdate::WebcamStarted {
                 info,
@@ -1125,6 +1130,7 @@ impl EntmootApp {
                 }
                 self.rates.forget(Counter::WebcamFrames);
                 self.rates.forget(Counter::WebcamBytes);
+                self.rates.forget(Counter::WebcamCaptured);
             }
             ClientUpdate::VideoStreamWatching {
                 track_id,

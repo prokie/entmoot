@@ -90,6 +90,11 @@ struct SharedPublishState {
     keyframes_sent: AtomicU64,
     bytes_sent: AtomicU64,
     capture_dropped_frames: AtomicU64,
+    frames_captured: AtomicU64,
+    /// Running averages of the encoder's stage times, in microseconds.
+    convert_avg_us: AtomicU32,
+    upload_avg_us: AtomicU32,
+    encode_avg_us: AtomicU32,
     audio_packets_sent: AtomicU64,
 }
 
@@ -128,9 +133,17 @@ impl VideoPublishControl {
             keyframes_sent: self.shared.keyframes_sent.load(Ordering::Relaxed),
             bytes_sent: self.shared.bytes_sent.load(Ordering::Relaxed),
             capture_dropped_frames: self.shared.capture_dropped_frames.load(Ordering::Relaxed),
+            frames_captured: self.shared.frames_captured.load(Ordering::Relaxed),
+            convert_ms: average_ms(&self.shared.convert_avg_us),
+            upload_ms: average_ms(&self.shared.upload_avg_us),
+            encode_ms: average_ms(&self.shared.encode_avg_us),
             audio_packets_sent: self.shared.audio_packets_sent.load(Ordering::Relaxed),
         }
     }
+}
+
+fn average_ms(avg_us: &AtomicU32) -> f32 {
+    avg_us.load(Ordering::Relaxed) as f32 / 1000.0
 }
 
 /// Active screen/game video publisher owning capture → encode, QUIC GOP TX, and optional stereo
@@ -173,6 +186,10 @@ impl VideoPublishEngine {
             keyframes_sent: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             capture_dropped_frames: AtomicU64::new(0),
+            frames_captured: AtomicU64::new(0),
+            convert_avg_us: AtomicU32::new(0),
+            upload_avg_us: AtomicU32::new(0),
+            encode_avg_us: AtomicU32::new(0),
             audio_packets_sent: AtomicU64::new(0),
         });
 
@@ -314,6 +331,56 @@ struct PublishedPacket {
     height: u32,
 }
 
+/// Paces encodes to the target frame rate on a fixed grid of `interval`-spaced slots.
+///
+/// A frame may be encoded up to a quarter interval early, so capture jitter doesn't skip frames,
+/// and a capture faster than the target (a 144 Hz monitor) is thinned out to it. The grid doesn't
+/// move when an encode is slow, so an encode that takes most of the interval doesn't delay every
+/// later frame.
+struct FramePacer {
+    interval: Duration,
+    early: Duration,
+    /// Slot of the next frame to encode; `None` until the first encode.
+    next_due: Option<Instant>,
+}
+
+impl FramePacer {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            early: interval / 4,
+            next_due: None,
+        }
+    }
+
+    /// How long until a frame may be encoded (zero if it may be now).
+    fn wait(&self, now: Instant) -> Duration {
+        self.next_due.map_or(Duration::ZERO, |due| {
+            due.saturating_duration_since(now + self.early)
+        })
+    }
+
+    /// Records a frame whose encode started at `at`.
+    fn encoded(&mut self, at: Instant) {
+        let next_slot = self.next_due.unwrap_or(at) + self.interval;
+        // After a pause (a static screen) the grid is far behind: restart it from `at`.
+        self.next_due = Some(next_slot.max(at + self.interval - self.early));
+    }
+}
+
+/// Folds `sample` into the running average in `avg_us` (about the last 16 frames). Only the
+/// encode thread writes it.
+fn update_average_us(avg_us: &AtomicU32, sample: Duration) {
+    let sample = u32::try_from(sample.as_micros()).unwrap_or(u32::MAX);
+    let old = avg_us.load(Ordering::Relaxed);
+    let new = if old == 0 {
+        sample
+    } else {
+        old - old / 16 + sample / 16
+    };
+    avg_us.store(new, Ordering::Relaxed);
+}
+
 /// How long a new capture size must hold before the encoder switches to it.
 const RESIZE_SETTLE: Duration = Duration::from_millis(250);
 
@@ -439,12 +506,11 @@ fn run_video_encode_loop(
     mut preview: Option<PreviewFeed>,
 ) {
     let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps_num.max(1)));
-    // Allow minor compositor vsync jitter (75% of interval) without falsely dropping 60 Hz frames,
-    // while decimating higher refresh-rate monitors (e.g. 240 Hz -> 60 fps).
-    let min_encode_spacing = frame_interval.mul_f64(0.75);
     let idle_wait = frame_interval.min(Duration::from_millis(20));
-    let mut last_encode_at: Option<Instant> = None;
-    // Newest captured frame not encoded yet (held back by `min_encode_spacing`), with the instant
+    let mut pacer = FramePacer::new(frame_interval);
+    // Frames taken from the capture; the capture's own drop count adds the ones it overwrote.
+    let mut frames_received: u64 = 0;
+    // Newest captured frame not encoded yet (held back by `pacer`), with the instant
     // it arrived. A newer capture replaces it.
     let mut pending: Option<(VideoFrame, Instant)> = None;
     // Last encoded frame, kept (not cloned) so a static screen can be re-encoded as an IDR.
@@ -469,18 +535,21 @@ fn run_video_encode_loop(
 
         // While a frame is held back, wake when it becomes due so the last frame of a burst
         // (e.g. the final keystroke before the screen goes static) is still encoded.
-        let wait = match (&pending, last_encode_at) {
-            (Some(_), Some(at)) => min_encode_spacing
-                .saturating_sub(at.elapsed())
-                .min(idle_wait),
-            (Some(_), None) => Duration::ZERO,
-            (None, _) => idle_wait,
+        let wait = if pending.is_some() {
+            pacer.wait(Instant::now()).min(idle_wait)
+        } else {
+            idle_wait
         };
         match capture.recv_frame_timeout(wait) {
             CaptureRecv::Frame(frame) => {
+                let dropped = capture.dropped_frames();
+                frames_received += 1;
                 shared
                     .capture_dropped_frames
-                    .store(capture.dropped_frames(), Ordering::Relaxed);
+                    .store(dropped, Ordering::Relaxed);
+                shared
+                    .frames_captured
+                    .store(frames_received + dropped, Ordering::Relaxed);
                 resize.observe(
                     compute_encode_dimensions(
                         frame.width,
@@ -531,7 +600,7 @@ fn run_video_encode_loop(
         }
 
         let pli = shared.pli_requested.load(Ordering::Acquire);
-        let spacing_ok = last_encode_at.is_none_or(|at| at.elapsed() >= min_encode_spacing);
+        let spacing_ok = pacer.wait(Instant::now()).is_zero();
         let next = if pending.is_some() && (spacing_ok || pli) {
             pending.take()
         } else if pending.is_none() && pli {
@@ -557,6 +626,7 @@ fn run_video_encode_loop(
         }
 
         encoded_out.clear();
+        let encode_started = Instant::now();
         let encode_result = encoder.encode(&frame, &mut encoded_out);
         let frame = Arc::new(frame);
         if let Some(feed) = preview.as_mut() {
@@ -565,7 +635,11 @@ fn run_video_encode_loop(
         last_encoded = Some((frame, arrived_at));
         match encode_result {
             Ok(()) => {
-                last_encode_at = Some(Instant::now());
+                pacer.encoded(encode_started);
+                let times = encoder.last_stage_times();
+                update_average_us(&shared.convert_avg_us, times.convert);
+                update_average_us(&shared.upload_avg_us, times.upload);
+                update_average_us(&shared.encode_avg_us, times.encode);
                 let (width, height) = resize.current;
                 for packet in encoded_out.drain(..) {
                     match pkt_tx.try_send(PublishedPacket {
@@ -769,11 +843,12 @@ mod tests {
     impl CaptureStopHandle for NoopCaptureStop {}
 
     /// Records `(pts_us, forced_keyframe)` for every frame it is asked to encode, and every size
-    /// it is switched to.
+    /// it is switched to. Each encode takes `delay`, like a busy GPU encoder.
     struct RecordingEncoder {
         seen: Arc<Mutex<Vec<(u64, bool)>>>,
         resized_to: Arc<Mutex<Vec<(u32, u32)>>>,
         force_keyframe: bool,
+        delay: Duration,
     }
 
     fn test_shared_state(width: u32, height: u32, max: (u32, u32)) -> Arc<SharedPublishState> {
@@ -793,6 +868,10 @@ mod tests {
             keyframes_sent: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
             capture_dropped_frames: AtomicU64::new(0),
+            frames_captured: AtomicU64::new(0),
+            convert_avg_us: AtomicU32::new(0),
+            upload_avg_us: AtomicU32::new(0),
+            encode_avg_us: AtomicU32::new(0),
             audio_packets_sent: AtomicU64::new(0),
         })
     }
@@ -837,6 +916,7 @@ mod tests {
             frame: &VideoFrame,
             out: &mut Vec<EncodedVideoPacket>,
         ) -> Result<(), VideoError> {
+            thread::sleep(self.delay);
             let is_keyframe = std::mem::take(&mut self.force_keyframe);
             self.seen.lock().unwrap().push((frame.pts_us, is_keyframe));
             out.push(EncodedVideoPacket {
@@ -871,6 +951,7 @@ mod tests {
             seen: Arc::clone(&seen),
             resized_to: Arc::default(),
             force_keyframe: false,
+            delay: Duration::ZERO,
         });
         let shared = test_shared_state(16, 16, (0, 0));
         let (_cmd_tx, cmd_rx) = std_mpsc::channel();
@@ -908,6 +989,89 @@ mod tests {
 
         shared.stop_flag.store(true, Ordering::Release);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn encode_loop_keeps_full_frame_rate_when_encoding_takes_half_the_interval() {
+        let slot = LatestCaptureSlot::new();
+        let capture = synthetic_capture(&slot, 16, 16);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let encoder = Box::new(RecordingEncoder {
+            seen: Arc::clone(&seen),
+            resized_to: Arc::default(),
+            force_keyframe: false,
+            delay: Duration::from_millis(25),
+        });
+        let shared = test_shared_state(16, 16, (0, 0));
+        let (_cmd_tx, cmd_rx) = std_mpsc::channel();
+        let (pkt_tx, _pkt_rx) = tokio_mpsc::channel(64);
+        let loop_shared = Arc::clone(&shared);
+        // 20 fps: a frame every 50 ms, each taking 25 ms to encode.
+        let handle = thread::spawn(move || {
+            run_video_encode_loop(capture, encoder, 20, cmd_rx, pkt_tx, loop_shared, None);
+        });
+
+        let frames = 30u64;
+        let interval = Duration::from_millis(50);
+        let t0 = Instant::now();
+        for i in 0..frames {
+            // Absolute deadlines, so sleep overshoot doesn't add up.
+            let due = t0 + interval * u32::try_from(i).unwrap();
+            thread::sleep(due.saturating_duration_since(Instant::now()));
+            slot.push(VideoFrame::new_bgra(16, 16, i * 50_000));
+        }
+        thread::sleep(interval * 2);
+        shared.stop_flag.store(true, Ordering::Release);
+        handle.join().unwrap();
+
+        let encoded = seen.lock().unwrap().len() as u64;
+        // Spacing measured from the end of the previous encode allowed only one frame per
+        // 37.5 + 25 ms, i.e. 24 of these 30.
+        assert!(
+            encoded >= frames - 2,
+            "encoded {encoded} of {frames} frames delivered at the target rate"
+        );
+        assert_eq!(slot.dropped_frames(), 0);
+    }
+
+    #[test]
+    fn frame_pacer_holds_the_target_rate() {
+        let interval = Duration::from_micros(16_667);
+        let t0 = Instant::now();
+        // Encodes of a capture delivering a frame every `period`, with `jitter` on alternate
+        // frames, over one second.
+        let encodes = |period: Duration, jitter: Duration| {
+            let mut pacer = FramePacer::new(interval);
+            let mut count = 0;
+            let mut t = t0;
+            while t < t0 + Duration::from_secs(1) {
+                let arrival = if count % 2 == 1 { t + jitter } else { t };
+                if pacer.wait(arrival).is_zero() {
+                    pacer.encoded(arrival);
+                    count += 1;
+                }
+                t += period;
+            }
+            count
+        };
+        assert_eq!(
+            encodes(interval, Duration::from_millis(3)),
+            60,
+            "60 Hz with jitter"
+        );
+        let at_144 = encodes(Duration::from_micros(6_944), Duration::ZERO);
+        // 60 slots, plus the one at 1 s taken a little early.
+        assert!((58..=61).contains(&at_144), "144 Hz thinned to {at_144}");
+
+        // After a static screen, the full rate resumes on a fresh grid.
+        let mut pacer = FramePacer::new(interval);
+        pacer.encoded(t0);
+        let resume = t0 + Duration::from_secs(5);
+        for k in 0..10 {
+            let at = resume + interval * k;
+            assert!(pacer.wait(at).is_zero(), "frame {k} after the pause");
+            pacer.encoded(at);
+        }
     }
 
     #[test]
@@ -953,6 +1117,7 @@ mod tests {
             seen: Arc::clone(&seen),
             resized_to: Arc::clone(&resized_to),
             force_keyframe: false,
+            delay: Duration::ZERO,
         });
         // Capped at 64x64: a 128x32 window must encode at 64x16 to keep its aspect ratio.
         let shared = test_shared_state(64, 32, (64, 64));

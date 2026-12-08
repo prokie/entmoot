@@ -1,16 +1,18 @@
 //! Standalone screen-share encode/decode throughput & latency benchmark.
 //!
 //! Probes local GPU hardware encoders/decoders (NVENC / VA-API / AMF / QuickSync + software
-//! fallback) and benchmarks 60 frames of synthetic 1080p60 BGRA -> encode -> decode -> NV12.
+//! fallback) and benchmarks 60 frames of synthetic 60 fps BGRA -> encode -> decode -> NV12,
+//! with the average time per encode stage (CPU color conversion, GPU upload, encode).
 //!
-//! Run with: `cargo run --release -p entmoot-video --example screen_encode_bench`
+//! Run with: `cargo run --release -p entmoot-video --example screen_encode_bench [WIDTHxHEIGHT]`
+//! (default `1920x1080`).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use entmoot_proto::media::VideoCodecId;
 use entmoot_video::{
-    FfmpegVideoDecoder, FfmpegVideoEncoder, VideoDecoder, VideoEncoder, VideoEncoderConfig,
-    VideoFrame, probe_capabilities,
+    EncodeStageTimes, FfmpegVideoDecoder, FfmpegVideoEncoder, VideoDecoder, VideoEncoder,
+    VideoEncoderConfig, VideoFrame, probe_capabilities,
 };
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -57,7 +59,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_iter()
         .next()
         .unwrap_or(VideoCodecId::H264);
-    let cfg = VideoEncoderConfig::preset_1080p60(codec);
+    let mut cfg = VideoEncoderConfig::preset_1080p60(codec);
+    if let Some(size) = std::env::args().nth(1) {
+        let (w, h) = size
+            .split_once('x')
+            .ok_or("size must look like 2560x1440")?;
+        let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
+        // Same bits per pixel as the 1080p preset.
+        let pixels_ratio = f64::from(w * h) / f64::from(cfg.width * cfg.height);
+        cfg.bitrate_kbps = (f64::from(cfg.bitrate_kbps) * pixels_ratio) as u32;
+        (cfg.width, cfg.height) = (w, h);
+    }
 
     let mut enc = FfmpegVideoEncoder::open(cfg)?;
     let mut dec = FfmpegVideoDecoder::open(codec, true)?;
@@ -68,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         width = cfg.width,
         height = cfg.height,
         bitrate_kbps = cfg.bitrate_kbps,
-        "starting 60-frame 1080p60 encode -> decode benchmark"
+        "starting 60-frame 60 fps encode -> decode benchmark"
     );
 
     // Pre-build 4 cycling frames so benchmark measures encode/decode rather than pattern fill.
@@ -80,11 +92,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut decoded = Vec::with_capacity(64);
     let mut total_bytes = 0usize;
 
+    let mut stage_sum = EncodeStageTimes::default();
     let enc_start = Instant::now();
     for i in 0..60u32 {
         let mut frame = source_frames[(i as usize) % source_frames.len()].clone();
         frame.pts_us = u64::from(i) * 16_666;
         enc.encode(&frame, &mut packets)?;
+        let t = enc.last_stage_times();
+        stage_sum.convert += t.convert;
+        stage_sum.upload += t.upload;
+        stage_sum.encode += t.encode;
     }
     enc.flush(&mut packets)?;
     let enc_elapsed = enc_start.elapsed();
@@ -111,7 +128,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         dec_ms = format_args!("{:.1}", dec_elapsed.as_secs_f64() * 1000.0),
         dec_fps = format_args!("{dec_fps:.1}"),
         effective_mbps = format_args!("{mbps:.2}"),
-        "1080p60 benchmark complete"
+        "benchmark complete"
+    );
+    let avg_ms = |d: Duration| format!("{:.2}", d.as_secs_f64() * 1000.0 / 60.0);
+    info!(
+        convert_ms = %avg_ms(stage_sum.convert),
+        upload_ms = %avg_ms(stage_sum.upload),
+        encode_ms = %avg_ms(stage_sum.encode),
+        budget_ms = "16.67",
+        "average encode stage times per frame"
     );
 
     Ok(())
