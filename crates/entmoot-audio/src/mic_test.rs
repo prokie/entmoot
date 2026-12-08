@@ -62,7 +62,7 @@ pub struct LocalMicTestHandle {
 }
 
 impl LocalMicTestHandle {
-    /// Updates live DSP toggles (RNNoise / Classic / Off, AEC3, AGC2, HPF) while testing.
+    /// Updates live DSP toggles (noise suppression mode, AEC3, AGC2, HPF) while testing.
     pub fn set_dsp_config(&self, cfg: VoiceDspConfig) {
         let _ = self.cmd_tx.send(MicTestCommand::DspConfig(cfg));
     }

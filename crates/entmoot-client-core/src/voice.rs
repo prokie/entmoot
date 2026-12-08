@@ -44,7 +44,7 @@ pub struct VoiceEngineConfig {
     pub frame_mode: FrameDurationMode,
     /// Sender transmission gating mode (VAD hysteresis, Push-to-Talk, or Open Mic).
     pub input_mode: InputMode,
-    /// Sender voice DSP pipeline settings (HPF, AEC3 echo cancellation, RNNoise/Wiener NS, AGC2).
+    /// Sender voice DSP pipeline settings (HPF, AEC3 echo cancellation, noise suppression, AGC2).
     pub dsp: VoiceDspConfig,
     /// Adaptive per-track jitter buffer tuning.
     pub jitter_config: JitterBufferConfig,
@@ -309,7 +309,7 @@ impl VoiceCallEngine {
             }
         });
 
-        // 2. Dedicated capture + AEC3/RNNoise/AGC2 DSP + VAD/PTT + Opus TX thread.
+        // 2. Dedicated capture + AEC3/AGC2/noise suppression DSP + VAD/PTT + Opus TX thread.
         let tx_ctx = TxLoopContext {
             capture,
             dsp,

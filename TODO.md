@@ -9,7 +9,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [ ] Milestone: hop in voice with friends and A/B test audio quality against Discord.
 
 ## Phase 2 — Studio Audio DSP & Diagnostics
-- [ ] 48 kHz DeepFilterNet3 neural noise suppression (`deep-filter-rt`), keeping RNNoise (`nnnoiseless`) as the low-CPU fallback.
+- [x] 48 kHz DeepFilterNet3 neural noise suppression (`deep-filter-rt`), the new default, keeping RNNoise (`nnnoiseless`) as the low-CPU fallback. Configs saved with RNNoise (`Neural`) keep it.
 - [ ] Audio device hot-plug recovery.
 - [ ] Complete the voice diagnostics overlay: downlink loss % (only the server sees it) and each track's bitrate and codec settings. Packet counts, xruns, AEC ERLE, per-track jitter, RTT, uplink loss and connection throughput are shown.
 

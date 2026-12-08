@@ -12,7 +12,9 @@ bundled-opus = ["opusic-sys/bundled"]
 
 [dependencies]
 bytes.workspace = true
+deep-filter-rt.workspace = true
 entmoot-proto.workspace = true
+ndarray.workspace = true
 nnnoiseless.workspace = true
 opusic-sys.workspace = true
 rtrb.workspace = true

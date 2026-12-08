@@ -71,7 +71,16 @@ impl EntmootApp {
 
         let dsp_row = row![
             text("Denoise:").size(12).color(theme::TEXT_MUTED),
-            button(text("Neural").size(12))
+            button(text("DeepFilter").size(12))
+                .padding([4, 9])
+                .style(theme::toggle_button(
+                    false,
+                    self.dsp_config.noise_suppression == NoiseSuppressionMode::DeepFilter,
+                ))
+                .on_press(Message::SetNoiseSuppression(
+                    NoiseSuppressionMode::DeepFilter
+                )),
+            button(text("RNNoise").size(12))
                 .padding([4, 9])
                 .style(theme::toggle_button(
                     false,

@@ -150,6 +150,9 @@ pub enum AudioError {
     /// Caller supplied an empty or oversized output packet buffer.
     #[error("invalid output packet buffer length: {0}")]
     InvalidPacketBuffer(usize),
+    /// The DeepFilterNet3 noise suppression model failed to load.
+    #[error("DeepFilterNet3 failed to load: {0}")]
+    Denoiser(String),
 }
 
 fn opus_err(code: c_int) -> AudioError {

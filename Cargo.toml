@@ -39,12 +39,16 @@ bindgen = { version = "0.73.2", default-features = false, features = [
 ] }
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
+# DeepFilterNet3 noise suppression with the model embedded; inference runs on `tract`.
+deep-filter-rt = "0.2.0"
 directories = "6.0.0"
 ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pem"] }
 iced = { version = "0.14", features = ["tokio", "markdown"] }
 libc = "0.2.191"
 # Dev-only: validates `entmoot-app`'s WGSL; keep in step with the `wgpu` that `iced` uses.
 naga = { version = "27.0.3", features = ["wgsl-in"] }
+# Keep in step with the `ndarray` that `deep-filter-rt` uses.
+ndarray = "0.17"
 nnnoiseless = { version = "0.5.2", default-features = false }
 opusic-sys = { version = "0.7.9", default-features = false }
 pipewire = { version = "0.10.1", features = ["v0_3_49"] }
@@ -93,3 +97,20 @@ windows-sys = { version = "0.101.0", features = [
 ] }
 # Pure-Rust X11 client for Push-to-Talk on X11 sessions; `iced`'s `winit` already uses 0.13.
 x11rb = { version = "0.13.2", features = ["xinput"] }
+
+# DeepFilterNet3 inference is about 10x slower unoptimized, too slow for live voice in debug
+# builds. Optimizing these crates brings it close to release speed.
+[profile.dev.package.deep-filter-rt]
+opt-level = 3
+[profile.dev.package.tract-core]
+opt-level = 3
+[profile.dev.package.tract-data]
+opt-level = 3
+[profile.dev.package.tract-linalg]
+opt-level = 3
+[profile.dev.package.ndarray]
+opt-level = 3
+[profile.dev.package.realfft]
+opt-level = 3
+[profile.dev.package.rustfft]
+opt-level = 3

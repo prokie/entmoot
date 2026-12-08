@@ -236,7 +236,16 @@ impl EntmootApp {
                     .color(theme::TEXT_PRIMARY),
                 row![
                     text("Noise Suppression:").size(12).color(theme::TEXT_MUTED),
-                    button(text("Neural (RNNoise)").size(12))
+                    button(text("DeepFilterNet").size(12))
+                        .padding([5, 10])
+                        .style(theme::toggle_button(
+                            false,
+                            self.dsp_config.noise_suppression == NoiseSuppressionMode::DeepFilter,
+                        ))
+                        .on_press(Message::SetNoiseSuppression(
+                            NoiseSuppressionMode::DeepFilter
+                        )),
+                    button(text("RNNoise (Light)").size(12))
                         .padding([5, 10])
                         .style(theme::toggle_button(
                             false,

@@ -1,10 +1,15 @@
 //! Full-band 48 kHz sender voice DSP chain:
-//! High-Pass Filter -> WebRTC AEC3 Echo Cancellation -> AGC2 -> Neural Noise Suppression (RNNoise)
-//! -> `-1 dBFS` Soft Limiter.
+//! High-Pass Filter -> WebRTC AEC3 Echo Cancellation -> AGC2 -> Neural Noise Suppression
+//! (DeepFilterNet3 or RNNoise) -> `-1 dBFS` Soft Limiter.
 //!
 //! Linear echo cancellation (Sonora AEC3) always runs *before* nonlinear neural denoising so the
 //! adaptive echo filter tracks the acoustic room path accurately without neural distortion.
 
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Instant;
+
+use deep_filter_rt::tract::{DfParams, DfTract, RuntimeParams};
+use ndarray::{ArrayView2, ArrayViewMut2};
 use nnnoiseless::DenoiseState;
 use serde::{Deserialize, Serialize};
 use sonora::config::{
@@ -12,6 +17,8 @@ use sonora::config::{
     NoiseSuppressionLevel, Pipeline,
 };
 use sonora::{AudioProcessing, Config as SonoraConfig, StreamConfig as SonoraStreamConfig};
+
+use tracing::{debug, error};
 
 use crate::codec::{AudioError, SAMPLE_RATE};
 use crate::mixer::SoftLimiter;
@@ -24,16 +31,21 @@ const RNNOISE_SCALE: f32 = 32_768.0;
 const RNNOISE_INV_SCALE: f32 = 1.0 / RNNOISE_SCALE;
 
 /// Background noise suppression algorithm applied to microphone capture.
+///
+/// The variant names are saved in client configs, so they must not be renamed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum NoiseSuppressionMode {
     /// Bypass noise suppression completely (best for treated rooms / studio mics).
     Off,
     /// Lightweight classical WebRTC Wiener noise suppressor (`sonora`).
     Classic,
-    /// Full-band 48 kHz neural RNN denoiser (`nnnoiseless` / RNNoise) — removes keyboard clicks,
-    /// fans, and non-stationary background noise.
-    #[default]
+    /// Full-band 48 kHz RNNoise (`nnnoiseless`): the low-CPU neural fallback. Removes fans and
+    /// keyboard clicks, but lets more noise through than [`Self::DeepFilter`].
     Neural,
+    /// Full-band 48 kHz DeepFilterNet3 (`deep-filter-rt`): the cleanest voice, for about 2–4 % of
+    /// a CPU core and 30 ms of delay (RNNoise adds 10 ms).
+    #[default]
+    DeepFilter,
 }
 
 /// Live-configurable sender voice DSP settings.
@@ -44,7 +56,7 @@ pub struct VoiceDspConfig {
     pub high_pass_filter: bool,
     /// Enable WebRTC AEC3 acoustic echo cancellation (recommended unless using closed headsets).
     pub echo_cancellation: bool,
-    /// Background noise suppression mode (`Off`, `Classic`, or `Neural`).
+    /// Background noise suppression mode (`Off`, `Classic`, `Neural` or `DeepFilter`).
     pub noise_suppression: NoiseSuppressionMode,
     /// Enable WebRTC AGC2 automatic gain control to keep speaking volume consistent.
     pub auto_gain_control: bool,
@@ -55,7 +67,7 @@ impl Default for VoiceDspConfig {
         Self {
             high_pass_filter: true,
             echo_cancellation: true,
-            noise_suppression: NoiseSuppressionMode::Neural,
+            noise_suppression: NoiseSuppressionMode::DeepFilter,
             auto_gain_control: true,
         }
     }
@@ -85,7 +97,9 @@ impl VoiceDspConfig {
                     level: NoiseSuppressionLevel::High,
                     ..NoiseSuppression::default()
                 }),
-                NoiseSuppressionMode::Off | NoiseSuppressionMode::Neural => None,
+                NoiseSuppressionMode::Off
+                | NoiseSuppressionMode::Neural
+                | NoiseSuppressionMode::DeepFilter => None,
             },
             gain_controller2: self.auto_gain_control.then(GainController2::default),
             ..SonoraConfig::default()
@@ -118,6 +132,8 @@ pub struct VoiceDspChain {
     config: VoiceDspConfig,
     apm: AudioProcessing,
     denoisers: Vec<Box<DenoiseState<'static>>>,
+    /// Present while [`NoiseSuppressionMode::DeepFilter`] is selected.
+    deep_filter: Option<DeepFilter>,
     // Pre-allocated 10 ms planar scratch buffers (up to 2 channels).
     cap_in: [[f32; DSP_SUBFRAME_SAMPLES]; 2],
     cap_out: [[f32; DSP_SUBFRAME_SAMPLES]; 2],
@@ -149,12 +165,17 @@ impl VoiceDspChain {
             .build();
 
         let denoisers = (0..capture_channels).map(|_| DenoiseState::new()).collect();
+        let deep_filter = match config.noise_suppression {
+            NoiseSuppressionMode::DeepFilter => Some(DeepFilter::new(capture_channels)?),
+            _ => None,
+        };
 
         Ok(Self {
             capture_channels,
             config,
             apm,
             denoisers,
+            deep_filter,
             cap_in: [[0.0; DSP_SUBFRAME_SAMPLES]; 2],
             cap_out: [[0.0; DSP_SUBFRAME_SAMPLES]; 2],
             ren_in: [[0.0; DSP_SUBFRAME_SAMPLES]; 2],
@@ -171,9 +192,25 @@ impl VoiceDspChain {
     }
 
     /// Updates DSP toggles at runtime without recreating the audio stream.
+    ///
+    /// Switching to [`NoiseSuppressionMode::DeepFilter`] starts it from a clean state. The first
+    /// time in the process, that loads its model, which blocks for about 50 ms in release builds.
     pub fn update_config(&mut self, config: VoiceDspConfig) {
         if self.config == config {
             return;
+        }
+        let deep_filter_on = config.noise_suppression == NoiseSuppressionMode::DeepFilter;
+        let deep_filter_was_on = self.config.noise_suppression == NoiseSuppressionMode::DeepFilter;
+        if deep_filter_on && !deep_filter_was_on {
+            self.deep_filter = match DeepFilter::new(self.capture_channels) {
+                Ok(filter) => Some(filter),
+                Err(e) => {
+                    error!(error = %e, "DeepFilterNet3 failed to load; noise suppression is off");
+                    None
+                }
+            };
+        } else if !deep_filter_on {
+            self.deep_filter = None;
         }
         self.config = config;
         self.apm.apply_config(config.to_sonora_config());
@@ -221,6 +258,10 @@ impl VoiceDspChain {
 
         let use_sonora = self.config.needs_sonora();
         let use_neural = matches!(self.config.noise_suppression, NoiseSuppressionMode::Neural);
+        let mut deep_filter = match self.config.noise_suppression {
+            NoiseSuppressionMode::DeepFilter => self.deep_filter.as_mut(),
+            _ => None,
+        };
         let mut max_speech_prob: Option<f32> = None;
 
         for subframe in interleaved_pcm.chunks_exact_mut(subframe_len) {
@@ -252,8 +293,11 @@ impl VoiceDspChain {
                 }
             }
 
-            // 3. Nonlinear neural denoiser (RNNoise @ 48 kHz) per channel after linear AEC3.
-            if use_neural {
+            // 3. Nonlinear neural denoiser after linear AEC3: DeepFilterNet3 over all channels at
+            //    once, or RNNoise per channel.
+            if let Some(filter) = deep_filter.as_deref_mut() {
+                filter.process_in_place(&mut self.cap_out[..ch]);
+            } else if use_neural {
                 for c in 0..ch {
                     for i in 0..DSP_SUBFRAME_SAMPLES {
                         self.rnn_in[i] = self.cap_out[c][i] * RNNOISE_SCALE;
@@ -290,6 +334,74 @@ impl VoiceDspChain {
             neural_speech_probability: max_speech_prob,
             echo_return_loss_enhancement_db: erle_db,
         })
+    }
+}
+
+/// Loaded DeepFilterNet3 models for mono and stereo capture. Loading one takes tens of
+/// milliseconds and a few dozen MB; each [`DeepFilter`] gets a clone, which takes microseconds
+/// and shares the model's weights.
+static DEEP_FILTER_MODELS: [OnceLock<Mutex<DfTract>>; 2] = [OnceLock::new(), OnceLock::new()];
+
+/// DeepFilterNet3 noise suppression for all capture channels, with a fresh state.
+struct DeepFilter {
+    model: DfTract,
+    /// Enhanced output of the current 10 ms subframe, planar.
+    output: [[f32; DSP_SUBFRAME_SAMPLES]; 2],
+    /// Whether a processing error was logged, so a persistent one is logged only once.
+    error_logged: bool,
+}
+
+impl DeepFilter {
+    /// Clones the model for `channels` (`1` or `2`), loading it first if this is its first use.
+    fn new(channels: usize) -> Result<Self, AudioError> {
+        let slot = &DEEP_FILTER_MODELS[channels - 1];
+        let model = match slot.get() {
+            Some(model) => model.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+            None => {
+                let started = Instant::now();
+                let model = DfTract::new(
+                    DfParams::default(),
+                    &RuntimeParams::default_with_ch(channels),
+                )
+                .map_err(|e| AudioError::Denoiser(e.to_string()))?;
+                debug!(
+                    channels,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "loaded DeepFilterNet3 model"
+                );
+                // Another thread may have loaded it meanwhile; either copy is the same model.
+                let _ = slot.set(Mutex::new(model.clone()));
+                model
+            }
+        };
+        Ok(Self {
+            model,
+            output: [[0.0; DSP_SUBFRAME_SAMPLES]; 2],
+            error_logged: false,
+        })
+    }
+
+    /// Denoises one planar 10 ms subframe of every channel in place. The output lags the input
+    /// by 30 ms. On an error the subframe passes through unchanged.
+    fn process_in_place(&mut self, planar: &mut [[f32; DSP_SUBFRAME_SAMPLES]]) {
+        let ch = planar.len();
+        let input = ArrayView2::from_shape((ch, DSP_SUBFRAME_SAMPLES), planar.as_flattened());
+        let output = ArrayViewMut2::from_shape(
+            (ch, DSP_SUBFRAME_SAMPLES),
+            &mut self.output.as_flattened_mut()[..ch * DSP_SUBFRAME_SAMPLES],
+        );
+        let result = match (input, output) {
+            (Ok(input), Ok(output)) => self.model.process(input, output).map_err(|e| e.to_string()),
+            (Err(e), _) | (_, Err(e)) => Err(e.to_string()),
+        };
+        match result {
+            Ok(_local_snr_db) => planar.copy_from_slice(&self.output[..ch]),
+            Err(e) if !self.error_logged => {
+                self.error_logged = true;
+                error!(error = %e, "DeepFilterNet3 failed; passing the microphone through");
+            }
+            Err(_) => {}
+        }
     }
 }
 
@@ -349,6 +461,65 @@ mod tests {
             (0.0..=1.0).contains(&last_prob),
             "RNNoise speech probability must be normalized (prob={last_prob:.3})"
         );
+    }
+
+    /// RMS of broadband noise before and after `frames` 20 ms frames through `dsp`.
+    fn denoise_noise(dsp: &mut VoiceDspChain, channels: usize, frames: usize) -> (f32, f32) {
+        let mut seed = 0x0DF3_0DF3_0DF3_0DF3u64;
+        let (mut raw_rms, mut clean_rms) = (0.0, 0.0);
+        for _ in 0..frames {
+            let mut frame = lcg_noise(&mut seed, 960 * channels, 0.15);
+            raw_rms = rms(&frame);
+            dsp.process_capture_in_place(&mut frame).unwrap();
+            clean_rms = rms(&frame);
+        }
+        (raw_rms, clean_rms)
+    }
+
+    fn deep_filter_only() -> VoiceDspConfig {
+        VoiceDspConfig {
+            noise_suppression: NoiseSuppressionMode::DeepFilter,
+            ..VoiceDspConfig::BYPASS
+        }
+    }
+
+    #[test]
+    fn deep_filter_is_the_default_and_attenuates_noise() {
+        assert_eq!(
+            VoiceDspConfig::default().noise_suppression,
+            NoiseSuppressionMode::DeepFilter
+        );
+        for channels in [1, 2] {
+            let mut dsp = VoiceDspChain::new(channels, deep_filter_only()).unwrap();
+            // Synthetic noise without speech: about -19 dB after 600 ms. Over seconds of it, the
+            // model's feature normalization adapts and it lets more through, which doesn't happen
+            // with speech in the signal.
+            let (raw, clean) = denoise_noise(&mut dsp, channels, 30);
+            assert!(
+                clean < raw * 0.25,
+                "DeepFilterNet3 must remove broadband noise ({channels} ch: raw={raw:.4}, clean={clean:.4})"
+            );
+        }
+    }
+
+    #[test]
+    fn noise_suppression_switches_at_runtime() {
+        let mut dsp = VoiceDspChain::new(1, VoiceDspConfig::BYPASS).unwrap();
+        let (raw, clean) = denoise_noise(&mut dsp, 1, 5);
+        assert_eq!(raw, clean, "bypass leaves the signal alone");
+
+        dsp.update_config(deep_filter_only());
+        let (raw, clean) = denoise_noise(&mut dsp, 1, 30);
+        assert!(clean < raw * 0.25, "raw={raw:.4}, clean={clean:.4}");
+
+        dsp.update_config(VoiceDspConfig {
+            noise_suppression: NoiseSuppressionMode::Neural,
+            ..VoiceDspConfig::BYPASS
+        });
+        assert!(dsp.deep_filter.is_none(), "leaving DeepFilter frees it");
+        let mut frame = vec![0.01f32; 960];
+        let metrics = dsp.process_capture_in_place(&mut frame).unwrap();
+        assert!(metrics.neural_speech_probability.is_some(), "RNNoise runs");
     }
 
     #[test]
