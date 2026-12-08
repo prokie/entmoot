@@ -891,6 +891,16 @@ fn copy_matching_planes(src: &VideoFrame, dst: &mut raw::AVFrame) {
                 );
             }
         }
+        PixelFormat::Yuyv => {
+            copy_plane(
+                &src.planes[0],
+                src.strides[0],
+                dst.data[0],
+                dst.linesize[0] as usize,
+                w * 2,
+                h,
+            );
+        }
         PixelFormat::Bgra | PixelFormat::Rgba => {
             copy_plane(
                 &src.planes[0],

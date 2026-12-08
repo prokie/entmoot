@@ -11,14 +11,15 @@ use entmoot_client_core::{
     VideoPublishStartParams, VideoViewerManager, capabilities_to_proto, proto_codec_from_video,
 };
 use entmoot_proto::invite::InviteUri;
-use entmoot_proto::media::AudioPacketHeader;
+use entmoot_proto::media::{AudioPacketHeader, VideoGopHeader};
 use entmoot_proto::wire::{
     ChannelKind, Role, StartVideoStreamRequest, VideoStreamKind, voice_room_event,
 };
 use entmoot_server::config::ServerConfig;
 use entmoot_video::{
     CaptureSessionInfo, CaptureStopHandle, FfmpegVideoEncoder, LatestCaptureSlot, PixelFormat,
-    ScreenCaptureStream, VideoEncoder, VideoEncoderConfig, VideoFrame, probe_capabilities,
+    ScreenCaptureStream, VideoCaptureStream, VideoEncoder, VideoEncoderConfig, VideoFrame,
+    probe_capabilities,
 };
 use tempfile::tempdir;
 use tokio::sync::mpsc;
@@ -162,6 +163,7 @@ async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audi
         Box::new(encoder),
         VideoPublishStartParams {
             video_track_id: stream_info.video_track_id,
+            kind: VideoStreamKind::VideoStreamScreen,
             width,
             height,
             max_width: width,
@@ -322,6 +324,186 @@ async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audi
         .await
         .unwrap();
 
+    alice.close().await;
+    bob.close().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn end_to_end_webcam_yuyv_publish_and_screen_coexistence() {
+    let caps = probe_capabilities();
+    let Some(probed_enc) = caps.encoders.first() else {
+        return;
+    };
+    let codec = probed_enc.codec;
+
+    let dir = tempdir().unwrap();
+    let cfg = ServerConfig {
+        server_name: "WebcamPipeline".to_string(),
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        public_host: "127.0.0.1".to_string(),
+        data_dir: dir.path().to_path_buf(),
+        ..ServerConfig::default()
+    };
+
+    let server = entmoot_server::start(cfg).await.unwrap();
+    let port = server.local_addr().port();
+    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
+
+    let alice_id = ClientIdentity::generate();
+    let bob_id = ClientIdentity::generate();
+    let wire_caps = capabilities_to_proto(&caps);
+
+    let mut alice = ClientSession::connect(&owner_uri, &alice_id, "Alice", wire_caps.clone())
+        .await
+        .unwrap();
+    let inv = alice.create_invite(Role::Member, 1, 0).await.unwrap();
+    let bob_uri = InviteUri::new(
+        "127.0.0.1",
+        port,
+        Some(server.fingerprint()),
+        Some(inv.code),
+    );
+    let mut bob = ClientSession::connect(&bob_uri, &bob_id, "Bob", wire_caps)
+        .await
+        .unwrap();
+
+    let voice_channel = alice
+        .list_channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
+        .unwrap();
+
+    let _ = alice
+        .join_voice(&voice_channel.id, false, false)
+        .await
+        .unwrap();
+    let _ = bob
+        .join_voice(&voice_channel.id, false, false)
+        .await
+        .unwrap();
+
+    let width = 320u32;
+    let height = 180u32;
+
+    // Publish a screen share first, then a webcam simultaneously from the same user.
+    let screen_info = alice
+        .start_video_stream(StartVideoStreamRequest {
+            kind: VideoStreamKind::VideoStreamScreen as i32,
+            codec: proto_codec_from_video(codec) as i32,
+            width,
+            height,
+            fps_num: 30,
+            chroma_444: false,
+            with_audio: false,
+        })
+        .await
+        .unwrap();
+
+    let webcam_enc = FfmpegVideoEncoder::open(VideoEncoderConfig {
+        codec,
+        width,
+        height,
+        fps_num: 30,
+        bitrate_kbps: 1_500,
+        gop_secs: 2,
+        chroma_444: false,
+        prefer_hardware: true,
+    })
+    .unwrap();
+    let webcam_codec = webcam_enc.codec();
+
+    let webcam_info = alice
+        .start_video_stream(StartVideoStreamRequest {
+            kind: VideoStreamKind::VideoStreamWebcam as i32,
+            codec: proto_codec_from_video(webcam_codec) as i32,
+            width,
+            height,
+            fps_num: 30,
+            chroma_444: false,
+            with_audio: false,
+        })
+        .await
+        .unwrap();
+    assert_ne!(screen_info.video_track_id, webcam_info.video_track_id);
+    assert_eq!(webcam_info.kind(), VideoStreamKind::VideoStreamWebcam);
+    assert_eq!(webcam_info.audio_track_id, 0);
+
+    let cam_slot = LatestCaptureSlot::new();
+    let cam_stream = VideoCaptureStream::from_slot(
+        CaptureSessionInfo {
+            width,
+            height,
+            source_label: "Synthetic Webcam".into(),
+            process_id: None,
+            restore_token: None,
+        },
+        cam_slot.clone(),
+        Box::new(NoopCaptureStop),
+    );
+
+    let cam_pub = VideoPublishEngine::start(
+        cam_stream,
+        Box::new(webcam_enc),
+        VideoPublishStartParams {
+            video_track_id: webcam_info.video_track_id,
+            kind: VideoStreamKind::VideoStreamWebcam,
+            width,
+            height,
+            max_width: width,
+            max_height: height,
+            fps_num: 30,
+            bitrate_kbps: 1_500,
+            chroma_444: false,
+            video_transport: alice.video_transport(),
+            attached_audio: None,
+        },
+    )
+    .unwrap();
+
+    // Subscribe Bob directly to inspect the raw GOP header flags for FLAG_WEBCAM.
+    let sub = bob
+        .subscribe_video(webcam_info.video_track_id, false)
+        .await
+        .unwrap();
+    assert_eq!(sub.kind(), VideoStreamKind::VideoStreamWebcam);
+
+    // Feed YUYV frames (typical raw webcam output).
+    for i in 0..4u32 {
+        let mut frame = VideoFrame::new_yuyv(width, height, u64::from(i) * 33_333);
+        frame.planes[0][0] = 80 + (i as u8) * 10;
+        cam_slot.push(frame);
+        sleep(Duration::from_millis(40)).await;
+    }
+
+    let bob_video = bob.video_transport();
+    let gop = timeout(Duration::from_secs(3), bob_video.accept_gop_stream())
+        .await
+        .expect("Bob should receive webcam GOP stream")
+        .unwrap();
+    assert_eq!(gop.header().track_id, webcam_info.video_track_id);
+    assert_ne!(
+        gop.header().flags & VideoGopHeader::FLAG_WEBCAM,
+        0,
+        "webcam GOP header must set FLAG_WEBCAM"
+    );
+    assert_eq!(
+        gop.header().flags & VideoGopHeader::FLAG_SCREEN_SHARE,
+        0,
+        "webcam GOP header must not set FLAG_SCREEN_SHARE"
+    );
+
+    cam_pub.stop();
+    alice
+        .stop_video_stream(webcam_info.video_track_id)
+        .await
+        .unwrap();
+    alice
+        .stop_video_stream(screen_info.video_track_id)
+        .await
+        .unwrap();
     alice.close().await;
     bob.close().await;
     server.shutdown().await;

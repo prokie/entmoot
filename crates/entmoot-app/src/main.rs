@@ -25,11 +25,11 @@ use entmoot_audio::{
 use entmoot_client_core::{
     ClientCommand, ClientProfileStore, ClientUpdate, PttKey, PttStatus, SavedInputMode,
     SavedServer, ScreenShareConfig, VideoFrameSlot, VideoTelemetrySnapshot, VoiceTelemetrySnapshot,
-    run_client_actor,
+    WebcamDeviceInfo, WebcamShareConfig, run_client_actor,
 };
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::wire::{
-    ChannelInfo, ChannelKind, Role, UserInfo, VideoCodec, VideoStreamInfo,
+    ChannelInfo, ChannelKind, Role, UserInfo, VideoCodec, VideoStreamInfo, VideoStreamKind,
     VoiceChannelParticipants, VoiceParticipant,
 };
 use iced::futures::{SinkExt, Stream};
@@ -141,6 +141,7 @@ enum Message {
     ToggleHpf,
     SelectCaptureDevice(DeviceOption),
     SelectPlaybackDevice(DeviceOption),
+    SelectWebcamDevice(DeviceOption),
     RefreshDevicesPressed,
     ToggleMicTest,
     TrackVolumeChanged {
@@ -150,6 +151,8 @@ enum Message {
     ToggleTrackMute(u32),
     StartScreenShare,
     StopScreenShare,
+    StartWebcam,
+    StopWebcam,
     WatchStream(u32),
     StopWatchingStream(u32),
     CreateInvitePressed,
@@ -158,12 +161,12 @@ enum Message {
     DismissError,
 }
 
-/// Local screen share state, as reported by the core.
+/// Local outgoing screen-share or webcam state, as reported by the core.
 #[derive(Debug, Clone, Default)]
-enum ScreenShareState {
+enum LocalVideoState {
     #[default]
     Idle,
-    /// The OS source picker is open or the encoder is starting.
+    /// The OS source/permission picker is open or the encoder is starting.
     Starting,
     Live {
         info: VideoStreamInfo,
@@ -202,7 +205,8 @@ struct ConnectedServerState {
     video_streams: Vec<VideoStreamInfo>,
     /// Streams being watched, in the order they were opened, with their decoded-frame slots.
     watched_streams: Vec<(u32, VideoFrameSlot)>,
-    screen_share: ScreenShareState,
+    screen_share: LocalVideoState,
+    webcam: LocalVideoState,
     latest_invite: Option<String>,
 }
 
@@ -211,7 +215,8 @@ impl ConnectedServerState {
     fn reset_video(&mut self) {
         self.video_streams.clear();
         self.watched_streams.clear();
-        self.screen_share = ScreenShareState::Idle;
+        self.screen_share = LocalVideoState::Idle;
+        self.webcam = LocalVideoState::Idle;
     }
 }
 
@@ -235,8 +240,10 @@ struct EntmootApp {
     ptt_pressed: bool,
     dsp_config: VoiceDspConfig,
     audio_devices: Vec<AudioDeviceInfo>,
+    webcam_devices: Vec<WebcamDeviceInfo>,
     capture_device_id: Option<String>,
     playback_device_id: Option<String>,
+    webcam_device_id: Option<String>,
     mic_test_running: bool,
     mic_test_snapshot: MicTestSnapshot,
     track_volumes: HashMap<u32, f32>,
@@ -272,8 +279,10 @@ impl EntmootApp {
                 ptt_pressed: false,
                 dsp_config: VoiceDspConfig::default(),
                 audio_devices: Vec::new(),
+                webcam_devices: Vec::new(),
                 capture_device_id: None,
                 playback_device_id: None,
+                webcam_device_id: None,
                 mic_test_running: false,
                 mic_test_snapshot: MicTestSnapshot::default(),
                 track_volumes: HashMap::new(),
@@ -338,6 +347,7 @@ impl EntmootApp {
                 self.show_audio_settings = !self.show_audio_settings;
                 if self.show_audio_settings {
                     self.send_cmd(ClientCommand::RefreshDevices);
+                    self.send_cmd(ClientCommand::RefreshVideoSources);
                 } else if let Some(ch_id) = self.visible_text_channel_id() {
                     let mark = self
                         .connected
@@ -592,9 +602,9 @@ impl EntmootApp {
             Message::StartScreenShare => {
                 let start = self.connected.as_mut().is_some_and(|conn| {
                     let idle = conn.active_voice_channel.is_some()
-                        && matches!(conn.screen_share, ScreenShareState::Idle);
+                        && matches!(conn.screen_share, LocalVideoState::Idle);
                     if idle {
-                        conn.screen_share = ScreenShareState::Starting;
+                        conn.screen_share = LocalVideoState::Starting;
                     }
                     idle
                 });
@@ -604,6 +614,25 @@ impl EntmootApp {
             }
             Message::StopScreenShare => {
                 self.send_cmd(ClientCommand::StopScreenShare);
+            }
+            Message::StartWebcam => {
+                let start = self.connected.as_mut().is_some_and(|conn| {
+                    let idle = conn.active_voice_channel.is_some()
+                        && matches!(conn.webcam, LocalVideoState::Idle);
+                    if idle {
+                        conn.webcam = LocalVideoState::Starting;
+                    }
+                    idle
+                });
+                if start {
+                    self.send_cmd(ClientCommand::StartWebcam(WebcamShareConfig {
+                        device_id: self.webcam_device_id.clone(),
+                        ..WebcamShareConfig::default()
+                    }));
+                }
+            }
+            Message::StopWebcam => {
+                self.send_cmd(ClientCommand::StopWebcam);
             }
             Message::WatchStream(track_id) => {
                 self.send_cmd(ClientCommand::WatchVideoStream {
@@ -670,8 +699,13 @@ impl EntmootApp {
                 self.playback_device_id = opt.id.clone();
                 self.send_cmd(ClientCommand::SetPlaybackDevice(opt.id));
             }
+            Message::SelectWebcamDevice(opt) => {
+                self.webcam_device_id = opt.id.clone();
+                self.send_cmd(ClientCommand::SetWebcamDevice(opt.id));
+            }
             Message::RefreshDevicesPressed => {
                 self.send_cmd(ClientCommand::RefreshDevices);
+                self.send_cmd(ClientCommand::RefreshVideoSources);
             }
             Message::ToggleMicTest => {
                 if self.mic_test_running {
@@ -763,6 +797,7 @@ impl EntmootApp {
                 self.dsp_config = config.dsp;
                 self.capture_device_id = config.capture_device_id;
                 self.playback_device_id = config.playback_device_id;
+                self.webcam_device_id = config.webcam_device_id;
                 self.saved_servers = config.servers;
                 self.public_key_short = public_key_short;
             }
@@ -834,7 +869,8 @@ impl EntmootApp {
                     active_speakers: Vec::new(),
                     video_streams: Vec::new(),
                     watched_streams: Vec::new(),
-                    screen_share: ScreenShareState::Idle,
+                    screen_share: LocalVideoState::Idle,
+                    webcam: LocalVideoState::Idle,
                     latest_invite: None,
                 });
 
@@ -963,6 +999,12 @@ impl EntmootApp {
                     self.rates
                         .sample(Counter::PublishBytes, publishing.bytes_sent, now);
                 }
+                if let Some(webcam) = &snap.webcam_publishing {
+                    self.rates
+                        .sample(Counter::WebcamFrames, webcam.frames_sent, now);
+                    self.rates
+                        .sample(Counter::WebcamBytes, webcam.bytes_sent, now);
+                }
                 for (track_id, watching) in &snap.watching {
                     self.rates.sample(
                         Counter::WatchFrames(*track_id),
@@ -972,8 +1014,8 @@ impl EntmootApp {
                 }
                 self.video_telemetry = snap;
             }
-            ClientUpdate::VideoSourcesUpdated { .. } => {
-                // Used by the capture-target and app-audio pickers, which don't exist yet.
+            ClientUpdate::VideoSourcesUpdated { webcam_devices, .. } => {
+                self.webcam_devices = webcam_devices;
             }
             ClientUpdate::ScreenShareStarted {
                 info,
@@ -981,7 +1023,7 @@ impl EntmootApp {
                 preview,
             } => {
                 if let Some(conn) = self.connected.as_mut() {
-                    conn.screen_share = ScreenShareState::Live {
+                    conn.screen_share = LocalVideoState::Live {
                         info,
                         backend_label,
                         preview,
@@ -990,10 +1032,30 @@ impl EntmootApp {
             }
             ClientUpdate::ScreenShareCancelled | ClientUpdate::ScreenShareStopped => {
                 if let Some(conn) = self.connected.as_mut() {
-                    conn.screen_share = ScreenShareState::Idle;
+                    conn.screen_share = LocalVideoState::Idle;
                 }
                 self.rates.forget(Counter::PublishFrames);
                 self.rates.forget(Counter::PublishBytes);
+            }
+            ClientUpdate::WebcamStarted {
+                info,
+                backend_label,
+                preview,
+            } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.webcam = LocalVideoState::Live {
+                        info,
+                        backend_label,
+                        preview,
+                    };
+                }
+            }
+            ClientUpdate::WebcamCancelled | ClientUpdate::WebcamStopped => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.webcam = LocalVideoState::Idle;
+                }
+                self.rates.forget(Counter::WebcamFrames);
+                self.rates.forget(Counter::WebcamBytes);
             }
             ClientUpdate::VideoStreamWatching {
                 track_id,
@@ -1071,9 +1133,12 @@ impl EntmootApp {
                 self.connecting_target = None;
                 if let Some(conn) = self.connected.as_mut() {
                     conn.chat.clear_loading_flags();
-                    // A failed share start (capture, encoder or RPC) is reported only as an error.
-                    if matches!(conn.screen_share, ScreenShareState::Starting) {
-                        conn.screen_share = ScreenShareState::Idle;
+                    // A failed share or camera start is reported only as an error.
+                    if matches!(conn.screen_share, LocalVideoState::Starting) {
+                        conn.screen_share = LocalVideoState::Idle;
+                    }
+                    if matches!(conn.webcam, LocalVideoState::Starting) {
+                        conn.webcam = LocalVideoState::Idle;
                     }
                 }
                 self.error_banner = Some(err);
@@ -1547,18 +1612,50 @@ impl EntmootApp {
             })
     }
 
+    fn webcam_options(&self) -> Vec<DeviceOption> {
+        let mut opts = vec![DeviceOption::system_default()];
+        for dev in &self.webcam_devices {
+            opts.push(DeviceOption {
+                id: Some(dev.id.clone()),
+                label: dev.name.clone(),
+            });
+        }
+        opts
+    }
+
+    fn selected_webcam_option(&self) -> DeviceOption {
+        let Some(id) = self.webcam_device_id.as_deref() else {
+            return DeviceOption::system_default();
+        };
+        self.webcam_devices
+            .iter()
+            .find(|d| d.id == id)
+            .map(|d| DeviceOption {
+                id: Some(d.id.clone()),
+                label: d.name.clone(),
+            })
+            .unwrap_or_else(|| DeviceOption {
+                id: Some(id.to_string()),
+                label: format!("{id} (disconnected)"),
+            })
+    }
+
     fn view_audio_settings(&self) -> Element<'_, Message> {
         let input_opts = self.device_options(AudioDeviceKind::Input);
         let output_opts = self.device_options(AudioDeviceKind::Output);
+        let webcam_opts = self.webcam_options();
         let selected_in =
             self.selected_device_option(AudioDeviceKind::Input, self.capture_device_id.as_deref());
         let selected_out = self
             .selected_device_option(AudioDeviceKind::Output, self.playback_device_id.as_deref());
+        let selected_cam = self.selected_webcam_option();
 
         let devices_card = container(
             column![
                 row![
-                    text("Audio Devices").size(16).color(theme::TEXT_PRIMARY),
+                    text("Audio & Video Devices")
+                        .size(16)
+                        .color(theme::TEXT_PRIMARY),
                     Space::new().width(Length::Fill),
                     button(text("Refresh Devices").size(12))
                         .padding([5, 10])
@@ -1580,6 +1677,9 @@ impl EntmootApp {
                     Message::SelectPlaybackDevice
                 )
                 .width(Length::Fill),
+                text("Camera (Webcam)").size(12).color(theme::TEXT_MUTED),
+                pick_list(webcam_opts, Some(selected_cam), Message::SelectWebcamDevice)
+                    .width(Length::Fill),
             ]
             .spacing(8),
         )
@@ -2167,17 +2267,31 @@ impl EntmootApp {
         out
     }
 
-    /// Screen share controls, the voice channel's live streams and a tile per watched stream.
+    /// Screen share & webcam controls, the voice channel's live streams and a tile per watched
+    /// stream.
     fn view_streams<'a>(&'a self, conn: &'a ConnectedServerState) -> Element<'a, Message> {
+        let webcam_button = match &conn.webcam {
+            LocalVideoState::Idle => button(text("Start Camera").size(12))
+                .padding([4, 10])
+                .style(theme::toggle_button(false, false))
+                .on_press(Message::StartWebcam),
+            LocalVideoState::Starting => button(text("Starting Camera…").size(12))
+                .padding([4, 10])
+                .style(theme::toggle_button(false, false)),
+            LocalVideoState::Live { .. } => button(text("Stop Camera").size(12))
+                .padding([4, 10])
+                .style(theme::toggle_button(true, false))
+                .on_press(Message::StopWebcam),
+        };
         let share_button = match &conn.screen_share {
-            ScreenShareState::Idle => button(text("Share Screen").size(12))
+            LocalVideoState::Idle => button(text("Share Screen").size(12))
                 .padding([4, 10])
                 .style(theme::toggle_button(false, false))
                 .on_press(Message::StartScreenShare),
-            ScreenShareState::Starting => button(text("Starting…").size(12))
+            LocalVideoState::Starting => button(text("Starting…").size(12))
                 .padding([4, 10])
                 .style(theme::toggle_button(false, false)),
-            ScreenShareState::Live { .. } => button(text("Stop Sharing").size(12))
+            LocalVideoState::Live { .. } => button(text("Stop Sharing").size(12))
                 .padding([4, 10])
                 .style(theme::toggle_button(true, false))
                 .on_press(Message::StopScreenShare),
@@ -2187,58 +2301,73 @@ impl EntmootApp {
             row![
                 text("Streams").size(16).color(theme::TEXT_PRIMARY),
                 Space::new().width(Length::Fill),
+                webcam_button,
                 share_button,
             ]
             .spacing(8)
             .align_y(Alignment::Center),
         );
 
-        if let ScreenShareState::Live {
-            info,
-            backend_label,
-            preview,
-        } = &conn.screen_share
-        {
-            let stats = self
-                .video_telemetry
-                .publishing
-                .as_ref()
-                .map(|p| {
-                    let fps = self
-                        .rates
-                        .rate(Counter::PublishFrames)
-                        .map_or_else(|| "–".to_string(), |fps| format!("{fps:.0}"));
-                    let sent = self
-                        .rates
-                        .rate(Counter::PublishBytes)
-                        .map_or_else(|| "–".to_string(), |b| format_bitrate(b * 8.0));
-                    format!(
-                        "  •  {fps}/{} fps  •  {sent} of {} kbps  •  {} capture drops",
-                        p.target_fps, p.bitrate_kbps, p.capture_dropped_frames
+        for (state, telemetry, frames_counter, bytes_counter, verb) in [
+            (
+                &conn.screen_share,
+                self.video_telemetry.publishing.as_ref(),
+                Counter::PublishFrames,
+                Counter::PublishBytes,
+                "Sharing",
+            ),
+            (
+                &conn.webcam,
+                self.video_telemetry.webcam_publishing.as_ref(),
+                Counter::WebcamFrames,
+                Counter::WebcamBytes,
+                "Camera live",
+            ),
+        ] {
+            if let LocalVideoState::Live {
+                info,
+                backend_label,
+                preview,
+            } = state
+            {
+                let stats = telemetry
+                    .map(|p| {
+                        let fps = self
+                            .rates
+                            .rate(frames_counter)
+                            .map_or_else(|| "–".to_string(), |fps| format!("{fps:.0}"));
+                        let sent = self
+                            .rates
+                            .rate(bytes_counter)
+                            .map_or_else(|| "–".to_string(), |b| format_bitrate(b * 8.0));
+                        format!(
+                            "  •  {fps}/{} fps  •  {sent} of {} kbps  •  {} capture drops",
+                            p.target_fps, p.bitrate_kbps, p.capture_dropped_frames
+                        )
+                    })
+                    .unwrap_or_default();
+                col = col.push(
+                    text(format!(
+                        "{verb} {}  •  {backend_label}{stats}",
+                        stream_format(info)
+                    ))
+                    .size(12)
+                    .color(theme::SPEAKING_GREEN),
+                );
+                let aspect = if info.width > 0 && info.height > 0 {
+                    info.width as f32 / info.height as f32
+                } else {
+                    16.0 / 9.0
+                };
+                col = col.push(
+                    container(
+                        shader(VideoTile::new(info.video_track_id, preview.clone()))
+                            .width(PREVIEW_TILE_HEIGHT * aspect)
+                            .height(PREVIEW_TILE_HEIGHT),
                     )
-                })
-                .unwrap_or_default();
-            col = col.push(
-                text(format!(
-                    "Sharing {}  •  {backend_label}{stats}",
-                    stream_format(info)
-                ))
-                .size(12)
-                .color(theme::SPEAKING_GREEN),
-            );
-            let aspect = if info.width > 0 && info.height > 0 {
-                info.width as f32 / info.height as f32
-            } else {
-                16.0 / 9.0
-            };
-            col = col.push(
-                container(
-                    shader(VideoTile::new(info.video_track_id, preview.clone()))
-                        .width(PREVIEW_TILE_HEIGHT * aspect)
-                        .height(PREVIEW_TILE_HEIGHT),
-                )
-                .style(theme::video_tile_style),
-            );
+                    .style(theme::video_tile_style),
+                );
+            }
         }
 
         if conn.video_streams.is_empty() {
@@ -2768,8 +2897,12 @@ impl EntmootApp {
     }
 }
 
-/// Short label such as `1920×1080 60 fps AV1` for a stream.
+/// Short label such as `Screen 1920×1080 60 fps AV1` or `Camera 1280×720 30 fps H.264`.
 fn stream_format(info: &VideoStreamInfo) -> String {
+    let kind = match info.kind() {
+        VideoStreamKind::VideoStreamScreen => "Screen",
+        VideoStreamKind::VideoStreamWebcam => "Camera",
+    };
     let codec = match info.codec() {
         VideoCodec::Av1 => "AV1",
         VideoCodec::Hevc => "HEVC",
@@ -2777,7 +2910,7 @@ fn stream_format(info: &VideoStreamInfo) -> String {
     };
     let chroma = if info.chroma_444 { " 4:4:4" } else { "" };
     format!(
-        "{}×{} {} fps {codec}{chroma}",
+        "{kind} {}×{} {} fps {codec}{chroma}",
         info.width, info.height, info.fps_num
     )
 }

@@ -29,6 +29,7 @@ entmoot-client-core = { path = "crates/entmoot-client-core" }
 anyhow = "1.0.105"
 ashpd = { version = "0.14", default-features = false, features = [
     "tokio",
+    "camera",
     "global_shortcuts",
     "screencast",
 ] }

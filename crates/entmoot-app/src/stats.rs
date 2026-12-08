@@ -21,6 +21,10 @@ pub enum Counter {
     PublishFrames,
     /// Video bytes of our own share sent.
     PublishBytes,
+    /// Video frames of our own webcam sent.
+    WebcamFrames,
+    /// Video bytes of our own webcam sent.
+    WebcamBytes,
     /// Frames decoded for a watched video track.
     WatchFrames(u32),
 }

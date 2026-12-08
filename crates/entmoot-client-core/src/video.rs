@@ -16,10 +16,10 @@ use entmoot_audio::{
     OpusVoiceEncoder,
 };
 use entmoot_proto::media::{VideoCodecId, VideoFrameHeader, VideoGopHeader};
-use entmoot_proto::wire::{ClientCapabilities, VideoCodec};
+use entmoot_proto::wire::{ClientCapabilities, VideoCodec, VideoStreamKind};
 use entmoot_video::{
-    CaptureRecv, EncodedVideoPacket, FfmpegVideoDecoder, Nv12Scaler, ScreenCaptureStream,
-    VideoCapabilities, VideoDecoder, VideoEncoder, VideoError, VideoFrame,
+    CaptureRecv, EncodedVideoPacket, FfmpegVideoDecoder, Nv12Scaler, VideoCapabilities,
+    VideoCaptureStream, VideoDecoder, VideoEncoder, VideoError, VideoFrame,
 };
 use thiserror::Error;
 use tokio::sync::mpsc as tokio_mpsc;
@@ -144,6 +144,60 @@ impl ScreenShareConfig {
             fps_num: 60,
             bitrate_kbps,
             ..Self::preset_1080p60()
+        }
+    }
+}
+
+/// Resolution, framerate, bitrate, and device settings for publishing a webcam stream.
+#[derive(Debug, Clone)]
+pub struct WebcamShareConfig {
+    /// Preferred capture and max encoded width in pixels (default `1280`).
+    pub target_width: u32,
+    /// Preferred capture and max encoded height in pixels (default `720`).
+    pub target_height: u32,
+    /// Target framerate (`1..=60`, default `30`).
+    pub fps_num: u32,
+    /// Target video bitrate in kbps (default `2_500` for 720p30).
+    pub bitrate_kbps: u32,
+    /// Keyframe interval in seconds (default `2`).
+    pub gop_secs: u32,
+    /// Optional preferred codec (`None` = auto-pick best probed hardware-backed codec).
+    pub codec: Option<VideoCodecId>,
+    /// Prefer hardware GPU encoding before software fallback.
+    pub prefer_hardware: bool,
+    /// Optional OS webcam device ID (`None` = saved preference or system default camera).
+    pub device_id: Option<String>,
+}
+
+impl Default for WebcamShareConfig {
+    fn default() -> Self {
+        Self::preset_720p30()
+    }
+}
+
+impl WebcamShareConfig {
+    /// `720p30 @ 2.5 Mbps` preset (crisp default webcam quality).
+    pub fn preset_720p30() -> Self {
+        Self {
+            target_width: 1280,
+            target_height: 720,
+            fps_num: 30,
+            bitrate_kbps: 2_500,
+            gop_secs: 2,
+            codec: None,
+            prefer_hardware: true,
+            device_id: None,
+        }
+    }
+
+    /// `1080p30 @ 4 Mbps` preset (high-definition webcam quality).
+    pub fn preset_1080p30() -> Self {
+        Self {
+            target_width: 1920,
+            target_height: 1080,
+            fps_num: 30,
+            bitrate_kbps: 4_000,
+            ..Self::preset_720p30()
         }
     }
 }
@@ -343,6 +397,8 @@ pub struct VideoViewerTelemetry {
 pub struct VideoTelemetrySnapshot {
     /// Live stats for the local user's outgoing screen share, if publishing.
     pub publishing: Option<VideoPublishTelemetry>,
+    /// Live stats for the local user's outgoing webcam stream, if publishing.
+    pub webcam_publishing: Option<VideoPublishTelemetry>,
     /// Live stats for every currently watched remote video stream, keyed by `video_track_id`.
     pub watching: HashMap<u32, VideoViewerTelemetry>,
 }
@@ -363,6 +419,8 @@ pub struct AttachedStreamAudio {
 pub struct VideoPublishStartParams {
     /// SFU-assigned video track ID returned by `StartVideoStreamResponse`.
     pub video_track_id: u32,
+    /// Whether this publisher carries a screen share or a webcam feed.
+    pub kind: VideoStreamKind,
     /// Initial encoded frame width.
     pub width: u32,
     /// Initial encoded frame height.
@@ -465,7 +523,7 @@ pub struct VideoPublishEngine {
 impl VideoPublishEngine {
     /// Launches the live video publisher pipeline and optional paired screen-audio encoder.
     pub fn start(
-        capture: ScreenCaptureStream,
+        capture: VideoCaptureStream,
         encoder: Box<dyn VideoEncoder>,
         params: VideoPublishStartParams,
     ) -> Result<Self, VideoEngineError> {
@@ -525,6 +583,7 @@ impl VideoPublishEngine {
         let net_task = tokio::spawn(run_video_publish_net(
             params.video_transport,
             pkt_rx,
+            params.kind,
             params.chroma_444,
             net_shared,
         ));
@@ -557,6 +616,7 @@ impl VideoPublishEngine {
 
         info!(
             track_id = params.video_track_id,
+            kind = ?params.kind,
             ?codec,
             backend = %backend_label,
             width = params.width,
@@ -744,7 +804,7 @@ fn run_preview_loop(rx: std_mpsc::Receiver<Arc<VideoFrame>>, slot: VideoFrameSlo
 }
 
 fn run_video_encode_loop(
-    capture: ScreenCaptureStream,
+    capture: VideoCaptureStream,
     mut encoder: Box<dyn VideoEncoder>,
     fps_num: u32,
     cmd_rx: std_mpsc::Receiver<PublishCmd>,
@@ -917,13 +977,18 @@ fn run_video_encode_loop(
 async fn run_video_publish_net(
     transport: VideoStreamTransport,
     mut pkt_rx: tokio_mpsc::Receiver<PublishedPacket>,
+    kind: VideoStreamKind,
     chroma_444: bool,
     shared: Arc<SharedPublishState>,
 ) {
     let mut active_gop: Option<VideoGopSender> = None;
     let mut next_gop_id: u32 = 1;
     let mut frame_idx: u16 = 0;
-    let gop_flags = VideoGopHeader::FLAG_SCREEN_SHARE
+    let kind_flag = match kind {
+        VideoStreamKind::VideoStreamWebcam => VideoGopHeader::FLAG_WEBCAM,
+        VideoStreamKind::VideoStreamScreen => VideoGopHeader::FLAG_SCREEN_SHARE,
+    };
+    let gop_flags = kind_flag
         | if chroma_444 {
             VideoGopHeader::FLAG_CHROMA_444
         } else {
@@ -1534,8 +1599,8 @@ mod tests {
         })
     }
 
-    fn synthetic_capture(slot: &LatestCaptureSlot, width: u32, height: u32) -> ScreenCaptureStream {
-        ScreenCaptureStream::from_slot(
+    fn synthetic_capture(slot: &LatestCaptureSlot, width: u32, height: u32) -> VideoCaptureStream {
+        VideoCaptureStream::from_slot(
             CaptureSessionInfo {
                 width,
                 height,

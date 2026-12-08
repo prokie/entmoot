@@ -49,7 +49,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [ ] Milestone: 1440p60 / 4K60 at 15–35 Mbps game streaming with crisp text and per-app audio.
 
 ## Phase 5 — Webcams, Polish & Release
-- [ ] Webcam capture (Media Foundation on Windows, PipeWire Camera portal / V4L2 on Linux).
+- [x] Webcam capture (Media Foundation on Windows, PipeWire Camera portal / V4L2 on Linux). Linux backend not yet compiled/tested on Linux.
 - [ ] Multi-tile video grid: spotlight, filmstrip and fullscreen popout.
 - [ ] Optional dual-layer simulcast (source + 720p30), with per-viewer layer selection in the SFU.
 - [ ] Enforce the server egress cap (`max_egress_mbps` exists in config but is unused).

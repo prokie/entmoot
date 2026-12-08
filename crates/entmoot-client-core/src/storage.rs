@@ -75,6 +75,8 @@ pub struct ClientConfig {
     pub capture_device_id: Option<String>,
     /// Selected OS output device ID (`None` = system default speakers/headset).
     pub playback_device_id: Option<String>,
+    /// Selected OS webcam device ID (`None` = system default camera).
+    pub webcam_device_id: Option<String>,
     /// Selected microphone gating mode (`VoiceActivity`, `PushToTalk`, or `OpenMic`).
     pub input_mode: SavedInputMode,
     /// VAD gate open threshold in dBFS (`-65.0..=-10.0`, default `-40.0`).
@@ -102,6 +104,7 @@ impl Default for ClientConfig {
             stereo_voice: true,
             capture_device_id: None,
             playback_device_id: None,
+            webcam_device_id: None,
             input_mode: SavedInputMode::default(),
             vad_threshold_dbfs: -40.0,
             ptt_key: PttKey::default(),

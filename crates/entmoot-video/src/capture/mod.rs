@@ -1,14 +1,22 @@
-//! OS-native screen & window capture abstraction with latest-frame handoff.
+//! OS-native screen, window, and webcam capture abstraction with latest-frame handoff.
 //!
 //! - **Linux (Wayland & X11)**: XDG Desktop Portal `ScreenCast` (`ashpd`) + PipeWire video stream
-//!   delivering BGRA/BGRx/RGBA/RGBx/NV12 frames.
-//! - **Windows**: Windows Graphics Capture (WGC) over D3D11 (`Monitor` and `Window` targets with
-//!   HWND → PID lookup for paired WASAPI Process Loopback audio).
-//! - **Tests / Benchmarks**: In-memory [`LatestCaptureSlot`] + [`ScreenCaptureStream::from_slot`]
-//!   so pipelines can be exercised end-to-end without an interactive display portal.
+//!   for screen/window capture; XDG Desktop Portal `Camera` + PipeWire (with V4L2 fallback) for
+//!   webcams.
+//! - **Windows**: Windows Graphics Capture (WGC) over D3D11 for monitors/windows (with
+//!   HWND → PID lookup for paired WASAPI Process Loopback audio), and Media Foundation
+//!   (`IMFSourceReader`) for webcams.
+//! - **Tests / Benchmarks**: In-memory [`LatestCaptureSlot`] + [`VideoCaptureStream::from_slot`]
+//!   so pipelines can be exercised end-to-end without an interactive display portal or camera.
 
 #[cfg(target_os = "linux")]
 pub mod linux_portal;
+
+#[cfg(target_os = "linux")]
+pub mod linux_webcam;
+
+#[cfg(target_os = "windows")]
+pub mod windows_mf;
 
 #[cfg(target_os = "windows")]
 pub mod windows_wgc;
@@ -72,7 +80,40 @@ impl Default for CaptureConfig {
     }
 }
 
-/// Metadata reported once a screen capture session has started.
+/// Metadata describing a selectable OS webcam device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebcamDeviceInfo {
+    /// Backend-specific camera identifier passed via [`WebcamConfig::device_id`].
+    pub id: String,
+    /// Human-readable camera display name (e.g. `"Integrated Webcam"`).
+    pub name: String,
+}
+
+/// Configuration for starting a native OS webcam capture session.
+#[derive(Debug, Clone)]
+pub struct WebcamConfig {
+    /// Optional camera ID from [`list_webcam_devices`] (`None` = first available / default camera).
+    pub device_id: Option<String>,
+    /// Preferred capture width in pixels (default `1280`).
+    pub target_width: u32,
+    /// Preferred capture height in pixels (default `720`).
+    pub target_height: u32,
+    /// Preferred capture frame rate in fps (default `30`).
+    pub target_fps: u32,
+}
+
+impl Default for WebcamConfig {
+    fn default() -> Self {
+        Self {
+            device_id: None,
+            target_width: 1280,
+            target_height: 720,
+            target_fps: 30,
+        }
+    }
+}
+
+/// Metadata reported once a screen or webcam capture session has started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureSessionInfo {
     /// Initial negotiated capture width in pixels (guaranteed even and `>= 2`).
@@ -87,20 +128,23 @@ pub struct CaptureSessionInfo {
     pub restore_token: Option<String>,
 }
 
-/// Errors returned while enumerating capture targets or opening an OS screen capture stream.
+/// Errors returned while enumerating capture devices or opening an OS video capture stream.
 #[derive(Debug, Error)]
 pub enum CaptureError {
-    /// User dismissed or cancelled the OS screen/window picker dialog.
-    #[error("screen capture selection was cancelled by the user")]
+    /// User dismissed or cancelled the OS screen/window or camera permission dialog.
+    #[error("capture selection was cancelled by the user")]
     Cancelled,
+    /// No webcam hardware device is currently available on the system.
+    #[error("no webcam device found")]
+    NoCameraFound,
     /// Desktop portal negotiation failed (e.g. missing `xdg-desktop-portal`).
     #[error("desktop portal error: {0}")]
     Portal(String),
-    /// Native compositor, PipeWire, or WGC capture backend failed.
-    #[error("screen capture backend error: {0}")]
+    /// Native compositor, PipeWire, V4L2, WGC, or Media Foundation capture backend failed.
+    #[error("video capture backend error: {0}")]
     Backend(String),
-    /// Current target OS does not have a native screen capture backend implemented.
-    #[error("screen capture is not supported on this platform")]
+    /// Current target OS does not have a native capture backend implemented.
+    #[error("video capture is not supported on this platform")]
     UnsupportedPlatform,
 }
 
@@ -215,18 +259,22 @@ impl LatestCaptureSlot {
     }
 }
 
-/// Active screen or window capture session delivering [`VideoFrame`]s.
+/// Active screen, window, or webcam capture session delivering [`VideoFrame`]s.
 ///
-/// Dropping [`ScreenCaptureStream`] cleanly stops the OS capture worker and releases any active
-/// portal session.
-pub struct ScreenCaptureStream {
+/// Dropping [`VideoCaptureStream`] cleanly stops the OS capture worker and releases any active
+/// portal or camera session.
+pub struct VideoCaptureStream {
     info: CaptureSessionInfo,
     slot: LatestCaptureSlot,
     _stop: Box<dyn CaptureStopHandle>,
 }
 
-impl ScreenCaptureStream {
-    /// Constructs a [`ScreenCaptureStream`] from an already-initialized [`LatestCaptureSlot`] and
+/// Type alias kept for screen-capture callers; both screen and webcam capture return
+/// [`VideoCaptureStream`].
+pub type ScreenCaptureStream = VideoCaptureStream;
+
+impl VideoCaptureStream {
+    /// Constructs a [`VideoCaptureStream`] from an already-initialized [`LatestCaptureSlot`] and
     /// stop guard (also used for synthetic capture streams in tests and benchmarks).
     pub fn from_slot(
         info: CaptureSessionInfo,
@@ -289,7 +337,7 @@ pub fn list_capture_targets() -> Result<Vec<CaptureTargetInfo>, CaptureError> {
 }
 
 /// Starts a native OS screen or window capture session.
-pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStream, CaptureError> {
+pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<VideoCaptureStream, CaptureError> {
     #[cfg(target_os = "linux")]
     {
         linux_portal::start_screen_capture(cfg).await
@@ -297,6 +345,47 @@ pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStr
     #[cfg(target_os = "windows")]
     {
         windows_wgc::start_screen_capture(cfg)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = cfg;
+        Err(CaptureError::UnsupportedPlatform)
+    }
+}
+
+/// Enumerates available webcam devices on the host OS.
+///
+/// - **Windows**: Queries Media Foundation video capture devices (`MFEnumDeviceSources`).
+/// - **Linux**: Queries PipeWire `Video/Source` nodes, falling back to V4L2 `/dev/video*`
+///   capture nodes when PipeWire is unavailable or exposes no cameras.
+pub fn list_webcam_devices() -> Result<Vec<WebcamDeviceInfo>, CaptureError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_webcam::list_webcam_devices()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_mf::list_webcam_devices()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        Err(CaptureError::UnsupportedPlatform)
+    }
+}
+
+/// Starts a native OS webcam capture session.
+///
+/// - **Windows**: Opens the selected (or first) camera with Media Foundation `IMFSourceReader`.
+/// - **Linux**: Uses the XDG Desktop Portal `Camera` interface + PipeWire stream, falling back
+///   to direct PipeWire or V4L2 when no camera portal is present (user cancellation is respected).
+pub async fn start_webcam_capture(cfg: WebcamConfig) -> Result<VideoCaptureStream, CaptureError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_webcam::start_webcam_capture(cfg).await
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_mf::start_webcam_capture(cfg)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {

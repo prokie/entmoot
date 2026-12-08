@@ -32,7 +32,7 @@ use crate::{PixelFormat, VideoFrame};
 
 static PW_VIDEO_INIT: Once = Once::new();
 
-fn ensure_pw_init() {
+pub(super) fn ensure_pw_init() {
     PW_VIDEO_INIT.call_once(|| {
         pw::init();
     });
@@ -203,7 +203,7 @@ pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStr
     ))
 }
 
-fn map_portal_error(err: ashpd::Error) -> CaptureError {
+pub(super) fn map_portal_error(err: ashpd::Error) -> CaptureError {
     match err {
         ashpd::Error::Response(ResponseError::Cancelled) => CaptureError::Cancelled,
         other => CaptureError::Portal(other.to_string()),
@@ -509,7 +509,7 @@ fn build_video_format_pod(target_fps: u32) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn build_cpu_buffer_params_pod() -> Result<Vec<u8>, String> {
+pub(super) fn build_cpu_buffer_params_pod() -> Result<Vec<u8>, String> {
     let data_types =
         ((1u32 << DataType::MemPtr.as_raw()) | (1u32 << DataType::MemFd.as_raw())) as i32;
     let obj = Object {
@@ -533,7 +533,7 @@ fn build_cpu_buffer_params_pod() -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn extract_packed_rgba_plane(
+pub(super) fn extract_packed_rgba_plane(
     data: &mut spa::buffer::Data,
     pixel_format: PixelFormat,
     width: u32,
@@ -576,7 +576,7 @@ fn extract_packed_rgba_plane(
     })
 }
 
-fn extract_nv12_planes(
+pub(super) fn extract_nv12_planes(
     datas: &mut [spa::buffer::Data],
     width: u32,
     height: u32,
@@ -634,7 +634,12 @@ fn extract_nv12_planes(
     })
 }
 
-fn copy_2d_plane(src: &[u8], src_stride: usize, row_bytes: usize, rows: usize) -> Option<Vec<u8>> {
+pub(super) fn copy_2d_plane(
+    src: &[u8],
+    src_stride: usize,
+    row_bytes: usize,
+    rows: usize,
+) -> Option<Vec<u8>> {
     if rows == 0 || src_stride < row_bytes {
         return None;
     }
@@ -655,7 +660,7 @@ fn copy_2d_plane(src: &[u8], src_stride: usize, row_bytes: usize, rows: usize) -
 
 /// Reads bytes from a PipeWire `spa::buffer::Data`, using `MAP_BUFFERS` when mapped or falling
 /// back to a read-only `mmap` for unmapped `MemFd` buffers.
-fn with_readable_data_bytes<T>(
+pub(super) fn with_readable_data_bytes<T>(
     data: &mut spa::buffer::Data,
     offset: usize,
     size: usize,

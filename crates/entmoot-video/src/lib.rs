@@ -22,7 +22,8 @@ use thiserror::Error;
 pub use capture::{
     CaptureConfig, CaptureError, CaptureRecv, CaptureSessionInfo, CaptureSourceKind,
     CaptureStopHandle, CaptureTargetInfo, LatestCaptureSlot, ScreenCaptureStream,
-    list_capture_targets, start_screen_capture,
+    VideoCaptureStream, WebcamConfig, WebcamDeviceInfo, list_capture_targets, list_webcam_devices,
+    start_screen_capture, start_webcam_capture,
 };
 pub use decoder::{FfmpegVideoDecoder, VideoDecoder};
 pub use encoder::{FfmpegVideoEncoder, VideoEncoder, VideoEncoderConfig};
@@ -41,6 +42,8 @@ pub enum PixelFormat {
     Bgra,
     /// Packed 32-bit RGBA.
     Rgba,
+    /// Packed 8-bit 4:2:2 `Y0 U Y1 V` (YUY2/YUYV, common native webcam output).
+    Yuyv,
     /// Planar 8-bit 4:2:0 (`Y`, `U`, `V` planes).
     Yuv420p,
     /// Planar 8-bit 4:4:4 (`Y`, `U`, `V` full-resolution planes for sharp desktop text).
@@ -51,7 +54,7 @@ impl PixelFormat {
     /// Expected number of memory planes for this format.
     pub const fn plane_count(self) -> usize {
         match self {
-            Self::Bgra | Self::Rgba => 1,
+            Self::Bgra | Self::Rgba | Self::Yuyv => 1,
             Self::Nv12 => 2,
             Self::Yuv420p | Self::Yuv444p => 3,
         }
@@ -150,6 +153,29 @@ impl VideoFrame {
         }
     }
 
+    /// Allocates a tightly packed [`PixelFormat::Yuyv`] frame initialized to neutral black
+    /// (`Y = 16`, `U = 128`, `V = 128`).
+    pub fn new_yuyv(width: u32, height: u32, pts_us: u64) -> Self {
+        let w = width as usize;
+        let h = height as usize;
+        let stride = w * 2;
+        let mut buf = vec![0u8; stride * h];
+        for chunk in buf.as_chunks_mut::<4>().0 {
+            chunk[0] = 16;
+            chunk[1] = 128;
+            chunk[2] = 16;
+            chunk[3] = 128;
+        }
+        Self {
+            width,
+            height,
+            format: PixelFormat::Yuyv,
+            pts_us,
+            planes: vec![buf],
+            strides: vec![stride],
+        }
+    }
+
     /// Validates that plane counts, strides, and backing buffer sizes cover `width x height`.
     pub fn validate(&self) -> Result<(), VideoError> {
         if self.width < 2
@@ -173,6 +199,7 @@ impl VideoFrame {
         let h = self.height as usize;
         let req: &[(usize, usize)] = match self.format {
             PixelFormat::Bgra | PixelFormat::Rgba => &[(w * 4, h)],
+            PixelFormat::Yuyv => &[(w * 2, h)],
             PixelFormat::Nv12 => &[(w, h), (w, h / 2)],
             PixelFormat::Yuv420p => &[(w, h), (w / 2, h / 2), (w / 2, h / 2)],
             PixelFormat::Yuv444p => &[(w, h), (w, h), (w, h)],
@@ -530,5 +557,57 @@ mod tests {
             assert_eq!(decoded.len(), before + 1);
         }
         assert_eq!(decoded[0].format, PixelFormat::Nv12);
+    }
+
+    #[test]
+    fn yuyv_webcam_frame_scales_and_roundtrips_through_encoder_and_decoder() {
+        let mut frame = VideoFrame::new_yuyv(320, 180, 33_333);
+        let stride = frame.strides[0];
+        for y in 0..180usize {
+            let row = &mut frame.planes[0][y * stride..y * stride + 320 * 2];
+            for x in (0..320usize).step_by(2) {
+                let luma = (24 + ((x + y) % 200)) as u8;
+                let off = x * 2;
+                row[off] = luma;
+                row[off + 1] = 110;
+                row[off + 2] = luma;
+                row[off + 3] = 146;
+            }
+        }
+        frame.validate().unwrap();
+
+        let mut scaler = Nv12Scaler::new();
+        let preview = scaler.to_nv12(&frame, 160, 90).unwrap();
+        assert_eq!(preview.format, PixelFormat::Nv12);
+        preview.validate().unwrap();
+
+        let cfg = VideoEncoderConfig {
+            codec: VideoCodecId::H264,
+            width: 320,
+            height: 180,
+            fps_num: 30,
+            bitrate_kbps: 1_500,
+            gop_secs: 2,
+            chroma_444: false,
+            prefer_hardware: false,
+        };
+        let Ok(mut enc) = FfmpegVideoEncoder::open(cfg) else {
+            return;
+        };
+        let Ok(mut dec) = FfmpegVideoDecoder::open(VideoCodecId::H264, false) else {
+            return;
+        };
+        let mut packets = Vec::new();
+        enc.encode(&frame, &mut packets).unwrap();
+        enc.flush(&mut packets).unwrap();
+        assert!(!packets.is_empty());
+
+        let mut decoded = Vec::new();
+        for pkt in &packets {
+            dec.decode(&pkt.data, pkt.pts_us, &mut decoded).unwrap();
+        }
+        assert!(!decoded.is_empty());
+        assert_eq!(decoded[0].format, PixelFormat::Nv12);
+        assert_eq!((decoded[0].width, decoded[0].height), (320, 180));
     }
 }

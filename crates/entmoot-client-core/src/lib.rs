@@ -16,6 +16,7 @@ pub use client::{
     ClientError, ClientSession, PathTelemetry, PendingGopStream, ServerEvent, VideoGopReceiver,
     VideoGopSender, VideoStreamTransport, VoiceDatagramTransport,
 };
+pub use entmoot_video::WebcamDeviceInfo;
 pub use identity::{ClientIdentity, IdentityError};
 pub use ptt::{GlobalPttListener, PttKey, PttStatus};
 pub use runtime::{ClientCommand, ClientUpdate, run_client_actor};
@@ -23,8 +24,9 @@ pub use storage::{ClientConfig, ClientProfileStore, SavedInputMode, SavedServer,
 pub use video::{
     AttachedStreamAudio, DecodedVideoFrame, ScreenShareConfig, VideoEngineError, VideoFrameSlot,
     VideoPublishControl, VideoPublishEngine, VideoPublishStartParams, VideoPublishTelemetry,
-    VideoTelemetrySnapshot, VideoViewerManager, VideoViewerTelemetry, capabilities_to_proto,
-    compute_encode_dimensions, proto_codec_from_video, video_codec_from_proto,
+    VideoTelemetrySnapshot, VideoViewerManager, VideoViewerTelemetry, WebcamShareConfig,
+    capabilities_to_proto, compute_encode_dimensions, proto_codec_from_video,
+    video_codec_from_proto,
 };
 pub use voice::{
     RemoteTrackTelemetry, VoiceCallEngine, VoiceControlHandle, VoiceEngineConfig, VoiceEngineError,

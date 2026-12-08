@@ -75,6 +75,7 @@ pub(crate) const fn pixel_format_to_av(fmt: PixelFormat) -> raw::AVPixelFormat {
         PixelFormat::Nv12 => raw::AVPixelFormat_AV_PIX_FMT_NV12,
         PixelFormat::Bgra => raw::AVPixelFormat_AV_PIX_FMT_BGRA,
         PixelFormat::Rgba => raw::AVPixelFormat_AV_PIX_FMT_RGBA,
+        PixelFormat::Yuyv => raw::AVPixelFormat_AV_PIX_FMT_YUYV422,
         PixelFormat::Yuv420p => raw::AVPixelFormat_AV_PIX_FMT_YUV420P,
         PixelFormat::Yuv444p => raw::AVPixelFormat_AV_PIX_FMT_YUV444P,
     }
