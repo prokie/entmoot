@@ -25,7 +25,7 @@ use entmoot_video::{
     start_webcam_capture,
 };
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::client::{ClientSession, ServerEvent};
 use crate::identity::ClientIdentity;
@@ -256,6 +256,9 @@ pub enum ClientUpdate {
     ChannelsUpdated(Vec<ChannelInfo>),
     /// Updated member roster.
     UsersUpdated(Vec<UserInfo>),
+    /// One member came online, went offline, joined the server or changed their profile; replaces
+    /// (or adds) the member with that ID.
+    UserUpdated(UserInfo),
     /// Joined a voice channel and started the full-duplex audio engine.
     VoiceJoined {
         /// Joined voice channel ID.
@@ -535,6 +538,10 @@ pub async fn run_client_actor(
                             .update_tx
                             .send(ClientUpdate::VoiceChannelParticipantsUpdated(ev))
                             .await;
+                    }
+                    Some(ServerEvent::UserUpdated(user)) => {
+                        debug!(user_id = %user.id, online = user.online, "member presence updated");
+                        let _ = actor.update_tx.send(ClientUpdate::UserUpdated(user)).await;
                     }
                     None => {
                         warn!("server control stream closed unexpectedly");

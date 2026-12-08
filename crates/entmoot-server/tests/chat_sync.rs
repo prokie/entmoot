@@ -8,14 +8,18 @@ use entmoot_server::config::ServerConfig;
 use tempfile::tempdir;
 use tokio::time::timeout;
 
+/// Next chat event, skipping the presence updates every client gets.
 async fn recv_chat_event(session: &mut ClientSession) -> ChatEvent {
-    match timeout(Duration::from_secs(2), session.next_event())
-        .await
-        .expect("timed out waiting for server event")
-        .expect("control event stream closed unexpectedly")
-    {
-        ServerEvent::Chat(ev) => ev,
-        other => panic!("expected ServerEvent::Chat, got {other:?}"),
+    loop {
+        match timeout(Duration::from_secs(2), session.next_event())
+            .await
+            .expect("timed out waiting for server event")
+            .expect("control event stream closed unexpectedly")
+        {
+            ServerEvent::Chat(ev) => return ev,
+            ServerEvent::UserUpdated(_) => {}
+            other => panic!("expected ServerEvent::Chat, got {other:?}"),
+        }
     }
 }
 

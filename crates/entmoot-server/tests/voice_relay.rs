@@ -21,7 +21,7 @@ async fn next_voice_room_event(session: &mut ClientSession) -> VoiceRoomEvent {
             .expect("event stream closed unexpectedly")
         {
             ServerEvent::VoiceRoom(ev) => return ev,
-            ServerEvent::VoiceChannelParticipants(_) => {}
+            ServerEvent::VoiceChannelParticipants(_) | ServerEvent::UserUpdated(_) => {}
             other => panic!("expected VoiceRoom event, got {other:?}"),
         }
     }
@@ -36,7 +36,7 @@ async fn next_channel_update(session: &mut ClientSession) -> VoiceChannelPartici
             .expect("event stream closed unexpectedly")
         {
             ServerEvent::VoiceChannelParticipants(update) => return update,
-            ServerEvent::VoiceRoom(_) => {}
+            ServerEvent::VoiceRoom(_) | ServerEvent::UserUpdated(_) => {}
             other => panic!("expected VoiceChannelParticipants, got {other:?}"),
         }
     }

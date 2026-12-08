@@ -439,5 +439,8 @@ message ServerEnvelope {
     SubscribeVideoResponse subscribe_video = 21;
     UnsubscribeVideoResponse unsubscribe_video = 22;
     VoiceChannelParticipants voice_channel_participants = 23;
+    // A member came online, went offline, joined the server or changed their profile, pushed to
+    // every connected client. Clients replace (or add) the member with this `id`.
+    UserInfo user_updated = 24;
   }
 }

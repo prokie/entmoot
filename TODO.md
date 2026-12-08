@@ -14,7 +14,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [ ] Complete the voice diagnostics overlay: downlink loss % (only the server sees it) and each track's bitrate and codec settings. Packet counts, xruns, AEC ERLE, per-track jitter, RTT, uplink loss and connection throughput are shown.
 
 ## Phase 3 — Text Chat & File Sharing
-- [ ] Live presence: push online/offline changes to connected clients (presence is only a snapshot at auth and on refresh).
+- [x] Live presence: the server pushes online/offline changes, new members and renames to every connected client.
 - [ ] Channel creation and management dialogs in `entmoot-app`.
 - [ ] Syntax highlighting in Markdown code blocks (`iced` `"highlighter"` feature).
 - [ ] Chunked file uploads and downloads on dedicated QUIC bi-di streams, at the lowest priority so large uploads never cause voice jitter.

@@ -905,6 +905,21 @@ impl EntmootApp {
                     conn.users = users;
                 }
             }
+            ClientUpdate::UserUpdated(user) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    if user.id == conn.self_user.id {
+                        // Another device of ours may have renamed us; we stay online here.
+                        conn.self_user = UserInfo {
+                            online: true,
+                            ..user.clone()
+                        };
+                    }
+                    match conn.users.iter_mut().find(|u| u.id == user.id) {
+                        Some(existing) => *existing = user,
+                        None => conn.users.push(user),
+                    }
+                }
+            }
             ClientUpdate::VoiceJoined {
                 channel_id,
                 assigned_track_id,

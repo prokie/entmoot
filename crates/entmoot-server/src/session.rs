@@ -22,7 +22,7 @@ use entmoot_proto::wire::{
     MessageDeleted, Pong, ReactionsUpdated, Role, SendMessageResponse, ServerAuthResponse,
     ServerChallenge, ServerEnvelope, SetVoiceStateResponse, StartVideoStreamResponse,
     StopVideoStreamResponse, SubscribeVideoResponse, ToggleReactionResponse,
-    UnsubscribeVideoResponse, VideoCodec, VideoStreamKind, VoiceChannelParticipants,
+    UnsubscribeVideoResponse, UserInfo, VideoCodec, VideoStreamKind, VoiceChannelParticipants,
     VoiceRoomEvent, chat_event, client_envelope, server_auth_response, server_envelope,
 };
 use entmoot_sfu::{
@@ -40,33 +40,99 @@ const VIDEO_READ_CHUNK_BYTES: usize = 32 * 1024;
 
 use crate::db::{ChatDbError, Database, UserRow, unix_now_us};
 
-/// Tracks currently connected users across active QUIC sessions (ref-counted per user ID).
-#[derive(Debug, Default)]
+/// Capacity of the [`OnlineRoster`] presence broadcast before slow subscribers lag.
+const PRESENCE_CHANNEL_CAPACITY: usize = 256;
+
+/// One online member: how many authenticated connections they have, and the profile their most
+/// recent connection authenticated with.
+#[derive(Debug)]
+struct OnlineUser {
+    connections: usize,
+    info: UserInfo,
+}
+
+/// Tracks currently connected users across active QUIC sessions (ref-counted per user ID) and
+/// broadcasts a member's [`UserInfo`] whenever their presence or profile changes.
+///
+/// Updates are sent while the roster lock is held, so subscribers see them in the order the
+/// roster changed.
+#[derive(Debug)]
 pub struct OnlineRoster {
-    counts: RwLock<HashMap<String, usize>>,
+    online: RwLock<HashMap<String, OnlineUser>>,
+    updates: broadcast::Sender<UserInfo>,
+}
+
+impl Default for OnlineRoster {
+    fn default() -> Self {
+        Self {
+            online: RwLock::new(HashMap::new()),
+            updates: broadcast::channel(PRESENCE_CHANNEL_CAPACITY).0,
+        }
+    }
 }
 
 impl OnlineRoster {
-    /// Increments the active connection count for `user_id`.
-    pub async fn mark_online(&self, user_id: &str) {
-        let mut map = self.counts.write().await;
-        *map.entry(user_id.to_string()).or_insert(0) += 1;
+    /// Subscribes to presence and profile updates.
+    ///
+    /// Subscribe before reading a snapshot of the roster: applying every update received
+    /// afterwards to that snapshot then always ends at the current state.
+    pub fn subscribe(&self) -> broadcast::Receiver<UserInfo> {
+        self.updates.subscribe()
     }
 
-    /// Decrements the active connection count for `user_id`, removing the entry at zero.
-    pub async fn mark_offline(&self, user_id: &str) {
-        let mut map = self.counts.write().await;
-        if let Some(count) = map.get_mut(user_id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                map.remove(user_id);
+    /// Counts one more connection for `user` and broadcasts them as online if this is their first
+    /// connection or their profile changed (a rename, or a member who just joined).
+    pub async fn mark_online(&self, mut user: UserInfo) {
+        user.online = true;
+        let mut map = self.online.write().await;
+        let (came_online, changed) = match map.get_mut(&user.id) {
+            Some(entry) => {
+                entry.connections += 1;
+                let changed = entry.info != user;
+                entry.info = user.clone();
+                (false, changed)
             }
+            None => {
+                map.insert(
+                    user.id.clone(),
+                    OnlineUser {
+                        connections: 1,
+                        info: user.clone(),
+                    },
+                );
+                (true, true)
+            }
+        };
+        if came_online {
+            info!(user_id = %user.id, display_name = %user.display_name, "user came online");
+        }
+        if changed {
+            // No subscribers simply means nobody else is connected.
+            let _ = self.updates.send(user);
+        }
+    }
+
+    /// Counts one fewer connection for `user_id` and broadcasts them as offline when their last
+    /// connection closes.
+    pub async fn mark_offline(&self, user_id: &str) {
+        let mut map = self.online.write().await;
+        let Some(entry) = map.get_mut(user_id) else {
+            return;
+        };
+        entry.connections = entry.connections.saturating_sub(1);
+        if entry.connections > 0 {
+            return;
+        }
+        if let Some(OnlineUser { mut info, .. }) = map.remove(user_id) {
+            info!(%user_id, "user went offline");
+            info.online = false;
+            let _ = self.updates.send(info);
         }
     }
 
     /// Returns true if `user_id` has at least one active authenticated connection.
     pub async fn is_online(&self, user_id: &str) -> bool {
-        self.counts.read().await.contains_key(user_id)
+        self.online.read().await.contains_key(user_id)
     }
 }
 
@@ -151,6 +217,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
         Authenticated {
             user,
             voice_channels,
+            mut presence_rx,
         },
     ) = match handshake {
         Ok(Some(res)) => res,
@@ -164,7 +231,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
 
     let connection_id = state.allocate_connection_id();
     info!(%remote, connection_id, user_id = %user.id, display_name = %user.display_name, role = ?user.role, "client authenticated");
-    state.roster.mark_online(&user.id).await;
+    state.roster.mark_online(user.to_wire(true)).await;
 
     // Dedicated outbound writer owns `send` so RPC replies and async push events are cancel-safe.
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<ServerEnvelope>(256);
@@ -187,6 +254,8 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
         mut occupied,
     } = voice_channels;
     let mut voice_channels_open = true;
+    let mut presence_open = true;
+    let bridge_state = Arc::clone(&state);
     let bridge_sfu = Arc::clone(&state.sfu);
     let event_outbound_tx = outbound_tx.clone();
     let event_bridge_task = tokio::spawn(async move {
@@ -215,6 +284,36 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
                         let envelope = ServerEnvelope {
                             reply_to: 0,
                             payload: Some(server_envelope::Payload::VoiceChannelParticipants(update)),
+                        };
+                        if event_outbound_tx.send(envelope).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                update = presence_rx.recv(), if presence_open => {
+                    let users = match update {
+                        Ok(user) => vec![user],
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            warn!(skipped, "presence subscriber lagged; resending all members");
+                            // Subscribe before reading the roster again, as at auth.
+                            presence_rx = bridge_state.roster.subscribe();
+                            match build_user_list(&bridge_state, None).await {
+                                Ok(users) => users,
+                                Err(e) => {
+                                    warn!(error = %e, "failed to list members for presence resync");
+                                    Vec::new()
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            presence_open = false;
+                            Vec::new()
+                        }
+                    };
+                    for user in users {
+                        let envelope = ServerEnvelope {
+                            reply_to: 0,
+                            payload: Some(server_envelope::Payload::UserUpdated(user)),
                         };
                         if event_outbound_tx.send(envelope).await.is_err() {
                             return;
@@ -316,6 +415,8 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
 struct Authenticated {
     user: UserRow,
     voice_channels: VoiceChannelFeed,
+    /// Presence and profile updates after the member list sent in `AuthSuccess`.
+    presence_rx: broadcast::Receiver<UserInfo>,
 }
 
 /// Voice channel participant changes after the snapshot sent in `AuthSuccess`.
@@ -509,6 +610,8 @@ async fn authenticate(
         }
     };
 
+    // Subscribe before reading the member list so no presence change falls between the two.
+    let presence_rx = state.roster.subscribe();
     let users = match build_user_list(state, Some(&user.id)).await {
         Ok(u) => u,
         Err(e) => {
@@ -553,6 +656,7 @@ async fn authenticate(
             rx: voice_channels_rx,
             occupied,
         },
+        presence_rx,
     }))
 }
 
@@ -1435,5 +1539,53 @@ mod tests {
                 channel("studio", &["carol"]),
             ]
         );
+    }
+
+    fn member(id: &str, name: &str) -> UserInfo {
+        UserInfo {
+            id: id.to_string(),
+            display_name: name.to_string(),
+            ..UserInfo::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn roster_broadcasts_first_connection_last_disconnect_and_renames() {
+        let roster = OnlineRoster::default();
+        let mut rx = roster.subscribe();
+
+        roster.mark_online(member("bob", "Bob")).await;
+        let update = rx.try_recv().unwrap();
+        assert_eq!((update.id.as_str(), update.online), ("bob", true));
+
+        // A second device with the same profile changes nothing others can see.
+        roster.mark_online(member("bob", "Bob")).await;
+        assert!(rx.try_recv().is_err());
+
+        // A third connection under a new name is pushed as a profile change.
+        roster.mark_online(member("bob", "Robert")).await;
+        let update = rx.try_recv().unwrap();
+        assert_eq!(
+            (update.display_name.as_str(), update.online),
+            ("Robert", true)
+        );
+
+        roster.mark_offline("bob").await;
+        roster.mark_offline("bob").await;
+        assert!(rx.try_recv().is_err());
+        assert!(roster.is_online("bob").await);
+
+        // The last disconnect is pushed with the latest profile.
+        roster.mark_offline("bob").await;
+        let update = rx.try_recv().unwrap();
+        assert_eq!(
+            (update.display_name.as_str(), update.online),
+            ("Robert", false)
+        );
+        assert!(!roster.is_online("bob").await);
+
+        // Disconnects of users who are not online are ignored.
+        roster.mark_offline("bob").await;
+        assert!(rx.try_recv().is_err());
     }
 }

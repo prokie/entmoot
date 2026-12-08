@@ -23,7 +23,7 @@ async fn recv_voice_event(session: &mut ClientSession) -> VoiceRoomEvent {
             .expect("event stream closed unexpectedly")
         {
             ServerEvent::VoiceRoom(ev) => return ev,
-            ServerEvent::VoiceChannelParticipants(_) => {}
+            ServerEvent::VoiceChannelParticipants(_) | ServerEvent::UserUpdated(_) => {}
             other => panic!("expected ServerEvent::VoiceRoom, got {other:?}"),
         }
     }

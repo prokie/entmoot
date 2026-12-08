@@ -41,6 +41,8 @@ pub enum ServerEvent {
     /// Someone joined, left, muted or deafened in a voice channel (sent whether or not this
     /// client is in voice).
     VoiceChannelParticipants(VoiceChannelParticipants),
+    /// A member came online, went offline, joined the server or changed their profile.
+    UserUpdated(UserInfo),
 }
 
 /// Errors returned while connecting, authenticating, issuing RPCs, or exchanging media datagrams.
@@ -437,6 +439,11 @@ impl ClientSession {
                                         warn!(
                                             "client event queue full; dropped VoiceChannelParticipants"
                                         );
+                                    }
+                                }
+                                Some(server_envelope::Payload::UserUpdated(user)) => {
+                                    if event_tx.try_send(ServerEvent::UserUpdated(user)).is_err() {
+                                        warn!("client event queue full; dropped UserUpdated");
                                     }
                                 }
                                 _ => {}
