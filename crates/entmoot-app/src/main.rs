@@ -35,7 +35,7 @@ use entmoot_proto::wire::{
 use iced::futures::{SinkExt, Stream};
 use iced::keyboard::{self, Key, Location};
 use iced::widget::{Id, markdown, operation};
-use iced::{Subscription, Task, Theme, clipboard};
+use iced::{Subscription, Task, Theme, clipboard, window};
 use stats::{Counter, RateMeter};
 use tokio::sync::mpsc;
 
@@ -146,6 +146,9 @@ enum Message {
     StopWebcam,
     WatchStream(u32),
     StopWatchingStream(u32),
+    /// Shows a watched stream fullscreen, or leaves fullscreen if it already is.
+    ToggleStreamFullscreen(u32),
+    ExitStreamFullscreen,
     CreateInvitePressed,
     CopyInvitePressed(String),
     RefreshPressed,
@@ -245,6 +248,8 @@ struct EntmootApp {
     rates: RateMeter,
     error_banner: Option<String>,
     status_toast: Option<String>,
+    /// Watched stream shown fullscreen in place of the whole UI.
+    fullscreen_stream: Option<u32>,
 }
 
 impl EntmootApp {
@@ -283,6 +288,7 @@ impl EntmootApp {
                 rates: RateMeter::default(),
                 error_banner: None,
                 status_toast: None,
+                fullscreen_stream: None,
             },
             Task::none(),
         )
@@ -297,7 +303,8 @@ impl EntmootApp {
 
     fn subscription(&self) -> Subscription<Message> {
         let actor = Subscription::run(client_actor_stream);
-        if self.input_mode == SavedInputMode::PushToTalk {
+        // Push-to-Talk and Esc (to leave a fullscreen stream) need key events.
+        if self.input_mode == SavedInputMode::PushToTalk || self.fullscreen_stream.is_some() {
             Subscription::batch([actor, keyboard::listen().map(Message::KeyboardEvent)])
         } else {
             actor
@@ -324,12 +331,54 @@ impl EntmootApp {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.handle_message(message);
+        // The stream can end, or the connection drop, while it is fullscreen.
+        if let Some(track_id) = self.fullscreen_stream
+            && !self.is_watching(track_id)
+        {
+            return Task::batch([task, self.exit_stream_fullscreen()]);
+        }
+        task
+    }
+
+    /// Whether `track_id` is being watched, i.e. has a decoded-frame slot to draw.
+    fn is_watching(&self, track_id: u32) -> bool {
+        self.connected
+            .as_ref()
+            .is_some_and(|c| c.watched_streams.iter().any(|(id, _)| *id == track_id))
+    }
+
+    /// Leaves stream fullscreen and puts the window back.
+    fn exit_stream_fullscreen(&mut self) -> Task<Message> {
+        let Some(track_id) = self.fullscreen_stream.take() else {
+            return Task::none();
+        };
+        tracing::debug!(track_id, "stream left fullscreen");
+        window::oldest().and_then(|id| window::set_mode(id, window::Mode::Windowed))
+    }
+
+    fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ActorReady(tx) => {
                 self.cmd_tx = Some(tx);
             }
             Message::CoreUpdate(update) => return self.apply_core_update(*update),
-            Message::KeyboardEvent(ev) => self.handle_keyboard_ptt(ev),
+            Message::KeyboardEvent(ev) => {
+                if self.fullscreen_stream.is_some()
+                    && matches!(
+                        &ev,
+                        keyboard::Event::KeyPressed {
+                            key: Key::Named(keyboard::key::Named::Escape),
+                            ..
+                        }
+                    )
+                {
+                    return self.exit_stream_fullscreen();
+                }
+                if self.input_mode == SavedInputMode::PushToTalk {
+                    self.handle_keyboard_ptt(ev);
+                }
+            }
             Message::ShowJoinView => {
                 self.show_join_panel = true;
                 self.show_audio_settings = false;
@@ -634,6 +683,20 @@ impl EntmootApp {
             Message::StopWatchingStream(track_id) => {
                 self.send_cmd(ClientCommand::StopWatchingVideoStream { track_id });
             }
+            Message::ToggleStreamFullscreen(track_id) => {
+                if self.fullscreen_stream == Some(track_id) {
+                    return self.exit_stream_fullscreen();
+                }
+                if self.is_watching(track_id) {
+                    tracing::debug!(track_id, "stream entered fullscreen");
+                    let was_fullscreen = self.fullscreen_stream.replace(track_id).is_some();
+                    if !was_fullscreen {
+                        return window::oldest()
+                            .and_then(|id| window::set_mode(id, window::Mode::Fullscreen));
+                    }
+                }
+            }
+            Message::ExitStreamFullscreen => return self.exit_stream_fullscreen(),
             Message::ToggleSelfMute => {
                 self.self_muted = !self.self_muted;
                 if !self.self_muted && self.self_deafened {
@@ -1203,4 +1266,85 @@ fn client_actor_stream() -> impl Stream<Item = Message> {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connected_app() -> EntmootApp {
+        let (mut app, _) = EntmootApp::boot();
+        let _ = app.update(core_update(ClientUpdate::Connected {
+            server_name: "Test".into(),
+            host: "127.0.0.1".into(),
+            port: 4433,
+            server_fingerprint: CertFingerprint::from_bytes([0; 32]),
+            self_user: UserInfo::default(),
+            channels: Vec::new(),
+            users: Vec::new(),
+            read_states: Vec::new(),
+            voice_channels: Vec::new(),
+            saved_servers: Vec::new(),
+        }));
+        app
+    }
+
+    fn core_update(update: ClientUpdate) -> Message {
+        Message::CoreUpdate(Box::new(update))
+    }
+
+    fn watching(track_id: u32) -> Message {
+        core_update(ClientUpdate::VideoStreamWatching {
+            track_id,
+            frame_slot: VideoFrameSlot::default(),
+        })
+    }
+
+    #[test]
+    fn fullscreen_toggles_and_ends_with_the_stream() {
+        let mut app = connected_app();
+        let _ = app.update(Message::ToggleStreamFullscreen(7));
+        assert_eq!(
+            app.fullscreen_stream, None,
+            "only a watched stream goes fullscreen"
+        );
+
+        let _ = app.update(watching(7));
+        let _ = app.update(Message::ToggleStreamFullscreen(7));
+        assert_eq!(app.fullscreen_stream, Some(7));
+        assert!(app.view_fullscreen_stream().is_some());
+        let _ = app.update(Message::ToggleStreamFullscreen(7));
+        assert_eq!(
+            app.fullscreen_stream, None,
+            "toggling again leaves fullscreen"
+        );
+
+        let _ = app.update(Message::ToggleStreamFullscreen(7));
+        let _ = app.update(core_update(ClientUpdate::VideoStreamUnwatched {
+            track_id: 7,
+        }));
+        assert_eq!(
+            app.fullscreen_stream, None,
+            "the stream ending leaves fullscreen"
+        );
+        assert!(app.view_fullscreen_stream().is_none());
+    }
+
+    #[test]
+    fn escape_leaves_fullscreen() {
+        let mut app = connected_app();
+        let _ = app.update(watching(7));
+        let _ = app.update(Message::ToggleStreamFullscreen(7));
+        let escape = Key::Named(keyboard::key::Named::Escape);
+        let _ = app.update(Message::KeyboardEvent(keyboard::Event::KeyPressed {
+            key: escape.clone(),
+            modified_key: escape,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }));
+        assert_eq!(app.fullscreen_stream, None);
+    }
 }

@@ -15,6 +15,9 @@ use crate::{ActiveStage, EntmootApp, Message, theme};
 
 impl EntmootApp {
     pub(super) fn view(&self) -> Element<'_, Message> {
+        if let Some(fullscreen) = self.view_fullscreen_stream() {
+            return fullscreen;
+        }
         let rail = self.view_server_rail();
         let sidebar = self.view_sidebar();
         let stage = self.view_main_stage();

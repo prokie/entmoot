@@ -274,6 +274,21 @@ pub fn subtle_action_button(_theme: &Theme, status: button::Status) -> button::S
 }
 
 /// Black backdrop behind a video tile, visible in the letterbox bars.
+/// Translucent bar over a fullscreen stream, readable on any video.
+pub fn fullscreen_bar_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color {
+            a: 0.7,
+            ..BG_VOICE_BAR
+        })),
+        border: Border {
+            radius: 8.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
 pub fn video_tile_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(Color::BLACK)),

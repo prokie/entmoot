@@ -38,6 +38,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [ ] Linux "System Audio" without Entmoot's own playback (e.g. a virtual sink linked to every app stream except Entmoot's). It is disabled on Linux until then, because the sink monitor would echo the voice call to viewers.
 - [ ] Codec negotiation: the server should relay viewers' `ClientCapabilities` (probed and advertised, but ignored today) so the publisher can pass them to `best_codec_for_viewers` (it currently only prefers hardware encoders).
 - [x] Minimal stream UI in `entmoot-app`: Share Screen / Stop Sharing, the voice channel's stream list with Watch / Stop Watching, and a video tile with stats per watched stream.
+- [x] Fullscreen for a watched stream: the Fullscreen button or a double-click on the tile; Esc, a double-click or Exit Fullscreen leaves, and so does the stream ending.
 - [x] Self-preview of your own share: capture frames downscaled to at most 720p at about 30 fps on a separate worker, converted only while the preview is on screen.
 - [ ] Stream UI polish: monitor/window picker on Windows (the app always shares the first monitor, without audio), app-audio picker (sources without a window title show as `Process <pid>`), quality preset picker and custom bitrate slider, and an include-audio toggle when watching (always on today).
 - [ ] Sync stream audio to video PTS on the viewer.
@@ -51,7 +52,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 
 ## Phase 5 — Webcams, Polish & Release
 - [x] Webcam capture (Media Foundation on Windows, PipeWire Camera portal / V4L2 on Linux). Linux backend not yet compiled/tested on Linux.
-- [ ] Multi-tile video grid: spotlight, filmstrip and fullscreen popout.
+- [ ] Multi-tile video grid: spotlight, filmstrip and a popout window (fullscreen of a single stream is done).
 - [ ] Optional dual-layer simulcast (source + 720p30), with per-viewer layer selection in the SFU.
 - [ ] Enforce the server egress cap (`max_egress_mbps` exists in config but is unused).
 - [ ] `sfu_loadtest` example in `entmoot-sfu`.
