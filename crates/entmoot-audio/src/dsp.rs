@@ -35,7 +35,8 @@ const RNNOISE_INV_SCALE: f32 = 1.0 / RNNOISE_SCALE;
 /// The variant names are saved in client configs, so they must not be renamed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum NoiseSuppressionMode {
-    /// Bypass noise suppression completely (best for treated rooms / studio mics).
+    /// Bypass noise suppression completely (best for treated rooms / studio mics). The default.
+    #[default]
     Off,
     /// Lightweight classical WebRTC Wiener noise suppressor (`sonora`).
     Classic,
@@ -44,11 +45,13 @@ pub enum NoiseSuppressionMode {
     Neural,
     /// Full-band 48 kHz DeepFilterNet3 (`deep-filter-rt`): the cleanest voice, for about 2–4 % of
     /// a CPU core and 30 ms of delay (RNNoise adds 10 ms).
-    #[default]
     DeepFilter,
 }
 
 /// Live-configurable sender voice DSP settings.
+///
+/// The default only runs the high-pass filter: noise suppression, echo cancellation and gain
+/// control change how a voice sounds, so each user opts in to them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceDspConfig {
@@ -66,9 +69,9 @@ impl Default for VoiceDspConfig {
     fn default() -> Self {
         Self {
             high_pass_filter: true,
-            echo_cancellation: true,
-            noise_suppression: NoiseSuppressionMode::DeepFilter,
-            auto_gain_control: true,
+            echo_cancellation: false,
+            noise_suppression: NoiseSuppressionMode::Off,
+            auto_gain_control: false,
         }
     }
 }
@@ -484,11 +487,19 @@ mod tests {
     }
 
     #[test]
-    fn deep_filter_is_the_default_and_attenuates_noise() {
+    fn defaults_only_run_the_high_pass_filter() {
         assert_eq!(
-            VoiceDspConfig::default().noise_suppression,
-            NoiseSuppressionMode::DeepFilter
+            VoiceDspConfig::default(),
+            VoiceDspConfig {
+                high_pass_filter: true,
+                ..VoiceDspConfig::BYPASS
+            }
         );
+        assert_eq!(NoiseSuppressionMode::default(), NoiseSuppressionMode::Off);
+    }
+
+    #[test]
+    fn deep_filter_attenuates_noise() {
         for channels in [1, 2] {
             let mut dsp = VoiceDspChain::new(channels, deep_filter_only()).unwrap();
             // Synthetic noise without speech: about -19 dB after 600 ms. Over seconds of it, the
