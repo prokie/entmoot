@@ -1,0 +1,29 @@
+# Entmoot server configuration. Copy to `entmoot.toml` (Docker) or `/etc/entmoot/entmoot.toml`
+# (systemd) and set `public_host`.
+
+# Shown to clients.
+server_name = "Entmoot"
+
+# The UDP address and port to listen on. Clients connect to this port.
+bind_addr = "0.0.0.0:4433"
+
+# The public IP or domain your friends connect to. Invite links point here, so it must be
+# reachable from the internet (forward UDP port 4433 to this machine if it is behind a router).
+public_host = "CHANGE-ME.example.com"
+
+# Database, TLS certificate and key. Back this directory up: losing `tls/` changes the
+# server's fingerprint, and everyone has to be invited again.
+data_dir = "/var/lib/entmoot"
+
+# Optional: use your own certificate and key instead of the generated self-signed pair.
+# tls_cert_path = "/etc/entmoot/cert.pem"
+# tls_key_path = "/etc/entmoot/key.pem"
+
+# Extra DNS names or IPs for the generated certificate (public_host is always included).
+extra_tls_sans = []
+
+# Not enforced yet.
+max_egress_mbps = 900
+
+# How long a new connection gets to authenticate, in milliseconds.
+auth_timeout_ms = 10000

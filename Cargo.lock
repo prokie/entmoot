@@ -1304,6 +1304,7 @@ dependencies = [
  "entmoot-video",
  "iced",
  "naga",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",

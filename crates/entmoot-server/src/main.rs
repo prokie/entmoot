@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -73,6 +74,8 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
+        // No color codes in journald or `docker logs`.
+        .with_ansi(std::io::stdout().is_terminal())
         .init();
 
     let cli = Cli::parse();
@@ -89,7 +92,7 @@ async fn main() -> anyhow::Result<()> {
                 server.local_addr(),
                 server.fingerprint().to_colon_hex()
             );
-            tokio::signal::ctrl_c().await?;
+            shutdown_signal().await?;
             server.shutdown().await;
         }
         Commands::Invite {
@@ -129,4 +132,21 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Waits for Ctrl-C, or on Unix also for SIGTERM, which `systemctl stop` and `docker stop` send.
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = sigterm.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
 }

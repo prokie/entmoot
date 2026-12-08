@@ -4,7 +4,7 @@ pub mod presence;
 pub mod session;
 mod video_relay;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
@@ -50,7 +50,9 @@ impl RunningServer {
         &self.db
     }
 
+    /// Closes every connection and stops accepting new ones.
     pub async fn shutdown(self) {
+        info!("entmoot-server shutting down");
         let _ = self.shutdown_tx.send(true);
         self.endpoint.close(0u32.into(), b"server shutdown");
         let _ = self.accept_task.await;
@@ -92,6 +94,13 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
     );
     if let Some(uri) = &bootstrap_invite_uri {
         info!(invite_uri = %uri, "bootstrap owner invite ready");
+    }
+    if is_local_only_host(&config.public_host) {
+        warn!(
+            public_host = %config.public_host,
+            "public_host is a loopback address, so invites only work on this machine; \
+             set it to this server's public IP or domain"
+        );
     }
 
     let (chat_tx, _) = broadcast::channel(512);
@@ -146,4 +155,43 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         accept_task,
         active_speaker_task,
     })
+}
+
+/// Whether `host` only reaches this machine, which makes invites useless to anyone else.
+fn is_local_only_host(host: &str) -> bool {
+    match host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+    {
+        Ok(ip) => ip.is_loopback() || ip.is_unspecified(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_local_only_host;
+
+    #[test]
+    fn recognizes_local_only_hosts() {
+        for host in [
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "0.0.0.0",
+            "localhost",
+            "LocalHost",
+        ] {
+            assert!(is_local_only_host(host), "{host}");
+        }
+        for host in [
+            "203.0.113.7",
+            "2001:db8::1",
+            "chat.example.com",
+            "192.168.1.20",
+        ] {
+            assert!(!is_local_only_host(host), "{host}");
+        }
+    }
 }

@@ -1,0 +1,21 @@
+# Runs `entmoot-server` with its data in the `entmoot-data` volume. See docs/self-hosting.md.
+#
+#   cp entmoot.example.toml entmoot.toml   # then set public_host
+#   docker compose up -d --build
+#   docker compose logs entmoot            # shows the first-run owner invite
+
+services:
+  entmoot:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: entmoot-server
+    restart: unless-stopped
+    ports:
+      - "4433:4433/udp"
+    volumes:
+      - ./entmoot.toml:/etc/entmoot/entmoot.toml:ro
+      - entmoot-data:/var/lib/entmoot
+
+volumes:
+  entmoot-data:

@@ -1,0 +1,9 @@
+# Keep the Docker build context to the sources `deploy/Dockerfile` needs.
+target
+data
+deploy
+.git
+.github
+*.db
+*.db-wal
+*.db-shm

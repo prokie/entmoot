@@ -54,8 +54,12 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [ ] Optional dual-layer simulcast (source + 720p30), with per-viewer layer selection in the SFU.
 - [ ] Enforce the server egress cap (`max_egress_mbps` exists in config but is unused).
 - [ ] `sfu_loadtest` example in `entmoot-sfu`.
-- [ ] Packaging: Linux binary/AppImage, Windows installer, `entmoot-server` Docker image + `docker-compose.yml` + systemd unit (`deploy/`).
-- [ ] Docs: self-hosting guide, protocol spec and ADRs (`docs/`).
+- [x] Server packaging: static musl `entmoot-server` Docker image, `docker-compose.yml` and a hardened systemd unit (`deploy/`); graceful shutdown on SIGTERM.
+- [x] Release workflow: on a `v*` tag, a portable Windows zip (app + server + FFmpeg and MSVC runtime DLLs) and a static Linux server tarball, attached to a draft release. Not yet run on GitHub.
+- [x] App log file (`<data dir>/logs/entmoot-app.log`, previous run kept) with logged panics; Windows release builds have no console window.
+- [ ] Packaging, still open: Linux app (AppImage or Flatpak, which must bundle or match FFmpeg 6.1+), Windows installer and code signing (SmartScreen warns today), a published Docker image.
+- [x] Docs: self-hosting guide (`docs/self-hosting.md`).
+- [ ] Docs: protocol spec and ADRs (`docs/`).
 - [ ] Optional Stage 2: Vulkan Video (`gpu-video`) + D3D11/DMA-BUF zero-copy GPU pipeline.
 
 ## Identity, TLS & Server

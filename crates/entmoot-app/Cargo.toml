@@ -18,3 +18,4 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 entmoot-video.workspace = true
 naga.workspace = true
+tempfile.workspace = true

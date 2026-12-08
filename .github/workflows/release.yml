@@ -1,0 +1,183 @@
+name: Release
+
+# Pushing a `v*` tag builds the release files and attaches them to a draft GitHub release, which
+# you then publish by hand. Running the workflow manually only builds the files, as artifacts.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read the workspace version
+        id: version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the workspace version $version"
+            exit 1
+          fi
+
+  windows:
+    name: Windows app and server
+    needs: version
+    runs-on: windows-latest
+    env:
+      PACKAGE: entmoot-${{ needs.version.outputs.version }}-windows-x64
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install protoc
+        uses: arduino/setup-protoc@v3
+        with:
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install FFmpeg (shared)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip"
+          $zip = Join-Path $env:RUNNER_TEMP "ffmpeg.zip"
+          $dst = Join-Path $env:RUNNER_TEMP "ffmpeg"
+          curl.exe -fsSL --retry 3 -o $zip $url
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          tar -xf $zip -C $dst
+          $root = (Get-ChildItem -Path $dst -Directory | Select-Object -First 1).FullName
+          "FFMPEG_DIR=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build --release --locked -p entmoot-app -p entmoot-server
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP $env:PACKAGE
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item target/release/entmoot-app.exe, target/release/entmoot-server.exe $out
+
+          # FFmpeg's libraries. libavcodec and libswscale need libavutil, and some builds also
+          # libswresample.
+          foreach ($lib in "avcodec", "avutil", "swscale", "swresample") {
+            Copy-Item (Join-Path $env:FFMPEG_DIR "bin/$lib-*.dll") $out
+          }
+
+          # The MSVC runtime, next to the .exe so the app runs on PCs without the
+          # Visual C++ Redistributable.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $runtime = & $vswhere -latest -products * `
+            -find "VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" | Select-Object -First 1
+          if ($runtime) {
+            Copy-Item (Join-Path (Split-Path $runtime) "*.dll") $out
+          } else {
+            Copy-Item "$env:SystemRoot\System32\vcruntime140.dll", "$env:SystemRoot\System32\vcruntime140_1.dll" $out
+          }
+
+          Copy-Item README.md, docs/self-hosting.md, deploy/entmoot.example.toml $out
+          Get-ChildItem $out | Format-Table Name, Length
+          Compress-Archive -Path $out -DestinationPath "$env:PACKAGE.zip"
+
+      - name: Check that the app finds its DLLs
+        shell: pwsh
+        run: |
+          # Only the package folder and Windows itself: FFmpeg's own bin/ must not be on PATH.
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $exe = Join-Path $env:RUNNER_TEMP "$env:PACKAGE\entmoot-app.exe"
+          $app = Start-Process -FilePath $exe -PassThru
+          $null = $app.Handle  # Without an open handle, ExitCode stays empty after exit.
+          if ($app.WaitForExit(15000)) {
+            # 0xC0000135 / 0xC0000139: a DLL or one of its functions is missing. Other early
+            # exits are expected here, because the runner has no GPU.
+            $code = $app.ExitCode
+            if ($code -eq -1073741515 -or $code -eq -1073741511) {
+              throw "entmoot-app could not load its DLLs (exit code $code)"
+            }
+            Write-Host "entmoot-app exited with code $code after loading its DLLs"
+          } else {
+            Stop-Process -Id $app.Id
+            Write-Host "entmoot-app started"
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PACKAGE }}
+          path: ${{ env.PACKAGE }}.zip
+          if-no-files-found: error
+
+  linux-server:
+    name: Linux server
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      PACKAGE: entmoot-server-${{ needs.version.outputs.version }}-linux-x64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Build the static binary
+        run: docker buildx build -f deploy/Dockerfile --target binary --output type=local,dest=dist .
+
+      - name: Package
+        run: |
+          mkdir "$PACKAGE"
+          cp dist/entmoot-server deploy/entmoot-server.service deploy/entmoot.example.toml \
+            docs/self-hosting.md "$PACKAGE"/
+          "$PACKAGE"/entmoot-server --help
+          tar czf "$PACKAGE.tar.gz" "$PACKAGE"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.PACKAGE }}
+          path: ${{ env.PACKAGE }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux-server]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Release notes
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: --latest --strip header
+        env:
+          OUTPUT: release-notes.md
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --draft --title "Entmoot $GITHUB_REF_NAME" --notes-file release-notes.md

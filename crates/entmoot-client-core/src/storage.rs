@@ -185,6 +185,11 @@ impl ClientProfileStore {
         self.config_dir.join("config.toml")
     }
 
+    /// Directory for the app's log files.
+    pub fn log_dir(&self) -> PathBuf {
+        self.data_dir.join("logs")
+    }
+
     /// Path to the persisted PKCS#8 PEM Ed25519 private key file.
     pub fn identity_path(&self) -> PathBuf {
         self.data_dir.join("identity.pem")

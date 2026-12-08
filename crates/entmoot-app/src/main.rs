@@ -5,7 +5,11 @@
 //!
 //! Set `ENTMOOT_PROFILE_DIR=/tmp/alice` to launch isolated instances side by side for testing.
 
+// Release builds on Windows open no console window; logs go to the profile's log file instead.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod chat;
+mod logging;
 mod stats;
 mod theme;
 mod video_tile;
@@ -34,7 +38,6 @@ use iced::widget::{Id, markdown, operation};
 use iced::{Subscription, Task, Theme, clipboard};
 use stats::{Counter, RateMeter};
 use tokio::sync::mpsc;
-use tracing_subscriber::EnvFilter;
 
 const CHAT_TIMELINE_ID: Id = Id::new("chat-timeline");
 
@@ -44,11 +47,7 @@ const VIDEO_TILE_HEIGHT: f32 = 480.0;
 const PREVIEW_TILE_HEIGHT: f32 = 216.0;
 
 fn main() -> iced::Result {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    logging::init(&profile_store().log_dir());
 
     iced::application(EntmootApp::boot, EntmootApp::update, EntmootApp::view)
         .title(EntmootApp::title)
@@ -1172,15 +1171,20 @@ impl EntmootApp {
     }
 }
 
+/// The profile in `ENTMOOT_PROFILE_DIR` if set, otherwise the OS-standard one.
+fn profile_store() -> ClientProfileStore {
+    match std::env::var_os("ENTMOOT_PROFILE_DIR") {
+        Some(dir) => {
+            let p = PathBuf::from(dir);
+            ClientProfileStore::open_at(p.join("config"), p.join("data"))
+        }
+        None => ClientProfileStore::open_default(),
+    }
+}
+
 fn client_actor_stream() -> impl Stream<Item = Message> {
     iced::stream::channel(128, async |mut output| {
-        let store = match std::env::var_os("ENTMOOT_PROFILE_DIR") {
-            Some(dir) => {
-                let p = PathBuf::from(dir);
-                ClientProfileStore::open_at(p.join("config"), p.join("data"))
-            }
-            None => ClientProfileStore::open_default(),
-        };
+        let store = profile_store();
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ClientCommand>();
         let (update_tx, mut update_rx) = mpsc::channel::<ClientUpdate>(128);

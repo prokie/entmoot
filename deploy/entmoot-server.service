@@ -1,0 +1,43 @@
+# systemd unit for `entmoot-server`. See docs/self-hosting.md for the install steps.
+[Unit]
+Description=Entmoot voice and chat server
+Documentation=https://github.com/prokie/entmoot/blob/main/docs/self-hosting.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=entmoot
+Group=entmoot
+ExecStart=/usr/local/bin/entmoot-server --config /etc/entmoot/entmoot.toml serve
+WorkingDirectory=/var/lib/entmoot
+StateDirectory=entmoot
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5s
+Environment=RUST_LOG=info
+
+# Hardening: the server only needs its state directory and UDP sockets.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

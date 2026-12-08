@@ -2,6 +2,8 @@
 
 Self-hosted voice and chat. A native Rust desktop client (Iced) and a single-binary server, talking QUIC over one UDP port.
 
+**To run a server for your friends**, see [docs/self-hosting.md](docs/self-hosting.md). The Windows app and the Linux server binary are on the [releases page](https://github.com/prokie/entmoot/releases).
+
 ## Dependencies
 
 All platforms:
@@ -72,6 +74,16 @@ Client:
 ```sh
 cargo run --release -p entmoot-app
 ```
+
+## Release
+
+Bump `version` in the root `Cargo.toml`, commit, then tag and push:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+The `Release` workflow builds `entmoot-<version>-windows-x64.zip` (app, server, FFmpeg and MSVC runtime DLLs) and a static `entmoot-server-<version>-linux-x64.tar.gz`, and attaches them to a draft GitHub release with notes from `git cliff`. Publish the draft by hand. Running the workflow manually builds the files without a release.
 
 ## Test
 
