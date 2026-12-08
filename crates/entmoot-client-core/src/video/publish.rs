@@ -618,6 +618,17 @@ fn run_video_encode_loop(
             None
         };
         let Some((frame, arrived_at)) = next else {
+            encoded_out.clear();
+            match encoder.poll(&mut encoded_out) {
+                Ok(()) => {
+                    if !forward_packets(&mut encoded_out, resize.current, &pkt_tx, &shared) {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    warn!(track_id = shared.track_id, error = %e, "video encoder poll failed");
+                }
+            }
             continue;
         };
 
@@ -640,27 +651,8 @@ fn run_video_encode_loop(
                 update_average_us(&shared.convert_avg_us, times.convert);
                 update_average_us(&shared.upload_avg_us, times.upload);
                 update_average_us(&shared.encode_avg_us, times.encode);
-                let (width, height) = resize.current;
-                for packet in encoded_out.drain(..) {
-                    match pkt_tx.try_send(PublishedPacket {
-                        packet,
-                        width,
-                        height,
-                    }) {
-                        Ok(()) => {}
-                        Err(tokio_mpsc::error::TrySendError::Full(_)) => {
-                            // Uplink queue backed up: drop delta and ask for a fresh IDR once
-                            // space opens so latency never builds up.
-                            shared.pli_requested.store(true, Ordering::Release);
-                            debug!(
-                                track_id = shared.track_id,
-                                "video publish queue full; dropped encoded packet and queued IDR"
-                            );
-                        }
-                        Err(tokio_mpsc::error::TrySendError::Closed(_)) => {
-                            return;
-                        }
-                    }
+                if !forward_packets(&mut encoded_out, resize.current, &pkt_tx, &shared) {
+                    return;
                 }
             }
             Err(e) => {
@@ -672,6 +664,36 @@ fn run_video_encode_loop(
             }
         }
     }
+}
+
+/// Hands `packets` (encoded at `size`) to the network task. Returns `false` once that task is
+/// gone.
+fn forward_packets(
+    packets: &mut Vec<EncodedVideoPacket>,
+    (width, height): (u32, u32),
+    pkt_tx: &tokio_mpsc::Sender<PublishedPacket>,
+    shared: &SharedPublishState,
+) -> bool {
+    for packet in packets.drain(..) {
+        match pkt_tx.try_send(PublishedPacket {
+            packet,
+            width,
+            height,
+        }) {
+            Ok(()) => {}
+            Err(tokio_mpsc::error::TrySendError::Full(_)) => {
+                // Uplink queue backed up: drop delta and ask for a fresh IDR once space opens
+                // so latency never builds up.
+                shared.pli_requested.store(true, Ordering::Release);
+                debug!(
+                    track_id = shared.track_id,
+                    "video publish queue full; dropped encoded packet and queued IDR"
+                );
+            }
+            Err(tokio_mpsc::error::TrySendError::Closed(_)) => return false,
+        }
+    }
+    true
 }
 
 async fn run_video_publish_net(
@@ -843,12 +865,14 @@ mod tests {
     impl CaptureStopHandle for NoopCaptureStop {}
 
     /// Records `(pts_us, forced_keyframe)` for every frame it is asked to encode, and every size
-    /// it is switched to. Each encode takes `delay`, like a busy GPU encoder.
+    /// it is switched to. Each encode takes `delay`, like a busy GPU encoder. With `finished`,
+    /// packets are held until the next [`VideoEncoder::poll`], like SVT-AV1's worker threads.
     struct RecordingEncoder {
         seen: Arc<Mutex<Vec<(u64, bool)>>>,
         resized_to: Arc<Mutex<Vec<(u32, u32)>>>,
         force_keyframe: bool,
         delay: Duration,
+        finished: Option<Vec<EncodedVideoPacket>>,
     }
 
     fn test_shared_state(width: u32, height: u32, max: (u32, u32)) -> Arc<SharedPublishState> {
@@ -919,11 +943,19 @@ mod tests {
             thread::sleep(self.delay);
             let is_keyframe = std::mem::take(&mut self.force_keyframe);
             self.seen.lock().unwrap().push((frame.pts_us, is_keyframe));
-            out.push(EncodedVideoPacket {
+            let packet = EncodedVideoPacket {
                 data: Bytes::from_static(b"au"),
                 pts_us: frame.pts_us,
                 is_keyframe,
-            });
+            };
+            match self.finished.as_mut() {
+                Some(finished) => finished.push(packet),
+                None => out.push(packet),
+            }
+            Ok(())
+        }
+        fn poll(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<(), VideoError> {
+            out.extend(self.finished.iter_mut().flat_map(|f| f.drain(..)));
             Ok(())
         }
         fn flush(&mut self, _out: &mut Vec<EncodedVideoPacket>) -> Result<(), VideoError> {
@@ -952,6 +984,7 @@ mod tests {
             resized_to: Arc::default(),
             force_keyframe: false,
             delay: Duration::ZERO,
+            finished: None,
         });
         let shared = test_shared_state(16, 16, (0, 0));
         let (_cmd_tx, cmd_rx) = std_mpsc::channel();
@@ -1001,6 +1034,7 @@ mod tests {
             resized_to: Arc::default(),
             force_keyframe: false,
             delay: Duration::from_millis(25),
+            finished: None,
         });
         let shared = test_shared_state(16, 16, (0, 0));
         let (_cmd_tx, cmd_rx) = std_mpsc::channel();
@@ -1032,6 +1066,49 @@ mod tests {
             "encoded {encoded} of {frames} frames delivered at the target rate"
         );
         assert_eq!(slot.dropped_frames(), 0);
+    }
+
+    #[test]
+    fn encode_loop_sends_packets_an_asynchronous_encoder_finishes_later() {
+        let slot = LatestCaptureSlot::new();
+        let capture = synthetic_capture(&slot, 16, 16);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let encoder = Box::new(RecordingEncoder {
+            seen: Arc::clone(&seen),
+            resized_to: Arc::default(),
+            force_keyframe: false,
+            delay: Duration::ZERO,
+            finished: Some(Vec::new()),
+        });
+        let shared = test_shared_state(16, 16, (0, 0));
+        let (_cmd_tx, cmd_rx) = std_mpsc::channel();
+        let (pkt_tx, mut pkt_rx) = tokio_mpsc::channel(64);
+        let loop_shared = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            run_video_encode_loop(capture, encoder, 10, cmd_rx, pkt_tx, loop_shared, None);
+        });
+
+        // One frame, then a static screen: no later encode call would carry its packet out.
+        slot.push(VideoFrame::new_bgra(16, 16, 1_000));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let packet = loop {
+            if let Ok(p) = pkt_rx.try_recv() {
+                break Some(p);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        shared.stop_flag.store(true, Ordering::Release);
+        handle.join().unwrap();
+        assert_eq!(
+            packet
+                .expect("finished packet was never sent")
+                .packet
+                .pts_us,
+            1_000
+        );
     }
 
     #[test]
@@ -1118,6 +1195,7 @@ mod tests {
             resized_to: Arc::clone(&resized_to),
             force_keyframe: false,
             delay: Duration::ZERO,
+            finished: None,
         });
         // Capped at 64x64: a 128x32 window must encode at 64x16 to keep its aspect ratio.
         let shared = test_shared_state(64, 32, (64, 64));

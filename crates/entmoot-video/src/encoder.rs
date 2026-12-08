@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::ffi::{CString, c_int};
 use std::ptr;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -167,6 +168,16 @@ pub trait VideoEncoder: Send {
 
     /// Flushes any delayed packets out of the encoder pipeline at stream shutdown.
     fn flush(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<(), VideoError>;
+
+    /// Appends packets finished since the last call into `out`, without submitting a frame.
+    ///
+    /// Encoders that work on their own threads (SVT-AV1) may finish a frame after
+    /// [`Self::encode`] returned; without polling, its packet would wait for the next frame,
+    /// which never comes on a static screen.
+    fn poll(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<(), VideoError> {
+        let _ = out;
+        Ok(())
+    }
 
     /// Stage times of the last successful [`Self::encode`] call (zero if the backend doesn't
     /// measure them).
@@ -397,6 +408,16 @@ impl FfmpegVideoEncoder {
     }
 
     fn try_open_candidate(
+        cfg: VideoEncoderConfig,
+        cand: &EncoderCandidate,
+    ) -> Result<Self, VideoError> {
+        if cand.ffmpeg_name == "libsvtav1" && !svt_av1_streams_in_real_time() {
+            return Err(VideoError::NoEncoderAvailable(cfg.codec));
+        }
+        Self::open_candidate(cfg, cand)
+    }
+
+    fn open_candidate(
         cfg: VideoEncoderConfig,
         cand: &EncoderCandidate,
     ) -> Result<Self, VideoError> {
@@ -773,9 +794,76 @@ impl VideoEncoder for FfmpegVideoEncoder {
         self.drain_packets(out)
     }
 
+    fn poll(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<(), VideoError> {
+        self.drain_packets(out)
+    }
+
     fn last_stage_times(&self) -> EncodeStageTimes {
         self.last_stage_times
     }
+}
+
+/// Whether this FFmpeg's `libsvtav1` returns each frame's packet from its `encode` call and
+/// honours keyframe requests. Checked once per process, on a tiny stream.
+///
+/// Older builds (FFmpeg 6.1 with SVT-AV1 1.7, as on Ubuntu 24.04) hold two frames back and
+/// ignore forced keyframes, so a new viewer of a static screen never gets a picture. Software
+/// HEVC or H.264 is used instead there.
+fn svt_av1_streams_in_real_time() -> bool {
+    static CHECKED: OnceLock<bool> = OnceLock::new();
+    *CHECKED.get_or_init(|| {
+        let ok = check_svt_av1_real_time().unwrap_or_else(|e| {
+            debug!(error = %e, "libsvtav1 real-time check failed to run");
+            false
+        });
+        if !ok {
+            warn!(
+                "software AV1 encoder (libsvtav1) holds frames back or ignores keyframe \
+                 requests; software HEVC or H.264 is used instead"
+            );
+        }
+        ok
+    })
+}
+
+fn check_svt_av1_real_time() -> Result<bool, VideoError> {
+    let cfg = VideoEncoderConfig {
+        codec: VideoCodecId::Av1,
+        width: 320,
+        height: 180,
+        fps_num: 30,
+        bitrate_kbps: 1_000,
+        gop_secs: 2,
+        chroma_444: false,
+        prefer_hardware: false,
+    };
+    let cand = EncoderCandidate {
+        ffmpeg_name: "libsvtav1",
+        backend: EncoderBackendKind::Software,
+        sw_pix_fmt: raw::AVPixelFormat_AV_PIX_FMT_YUV420P,
+        uses_vaapi_frames: false,
+    };
+    let mut enc = FfmpegVideoEncoder::open_candidate(cfg, &cand)?;
+    let mut out = Vec::new();
+    for idx in 0..2 {
+        if idx == 1 {
+            enc.request_keyframe();
+        }
+        enc.encode(
+            &VideoFrame::new_bgra(cfg.width, cfg.height, idx as u64 * 33_333),
+            &mut out,
+        )?;
+        // A packet that takes a moment longer is fine; one that waits for later frames isn't.
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while out.len() <= idx && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+            enc.poll(&mut out)?;
+        }
+        if out.len() != idx + 1 {
+            return Ok(false);
+        }
+    }
+    Ok(out[1].is_keyframe)
 }
 
 fn configure_backend_options(
@@ -851,10 +939,14 @@ fn configure_backend_options(
             "libsvtav1" => {
                 ctx.as_mut().thread_count = 4;
                 opts.set("preset", "10");
+                // `rc_max_rate == bit_rate` makes FFmpeg pick CBR, but it also passes the max on
+                // to SVT, which only uses it for capped CRF. SVT-AV1 1.x refuses a max equal to
+                // the target, and FFmpeg 6.1 then crashes freeing the half-open encoder (Ubuntu
+                // 24.04); `mbr=0` clears it. Newer SVT ignores it with a warning.
                 opts.set(
                     "svtav1-params",
                     &format!(
-                        "pred-struct=1:lookahead=0:enable-overlays=0:force-key-frames=1:keyint={gop_frames}"
+                        "pred-struct=1:lookahead=0:enable-overlays=0:force-key-frames=1:mbr=0:keyint={gop_frames}"
                     ),
                 );
             }
