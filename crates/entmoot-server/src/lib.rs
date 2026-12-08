@@ -1,6 +1,8 @@
 pub mod config;
 pub mod db;
+pub mod presence;
 pub mod session;
+mod video_relay;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -17,7 +19,8 @@ use tracing::{info, warn};
 
 use crate::config::ServerConfig;
 use crate::db::Database;
-use crate::session::{OnlineRoster, ServerState, handle_connection};
+use crate::presence::OnlineRoster;
+use crate::session::{ServerState, handle_connection};
 
 pub struct RunningServer {
     local_addr: SocketAddr,

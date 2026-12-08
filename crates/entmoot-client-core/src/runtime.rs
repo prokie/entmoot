@@ -13,6 +13,7 @@ use entmoot_audio::{
     LocalMicTest, MicTestSnapshot, StreamConfig, VoiceDspConfig, default_backend,
 };
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
+use entmoot_proto::media::VideoCodecId;
 use entmoot_proto::wire::{
     ChannelInfo, ChannelKind, ChatEvent, ChatMessage, ReadStateInfo, Role, StartVideoStreamRequest,
     UserInfo, VideoStreamInfo, VideoStreamKind, VoiceChannelParticipants, VoiceParticipant,
@@ -378,33 +379,185 @@ struct ActiveVoice {
     /// Maps watched `video_track_id` -> optional paired `audio_track_id` for cleanup on unwatch.
     watched_audio_tracks: HashMap<u32, u32>,
     engine: VoiceCallEngine,
-    video_publisher: Option<(VideoStreamInfo, VideoPublishEngine)>,
+    screen_publisher: Option<(VideoStreamInfo, VideoPublishEngine)>,
     webcam_publisher: Option<(VideoStreamInfo, VideoPublishEngine)>,
     video_viewers: VideoViewerManager,
 }
 
 impl ActiveVoice {
     fn shutdown(mut self) {
-        if let Some((_, publisher)) = self.video_publisher.take() {
-            publisher.stop();
-        }
-        if let Some((_, publisher)) = self.webcam_publisher.take() {
-            publisher.stop();
+        for stream in LocalStream::ALL {
+            if let Some((_, publisher)) = self.publisher_mut(stream).take() {
+                publisher.stop();
+            }
         }
         self.video_viewers.stop();
         self.engine.stop();
     }
+
+    /// Our publisher for `stream` and its SFU descriptor, while it is live.
+    fn publisher_mut(
+        &mut self,
+        stream: LocalStream,
+    ) -> &mut Option<(VideoStreamInfo, VideoPublishEngine)> {
+        match stream {
+            LocalStream::Screen => &mut self.screen_publisher,
+            LocalStream::Webcam => &mut self.webcam_publisher,
+        }
+    }
+
+    /// Our publisher whose SFU stream is `track_id`, if any.
+    fn own_publisher(&self, track_id: u32) -> Option<&VideoPublishEngine> {
+        [&self.screen_publisher, &self.webcam_publisher]
+            .into_iter()
+            .flatten()
+            .find(|(info, _)| info.video_track_id == track_id)
+            .map(|(_, publisher)| publisher)
+    }
+
+    /// Stops and removes our publisher whose SFU stream is `track_id`, returning which one.
+    fn stop_own_publisher(&mut self, track_id: u32) -> Option<LocalStream> {
+        for stream in LocalStream::ALL {
+            let slot = self.publisher_mut(stream);
+            if slot
+                .as_ref()
+                .is_some_and(|(info, _)| info.video_track_id == track_id)
+                && let Some((_, publisher)) = slot.take()
+            {
+                publisher.stop();
+                return Some(stream);
+            }
+        }
+        None
+    }
 }
 
-struct PendingCaptureCompletion {
-    origin_channel_id: String,
-    config: ScreenShareConfig,
-    result: Result<VideoCaptureStream, CaptureError>,
+/// One of our own outgoing video streams. A user publishes at most one of each at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalStream {
+    Screen,
+    Webcam,
 }
 
-struct PendingWebcamCompletion {
+impl LocalStream {
+    const ALL: [Self; 2] = [Self::Screen, Self::Webcam];
+
+    const fn wire_kind(self) -> VideoStreamKind {
+        match self {
+            Self::Screen => VideoStreamKind::VideoStreamScreen,
+            Self::Webcam => VideoStreamKind::VideoStreamWebcam,
+        }
+    }
+
+    /// Lower-case name for logs and error messages.
+    const fn noun(self) -> &'static str {
+        match self {
+            Self::Screen => "screen share",
+            Self::Webcam => "webcam",
+        }
+    }
+
+    /// Name of its capture source, for error messages.
+    const fn capture_name(self) -> &'static str {
+        match self {
+            Self::Screen => "Screen capture",
+            Self::Webcam => "Webcam capture",
+        }
+    }
+
+    fn started(
+        self,
+        info: VideoStreamInfo,
+        backend_label: String,
+        preview: VideoFrameSlot,
+    ) -> ClientUpdate {
+        match self {
+            Self::Screen => ClientUpdate::ScreenShareStarted {
+                info,
+                backend_label,
+                preview,
+            },
+            Self::Webcam => ClientUpdate::WebcamStarted {
+                info,
+                backend_label,
+                preview,
+            },
+        }
+    }
+
+    const fn stopped(self) -> ClientUpdate {
+        match self {
+            Self::Screen => ClientUpdate::ScreenShareStopped,
+            Self::Webcam => ClientUpdate::WebcamStopped,
+        }
+    }
+
+    const fn cancelled(self) -> ClientUpdate {
+        match self {
+            Self::Screen => ClientUpdate::ScreenShareCancelled,
+            Self::Webcam => ClientUpdate::WebcamCancelled,
+        }
+    }
+}
+
+/// Encoder and stream settings for a [`LocalStream`], taken from its share config and clamped
+/// to that kind's limits.
+struct PublishSettings {
+    stream: LocalStream,
+    /// Bounding box for the encoded size (`0` keeps the capture size).
+    max_width: u32,
+    /// See [`Self::max_width`].
+    max_height: u32,
+    fps_num: u32,
+    bitrate_kbps: u32,
+    gop_secs: u32,
+    /// `None` picks the best probed codec.
+    codec: Option<VideoCodecId>,
+    chroma_444: bool,
+    prefer_hardware: bool,
+    /// Screen shares only: app or system audio source to publish with the video.
+    audio_source_id: Option<String>,
+    audio_bitrate_kbps: u32,
+}
+
+impl PublishSettings {
+    fn screen(config: &ScreenShareConfig) -> Self {
+        Self {
+            stream: LocalStream::Screen,
+            max_width: config.target_width,
+            max_height: config.target_height,
+            fps_num: config.fps_num.clamp(1, 240),
+            bitrate_kbps: config.bitrate_kbps.clamp(200, 150_000),
+            gop_secs: config.gop_secs.clamp(1, 10),
+            codec: config.codec,
+            chroma_444: config.chroma_444,
+            prefer_hardware: config.prefer_hardware,
+            audio_source_id: config.audio_source_id.clone(),
+            audio_bitrate_kbps: config.audio_bitrate_kbps.clamp(64, 510),
+        }
+    }
+
+    fn webcam(config: &WebcamShareConfig) -> Self {
+        Self {
+            stream: LocalStream::Webcam,
+            max_width: config.target_width,
+            max_height: config.target_height,
+            fps_num: config.fps_num.clamp(1, 60),
+            bitrate_kbps: config.bitrate_kbps.clamp(200, 25_000),
+            gop_secs: config.gop_secs.clamp(1, 10),
+            codec: config.codec,
+            chroma_444: false,
+            prefer_hardware: config.prefer_hardware,
+            audio_source_id: None,
+            audio_bitrate_kbps: 0,
+        }
+    }
+}
+
+/// A capture that finished starting in the background (or failed), ready to be published.
+struct PendingPublish {
     origin_channel_id: String,
-    config: WebcamShareConfig,
+    settings: PublishSettings,
     result: Result<VideoCaptureStream, CaptureError>,
 }
 
@@ -417,11 +570,12 @@ pub async fn run_client_actor(
     mut cmd_rx: mpsc::UnboundedReceiver<ClientCommand>,
     update_tx: mpsc::Sender<ClientUpdate>,
 ) {
+    let update_tx = UpdateSender(update_tx);
     let identity = match store.load_or_create_identity() {
         Ok(id) => id,
         Err(e) => {
-            let _ = update_tx
-                .send(ClientUpdate::Error(format!(
+            update_tx
+                .emit(ClientUpdate::Error(format!(
                     "Failed to load Ed25519 identity: {e}"
                 )))
                 .await;
@@ -435,8 +589,8 @@ pub async fn run_client_actor(
         "{:02x}{:02x}{:02x}{:02x}…{:02x}{:02x}",
         pk[0], pk[1], pk[2], pk[3], pk[30], pk[31]
     );
-    let _ = update_tx
-        .send(ClientUpdate::ProfileLoaded {
+    update_tx
+        .emit(ClientUpdate::ProfileLoaded {
             config: config.clone(),
             public_key_short,
         })
@@ -444,8 +598,7 @@ pub async fn run_client_actor(
 
     let (ptt_event_tx, mut ptt_event_rx) = mpsc::channel::<bool>(32);
     let (video_pli_tx, mut video_pli_rx) = mpsc::unbounded_channel::<u32>();
-    let (capture_ready_tx, mut capture_ready_rx) = mpsc::channel::<PendingCaptureCompletion>(4);
-    let (webcam_ready_tx, mut webcam_ready_rx) = mpsc::channel::<PendingWebcamCompletion>(4);
+    let (publish_ready_tx, mut publish_ready_rx) = mpsc::channel::<PendingPublish>(4);
 
     let video_capabilities = tokio::task::spawn_blocking(probe_capabilities)
         .await
@@ -460,8 +613,7 @@ pub async fn run_client_actor(
         ptt_listener: None,
         ptt_event_tx,
         video_pli_tx,
-        capture_ready_tx,
-        webcam_ready_tx,
+        publish_ready_tx,
         pending_screen_share: false,
         pending_webcam: false,
         active_webcam_config: WebcamShareConfig::default(),
@@ -510,14 +662,9 @@ pub async fn run_client_actor(
                     warn!(track_id, error = %e, "failed to send recovery keyframe request");
                 }
             }
-            maybe_cap = capture_ready_rx.recv() => {
-                if let Some(done) = maybe_cap {
-                    actor.finish_start_screen_share(done).await;
-                }
-            }
-            maybe_cam = webcam_ready_rx.recv() => {
-                if let Some(done) = maybe_cam {
-                    actor.finish_start_webcam(done).await;
+            maybe_done = publish_ready_rx.recv() => {
+                if let Some(done) = maybe_done {
+                    actor.finish_start_stream(done).await;
                 }
             }
             maybe_event = async {
@@ -531,17 +678,17 @@ pub async fn run_client_actor(
                         actor.handle_voice_room_event(ev).await;
                     }
                     Some(ServerEvent::Chat(ev)) => {
-                        let _ = actor.update_tx.send(ClientUpdate::ChatEvent(ev)).await;
+                        actor.update_tx.emit(ClientUpdate::ChatEvent(ev)).await;
                     }
                     Some(ServerEvent::VoiceChannelParticipants(ev)) => {
-                        let _ = actor
+                        actor
                             .update_tx
-                            .send(ClientUpdate::VoiceChannelParticipantsUpdated(ev))
+                            .emit(ClientUpdate::VoiceChannelParticipantsUpdated(ev))
                             .await;
                     }
                     Some(ServerEvent::UserUpdated(user)) => {
                         debug!(user_id = %user.id, online = user.online, "member presence updated");
-                        let _ = actor.update_tx.send(ClientUpdate::UserUpdated(user)).await;
+                        actor.update_tx.emit(ClientUpdate::UserUpdated(user)).await;
                     }
                     None => {
                         warn!("server control stream closed unexpectedly");
@@ -551,9 +698,9 @@ pub async fn run_client_actor(
                             }
                             conn.session.close().await;
                         }
-                        let _ = actor
+                        actor
                             .update_tx
-                            .send(ClientUpdate::Disconnected {
+                            .emit(ClientUpdate::Disconnected {
                                 reason: Some("Connection to server closed".into()),
                             })
                             .await;
@@ -566,11 +713,11 @@ pub async fn run_client_actor(
                 {
                     let mut snap = voice.engine.control().telemetry_snapshot();
                     snap.path = conn.session.path_telemetry();
-                    let _ = actor.update_tx.try_send(ClientUpdate::VoiceTelemetry(snap));
+                    actor.update_tx.try_emit(ClientUpdate::VoiceTelemetry(snap));
 
                     let video_snap = VideoTelemetrySnapshot {
                         publishing: voice
-                            .video_publisher
+                            .screen_publisher
                             .as_ref()
                             .map(|(_, eng)| eng.control().telemetry_snapshot()),
                         webcam_publishing: voice
@@ -583,14 +730,12 @@ pub async fn run_client_actor(
                         || video_snap.webcam_publishing.is_some()
                         || !video_snap.watching.is_empty()
                     {
-                        let _ = actor
-                            .update_tx
-                            .try_send(ClientUpdate::VideoTelemetry(video_snap));
+                        actor.update_tx.try_emit(ClientUpdate::VideoTelemetry(video_snap));
                     }
                 }
                 if let Some(test) = actor.mic_test.as_ref() {
                     let snap = test.handle().snapshot();
-                    let _ = actor.update_tx.try_send(ClientUpdate::MicTestUpdate {
+                    actor.update_tx.try_emit(ClientUpdate::MicTestUpdate {
                         running: true,
                         snapshot: snap,
                     });
@@ -612,6 +757,25 @@ pub async fn run_client_actor(
     }
 }
 
+/// Sender for [`ClientUpdate`]s to the UI.
+///
+/// Send errors are ignored: the receiver only closes when the UI is shutting down, and the
+/// actor ends soon after because its command channel closes too.
+struct UpdateSender(mpsc::Sender<ClientUpdate>);
+
+impl UpdateSender {
+    /// Sends `update`, waiting for space in the channel.
+    async fn emit(&self, update: ClientUpdate) {
+        let _ = self.0.send(update).await;
+    }
+
+    /// Sends `update` only if the channel has space, for periodic telemetry that is fine to
+    /// drop when the UI falls behind.
+    fn try_emit(&self, update: ClientUpdate) {
+        let _ = self.0.try_send(update);
+    }
+}
+
 struct ActorState {
     store: ClientProfileStore,
     identity: ClientIdentity,
@@ -621,8 +785,7 @@ struct ActorState {
     ptt_listener: Option<GlobalPttListener>,
     ptt_event_tx: mpsc::Sender<bool>,
     video_pli_tx: mpsc::UnboundedSender<u32>,
-    capture_ready_tx: mpsc::Sender<PendingCaptureCompletion>,
-    webcam_ready_tx: mpsc::Sender<PendingWebcamCompletion>,
+    publish_ready_tx: mpsc::Sender<PendingPublish>,
     pending_screen_share: bool,
     pending_webcam: bool,
     active_webcam_config: WebcamShareConfig,
@@ -631,7 +794,7 @@ struct ActorState {
     self_deafened: bool,
     stream_ducking_enabled: bool,
     stream_ducking_gain: f32,
-    update_tx: mpsc::Sender<ClientUpdate>,
+    update_tx: UpdateSender,
 }
 
 impl ActorState {
@@ -674,9 +837,8 @@ impl ActorState {
         .await;
 
         if let Ok((capture_targets, webcam_devices, app_audio_sources)) = enumerated {
-            let _ = self
-                .update_tx
-                .send(ClientUpdate::VideoSourcesUpdated {
+            self.update_tx
+                .emit(ClientUpdate::VideoSourcesUpdated {
                     capture_targets,
                     webcam_devices,
                     app_audio_sources,
@@ -690,9 +852,8 @@ impl ActorState {
         let backend = default_backend();
         match tokio::task::spawn_blocking(move || backend.list_devices()).await {
             Ok(Ok(devices)) => {
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::DevicesUpdated(devices))
+                self.update_tx
+                    .emit(ClientUpdate::DevicesUpdated(devices))
                     .await;
             }
             Ok(Err(e)) => {
@@ -707,9 +868,8 @@ impl ActorState {
     async fn rebind_global_ptt(&mut self) {
         self.ptt_listener = None;
         if self.config.input_mode != SavedInputMode::PushToTalk {
-            let _ = self
-                .update_tx
-                .send(ClientUpdate::PttStatusChanged(PttStatus::Inactive))
+            self.update_tx
+                .emit(ClientUpdate::PttStatusChanged(PttStatus::Inactive))
                 .await;
             return;
         }
@@ -720,9 +880,8 @@ impl ActorState {
         });
         let (listener, status) = GlobalPttListener::start(self.config.ptt_key, on_state).await;
         self.ptt_listener = listener;
-        let _ = self
-            .update_tx
-            .send(ClientUpdate::PttStatusChanged(status))
+        self.update_tx
+            .emit(ClientUpdate::PttStatusChanged(status))
             .await;
     }
 
@@ -733,9 +892,8 @@ impl ActorState {
         if let Some(test) = self.mic_test.as_ref() {
             test.handle().set_ptt_pressed(pressed);
         }
-        let _ = self
-            .update_tx
-            .try_send(ClientUpdate::PttPressedChanged(pressed));
+        self.update_tx
+            .try_emit(ClientUpdate::PttPressedChanged(pressed));
     }
 
     fn sync_input_mode_live(&self) {
@@ -751,9 +909,8 @@ impl ActorState {
     async fn stop_mic_test(&mut self) {
         if let Some(test) = self.mic_test.take() {
             test.stop();
-            let _ = self
-                .update_tx
-                .send(ClientUpdate::MicTestUpdate {
+            self.update_tx
+                .emit(ClientUpdate::MicTestUpdate {
                     running: false,
                     snapshot: MicTestSnapshot::default(),
                 })
@@ -775,7 +932,7 @@ impl ActorState {
             let track_volumes = prev_voice.track_volumes;
             let track_mutes = prev_voice.track_mutes;
             let watched_audio_tracks = prev_voice.watched_audio_tracks;
-            let video_publisher = prev_voice.video_publisher;
+            let screen_publisher = prev_voice.screen_publisher;
             let webcam_publisher = prev_voice.webcam_publisher;
             let video_viewers = prev_voice.video_viewers;
             prev_voice.engine.stop();
@@ -806,14 +963,14 @@ impl ActorState {
                         track_mutes,
                         watched_audio_tracks,
                         engine,
-                        video_publisher,
+                        screen_publisher,
                         webcam_publisher,
                         video_viewers,
                     });
                 }
                 Err(e) => {
                     warn!(error = %e, "failed to reopen voice audio streams on new device");
-                    if let Some((_, publisher)) = video_publisher {
+                    if let Some((_, publisher)) = screen_publisher {
                         publisher.stop();
                     }
                     if let Some((_, publisher)) = webcam_publisher {
@@ -821,10 +978,9 @@ impl ActorState {
                     }
                     video_viewers.stop();
                     let _ = conn.session.leave_voice().await;
-                    let _ = self.update_tx.send(ClientUpdate::VoiceLeft).await;
-                    let _ = self
-                        .update_tx
-                        .send(ClientUpdate::Error(format!("Audio device error: {e}")))
+                    self.update_tx.emit(ClientUpdate::VoiceLeft).await;
+                    self.update_tx
+                        .emit(ClientUpdate::Error(format!("Audio device error: {e}")))
                         .await;
                 }
             }
@@ -839,9 +995,8 @@ impl ActorState {
 
     async fn start_mic_test(&mut self) {
         if self.active.as_ref().is_some_and(|c| c.voice.is_some()) {
-            let _ = self
-                .update_tx
-                .send(ClientUpdate::Error(
+            self.update_tx
+                .emit(ClientUpdate::Error(
                     "Leave the active voice channel before running Mic Test".into(),
                 ))
                 .await;
@@ -860,9 +1015,8 @@ impl ActorState {
         ) {
             Ok(test) => {
                 self.mic_test = Some(test);
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::MicTestUpdate {
+                self.update_tx
+                    .emit(ClientUpdate::MicTestUpdate {
                         running: true,
                         snapshot: MicTestSnapshot::default(),
                     })
@@ -870,9 +1024,8 @@ impl ActorState {
             }
             Err(e) => {
                 warn!(error = %e, "failed to start local mic test");
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::Error(format!("Mic test failed: {e}")))
+                self.update_tx
+                    .emit(ClientUpdate::Error(format!("Mic test failed: {e}")))
                     .await;
             }
         }
@@ -889,9 +1042,8 @@ impl ActorState {
                 }
 
                 let target = uri.socket_host_port();
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::Connecting {
+                self.update_tx
+                    .emit(ClientUpdate::Connecting {
                         target: target.clone(),
                     })
                     .await;
@@ -935,9 +1087,8 @@ impl ActorState {
                             voice: None,
                         });
 
-                        let _ = self
-                            .update_tx
-                            .send(ClientUpdate::Connected {
+                        self.update_tx
+                            .emit(ClientUpdate::Connected {
                                 server_name,
                                 host,
                                 port,
@@ -953,9 +1104,8 @@ impl ActorState {
                     }
                     Err(e) => {
                         warn!(%target, error = %e, "failed to connect to server");
-                        let _ = self
-                            .update_tx
-                            .send(ClientUpdate::Error(format!("Connection failed: {e}")))
+                        self.update_tx
+                            .emit(ClientUpdate::Error(format!("Connection failed: {e}")))
                             .await;
                     }
                 }
@@ -968,9 +1118,8 @@ impl ActorState {
                     }
                     conn.session.close().await;
                 }
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::Disconnected { reason: None })
+                self.update_tx
+                    .emit(ClientUpdate::Disconnected { reason: None })
                     .await;
             }
 
@@ -1016,13 +1165,12 @@ impl ActorState {
                                     track_mutes: HashMap::new(),
                                     watched_audio_tracks: HashMap::new(),
                                     engine,
-                                    video_publisher: None,
+                                    screen_publisher: None,
                                     webcam_publisher: None,
                                     video_viewers,
                                 });
-                                let _ = self
-                                    .update_tx
-                                    .send(ClientUpdate::VoiceJoined {
+                                self.update_tx
+                                    .emit(ClientUpdate::VoiceJoined {
                                         channel_id: resp.channel_id,
                                         assigned_track_id: resp.assigned_voice_track_id,
                                         participants: resp.participants,
@@ -1034,17 +1182,15 @@ impl ActorState {
                             Err(e) => {
                                 warn!(error = %e, "failed to open OS audio streams; leaving voice");
                                 let _ = conn.session.leave_voice().await;
-                                let _ = self
-                                    .update_tx
-                                    .send(ClientUpdate::Error(format!("Audio device error: {e}")))
+                                self.update_tx
+                                    .emit(ClientUpdate::Error(format!("Audio device error: {e}")))
                                     .await;
                             }
                         }
                     }
                     Err(e) => {
-                        let _ = self
-                            .update_tx
-                            .send(ClientUpdate::Error(format!("Join voice failed: {e}")))
+                        self.update_tx
+                            .emit(ClientUpdate::Error(format!("Join voice failed: {e}")))
                             .await;
                     }
                 }
@@ -1057,7 +1203,7 @@ impl ActorState {
                     }
                     let _ = conn.session.leave_voice().await;
                 }
-                let _ = self.update_tx.send(ClientUpdate::VoiceLeft).await;
+                self.update_tx.emit(ClientUpdate::VoiceLeft).await;
             }
 
             ClientCommand::SetSelfMuted(muted) => {
@@ -1079,9 +1225,8 @@ impl ActorState {
                             self.self_muted,
                             self.self_deafened,
                         );
-                        let _ = self
-                            .update_tx
-                            .send(ClientUpdate::VoiceParticipantsUpdated(
+                        self.update_tx
+                            .emit(ClientUpdate::VoiceParticipantsUpdated(
                                 voice.participants.clone(),
                             ))
                             .await;
@@ -1113,9 +1258,8 @@ impl ActorState {
                             self.self_muted,
                             self.self_deafened,
                         );
-                        let _ = self
-                            .update_tx
-                            .send(ClientUpdate::VoiceParticipantsUpdated(
+                        self.update_tx
+                            .emit(ClientUpdate::VoiceParticipantsUpdated(
                                 voice.participants.clone(),
                             ))
                             .await;
@@ -1234,15 +1378,13 @@ impl ActorState {
                         );
                         let uri =
                             InviteUri::new(host, port, conn.pinned_fingerprint, Some(resp.code));
-                        let _ = self
-                            .update_tx
-                            .send(ClientUpdate::InviteCreated { uri })
+                        self.update_tx
+                            .emit(ClientUpdate::InviteCreated { uri })
                             .await;
                     }
                     Err(e) => {
-                        let _ = self
-                            .update_tx
-                            .send(ClientUpdate::Error(format!("Create invite failed: {e}")))
+                        self.update_tx
+                            .emit(ClientUpdate::Error(format!("Create invite failed: {e}")))
                             .await;
                     }
                 }
@@ -1263,16 +1405,14 @@ impl ActorState {
                 {
                     Ok(_) => {
                         if let Ok(channels) = conn.session.list_channels().await {
-                            let _ = self
-                                .update_tx
-                                .send(ClientUpdate::ChannelsUpdated(channels))
+                            self.update_tx
+                                .emit(ClientUpdate::ChannelsUpdated(channels))
                                 .await;
                         }
                     }
                     Err(e) => {
-                        let _ = self
-                            .update_tx
-                            .send(ClientUpdate::Error(format!("Create channel failed: {e}")))
+                        self.update_tx
+                            .emit(ClientUpdate::Error(format!("Create channel failed: {e}")))
                             .await;
                     }
                 }
@@ -1283,13 +1423,12 @@ impl ActorState {
                     return;
                 };
                 if let Ok(channels) = conn.session.list_channels().await {
-                    let _ = self
-                        .update_tx
-                        .send(ClientUpdate::ChannelsUpdated(channels))
+                    self.update_tx
+                        .emit(ClientUpdate::ChannelsUpdated(channels))
                         .await;
                 }
                 if let Ok(users) = conn.session.list_users().await {
-                    let _ = self.update_tx.send(ClientUpdate::UsersUpdated(users)).await;
+                    self.update_tx.emit(ClientUpdate::UsersUpdated(users)).await;
                 }
             }
 
@@ -1307,9 +1446,8 @@ impl ActorState {
                     .await
                 {
                     Ok((messages, has_more)) => {
-                        let _ = self
-                            .update_tx
-                            .send(ClientUpdate::MessagesLoaded {
+                        self.update_tx
+                            .emit(ClientUpdate::MessagesLoaded {
                                 channel_id,
                                 before_message_id,
                                 messages,
@@ -1318,9 +1456,8 @@ impl ActorState {
                             .await;
                     }
                     Err(e) => {
-                        let _ = self
-                            .update_tx
-                            .send(ClientUpdate::Error(format!("Load messages failed: {e}")))
+                        self.update_tx
+                            .emit(ClientUpdate::Error(format!("Load messages failed: {e}")))
                             .await;
                     }
                 }
@@ -1339,9 +1476,8 @@ impl ActorState {
                     .send_message(channel_id, content, reply_to_id)
                     .await
                 {
-                    let _ = self
-                        .update_tx
-                        .send(ClientUpdate::Error(format!("Send message failed: {e}")))
+                    self.update_tx
+                        .emit(ClientUpdate::Error(format!("Send message failed: {e}")))
                         .await;
                 }
             }
@@ -1354,9 +1490,8 @@ impl ActorState {
                     return;
                 };
                 if let Err(e) = conn.session.edit_message(message_id, content).await {
-                    let _ = self
-                        .update_tx
-                        .send(ClientUpdate::Error(format!("Edit message failed: {e}")))
+                    self.update_tx
+                        .emit(ClientUpdate::Error(format!("Edit message failed: {e}")))
                         .await;
                 }
             }
@@ -1366,9 +1501,8 @@ impl ActorState {
                     return;
                 };
                 if let Err(e) = conn.session.delete_message(message_id).await {
-                    let _ = self
-                        .update_tx
-                        .send(ClientUpdate::Error(format!("Delete message failed: {e}")))
+                    self.update_tx
+                        .emit(ClientUpdate::Error(format!("Delete message failed: {e}")))
                         .await;
                 }
             }
@@ -1378,9 +1512,8 @@ impl ActorState {
                     return;
                 };
                 if let Err(e) = conn.session.toggle_reaction(message_id, emoji).await {
-                    let _ = self
-                        .update_tx
-                        .send(ClientUpdate::Error(format!("Toggle reaction failed: {e}")))
+                    self.update_tx
+                        .emit(ClientUpdate::Error(format!("Toggle reaction failed: {e}")))
                         .await;
                 }
             }
@@ -1406,53 +1539,23 @@ impl ActorState {
             }
 
             ClientCommand::StartScreenShare(config) => {
-                let Some(origin_channel_id) = self
-                    .active
-                    .as_ref()
-                    .and_then(|c| c.voice.as_ref())
-                    .map(|v| v.channel_id.clone())
-                else {
-                    let _ = self
-                        .update_tx
-                        .send(ClientUpdate::Error(
-                            "Join a voice channel before starting a screen share".into(),
-                        ))
-                        .await;
-                    return;
-                };
-                if self.pending_screen_share {
-                    return;
-                }
-                self.pending_screen_share = true;
-
-                let cap_cfg = CaptureConfig {
+                let capture = start_screen_capture(CaptureConfig {
                     target_fps: config.fps_num.clamp(1, 240),
                     include_cursor: config.include_cursor,
                     source_id: config.capture_source_id.clone(),
                     restore_token: None,
-                };
-                let tx = self.capture_ready_tx.clone();
-                // Spawn capture startup (which displays the interactive portal picker on Linux)
-                // so mute, chat, and voice events stay completely responsive while choosing.
-                tokio::spawn(async move {
-                    let result = start_screen_capture(cap_cfg).await;
-                    let _ = tx
-                        .send(PendingCaptureCompletion {
-                            origin_channel_id,
-                            config,
-                            result,
-                        })
-                        .await;
                 });
+                self.begin_start_stream(PublishSettings::screen(&config), capture)
+                    .await;
             }
 
             ClientCommand::StopScreenShare => {
-                self.stop_local_screen_share().await;
+                self.stop_local_stream(LocalStream::Screen).await;
             }
 
             ClientCommand::SetScreenShareBitrateKbps(kbps) => {
                 if let Some(voice) = self.active.as_ref().and_then(|c| c.voice.as_ref())
-                    && let Some((_, publisher)) = voice.video_publisher.as_ref()
+                    && let Some((_, publisher)) = voice.screen_publisher.as_ref()
                 {
                     publisher.control().set_bitrate_kbps(kbps);
                 }
@@ -1463,7 +1566,7 @@ impl ActorState {
             }
 
             ClientCommand::StopWebcam => {
-                self.stop_local_webcam().await;
+                self.stop_local_stream(LocalStream::Webcam).await;
             }
 
             ClientCommand::SetWebcamDevice(device_id) => {
@@ -1477,7 +1580,7 @@ impl ActorState {
                 if webcam_is_live && !self.pending_webcam {
                     let mut cfg = self.active_webcam_config.clone();
                     cfg.device_id = device_id;
-                    self.stop_local_webcam().await;
+                    self.stop_local_stream(LocalStream::Webcam).await;
                     self.begin_start_webcam(cfg).await;
                 }
             }
@@ -1497,9 +1600,8 @@ impl ActorState {
                     Ok(slot) => slot,
                     Err(e) => {
                         warn!(track_id, error = %e, "failed to start video viewer decoder");
-                        let _ = self
-                            .update_tx
-                            .send(ClientUpdate::Error(format!(
+                        self.update_tx
+                            .emit(ClientUpdate::Error(format!(
                                 "Failed to start video decoder: {e}"
                             )))
                             .await;
@@ -1518,9 +1620,8 @@ impl ActorState {
                         {
                             voice.engine.control().remove_track(audio_track_id);
                         }
-                        let _ = self
-                            .update_tx
-                            .send(ClientUpdate::VideoStreamWatching {
+                        self.update_tx
+                            .emit(ClientUpdate::VideoStreamWatching {
                                 track_id,
                                 frame_slot,
                             })
@@ -1529,9 +1630,8 @@ impl ActorState {
                     Err(e) => {
                         voice.video_viewers.unwatch_track(track_id);
                         warn!(track_id, error = %e, "subscribe_video RPC failed");
-                        let _ = self
-                            .update_tx
-                            .send(ClientUpdate::Error(format!("Watch stream failed: {e}")))
+                        self.update_tx
+                            .emit(ClientUpdate::Error(format!("Watch stream failed: {e}")))
                             .await;
                     }
                 }
@@ -1551,9 +1651,8 @@ impl ActorState {
                 if let Err(e) = conn.session.unsubscribe_video(track_id).await {
                     warn!(track_id, error = %e, "unsubscribe_video RPC failed");
                 }
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::VideoStreamUnwatched { track_id })
+                self.update_tx
+                    .emit(ClientUpdate::VideoStreamUnwatched { track_id })
                     .await;
             }
 
@@ -1570,19 +1669,21 @@ impl ActorState {
         }
     }
 
-    async fn stop_local_screen_share(&mut self) {
+    /// Stops our local `stream` if it is live, and tells the SFU and the UI.
+    async fn stop_local_stream(&mut self, stream: LocalStream) {
         let Some(conn) = self.active.as_mut() else {
             return;
         };
         let Some(voice) = conn.voice.as_mut() else {
             return;
         };
-        let Some((info, publisher)) = voice.video_publisher.take() else {
+        let Some((info, publisher)) = voice.publisher_mut(stream).take() else {
             return;
         };
         publisher.stop();
         if let Err(e) = conn.session.stop_video_stream(info.video_track_id).await {
             warn!(
+                stream = stream.noun(),
                 track_id = info.video_track_id,
                 error = %e,
                 "stop_video_stream RPC failed"
@@ -1591,316 +1692,137 @@ impl ActorState {
         voice
             .active_streams
             .retain(|s| s.video_track_id != info.video_track_id);
-        let _ = self.update_tx.send(ClientUpdate::ScreenShareStopped).await;
-        let _ = self
-            .update_tx
-            .send(ClientUpdate::VideoStreamsUpdated(
+        self.update_tx.emit(stream.stopped()).await;
+        self.update_tx
+            .emit(ClientUpdate::VideoStreamsUpdated(
                 voice.active_streams.clone(),
             ))
             .await;
     }
 
-    async fn begin_start_webcam(&mut self, mut config: WebcamShareConfig) {
+    /// Whether a capture for `stream` is starting (e.g. its OS picker is open).
+    fn pending_mut(&mut self, stream: LocalStream) -> &mut bool {
+        match stream {
+            LocalStream::Screen => &mut self.pending_screen_share,
+            LocalStream::Webcam => &mut self.pending_webcam,
+        }
+    }
+
+    /// Starts `capture` in the background, then publishes it with [`Self::finish_start_stream`].
+    ///
+    /// Returns `false` (and drops `capture` unstarted) when not in voice or while a capture for
+    /// the same kind of stream is still starting.
+    async fn begin_start_stream(
+        &mut self,
+        settings: PublishSettings,
+        capture: impl Future<Output = Result<VideoCaptureStream, CaptureError>> + Send + 'static,
+    ) -> bool {
+        let stream = settings.stream;
         let Some(origin_channel_id) = self
             .active
             .as_ref()
             .and_then(|c| c.voice.as_ref())
             .map(|v| v.channel_id.clone())
         else {
-            let _ = self
-                .update_tx
-                .send(ClientUpdate::Error(
-                    "Join a voice channel before starting your camera".into(),
-                ))
+            self.update_tx
+                .emit(ClientUpdate::Error(format!(
+                    "Join a voice channel before starting your {}",
+                    stream.noun()
+                )))
                 .await;
-            return;
+            return false;
         };
-        if self.pending_webcam {
-            return;
+        if std::mem::replace(self.pending_mut(stream), true) {
+            return false;
         }
-        self.pending_webcam = true;
-        if config.device_id.is_none() {
-            config.device_id = self.config.webcam_device_id.clone();
-        }
-        self.active_webcam_config = config.clone();
-
-        let cam_cfg = WebcamConfig {
-            device_id: config.device_id.clone(),
-            target_width: config.target_width.clamp(160, 3840),
-            target_height: config.target_height.clamp(120, 2160),
-            target_fps: config.fps_num.clamp(1, 60),
-        };
-        let tx = self.webcam_ready_tx.clone();
+        let tx = self.publish_ready_tx.clone();
+        // Capture startup can show an interactive picker (e.g. the ScreenCast portal), so it
+        // runs in a task to keep mute, chat and voice responsive meanwhile.
         tokio::spawn(async move {
-            let result = start_webcam_capture(cam_cfg).await;
+            let result = capture.await;
             let _ = tx
-                .send(PendingWebcamCompletion {
+                .send(PendingPublish {
                     origin_channel_id,
-                    config,
+                    settings,
                     result,
                 })
                 .await;
         });
+        true
     }
 
-    async fn stop_local_webcam(&mut self) {
-        let Some(conn) = self.active.as_mut() else {
-            return;
-        };
-        let Some(voice) = conn.voice.as_mut() else {
-            return;
-        };
-        let Some((info, publisher)) = voice.webcam_publisher.take() else {
-            return;
-        };
-        publisher.stop();
-        if let Err(e) = conn.session.stop_video_stream(info.video_track_id).await {
-            warn!(
-                track_id = info.video_track_id,
-                error = %e,
-                "stop_video_stream RPC failed for webcam"
-            );
+    async fn begin_start_webcam(&mut self, mut config: WebcamShareConfig) {
+        if config.device_id.is_none() {
+            config.device_id = self.config.webcam_device_id.clone();
         }
-        voice
-            .active_streams
-            .retain(|s| s.video_track_id != info.video_track_id);
-        let _ = self.update_tx.send(ClientUpdate::WebcamStopped).await;
-        let _ = self
-            .update_tx
-            .send(ClientUpdate::VideoStreamsUpdated(
-                voice.active_streams.clone(),
-            ))
-            .await;
-    }
-
-    async fn finish_start_webcam(&mut self, done: PendingWebcamCompletion) {
-        self.pending_webcam = false;
-        let capture = match done.result {
-            Ok(stream) => stream,
-            Err(CaptureError::Cancelled) => {
-                let _ = self.update_tx.send(ClientUpdate::WebcamCancelled).await;
-                return;
-            }
-            Err(e) => {
-                warn!(error = %e, "webcam capture failed to start");
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::Error(format!("Webcam capture failed: {e}")))
-                    .await;
-                return;
-            }
-        };
-
-        let still_same_room = self
-            .active
-            .as_ref()
-            .and_then(|c| c.voice.as_ref())
-            .is_some_and(|v| v.channel_id == done.origin_channel_id);
-        if !still_same_room {
-            capture.stop();
-            return;
-        }
-
-        self.stop_local_webcam().await;
-
-        let cap_info = capture.info().clone();
-        let (encode_w, encode_h) = compute_encode_dimensions(
-            cap_info.width,
-            cap_info.height,
-            done.config.target_width,
-            done.config.target_height,
-        );
-        let fps_num = done.config.fps_num.clamp(1, 60);
-        let bitrate_kbps = done.config.bitrate_kbps.clamp(200, 25_000);
-        let gop_secs = done.config.gop_secs.clamp(1, 10);
-
-        let chosen_codec = done
-            .config
-            .codec
-            .unwrap_or_else(|| self.video_capabilities.best_codec_for_viewers(&[]));
-
-        let enc_cfg = VideoEncoderConfig {
-            codec: chosen_codec,
-            width: encode_w,
-            height: encode_h,
-            fps_num,
-            bitrate_kbps,
-            gop_secs,
-            chroma_444: false,
-            prefer_hardware: done.config.prefer_hardware,
-        };
-
-        let encoder =
-            match tokio::task::spawn_blocking(move || FfmpegVideoEncoder::open(enc_cfg)).await {
-                Ok(Ok(enc)) => enc,
-                Ok(Err(e)) => {
-                    warn!(?chosen_codec, error = %e, "failed to open webcam video encoder");
-                    capture.stop();
-                    let _ = self
-                        .update_tx
-                        .send(ClientUpdate::Error(format!(
-                            "Webcam encoder failed to start: {e}"
-                        )))
-                        .await;
-                    return;
-                }
-                Err(_) => {
-                    capture.stop();
-                    return;
-                }
-            };
-
-        let backend_label = encoder.backend_label();
-        let wire_codec = proto_codec_from_video(encoder.codec());
-
-        let Some(conn) = self.active.as_mut() else {
-            capture.stop();
-            return;
-        };
-        if conn
-            .voice
-            .as_ref()
-            .is_none_or(|v| v.channel_id != done.origin_channel_id)
-        {
-            capture.stop();
-            return;
-        }
-
-        let stream_info = match conn
-            .session
-            .start_video_stream(StartVideoStreamRequest {
-                kind: VideoStreamKind::VideoStreamWebcam as i32,
-                codec: wire_codec as i32,
-                width: encode_w,
-                height: encode_h,
-                fps_num,
-                chroma_444: false,
-                with_audio: false,
-            })
+        let capture = start_webcam_capture(WebcamConfig {
+            device_id: config.device_id.clone(),
+            target_width: config.target_width.clamp(160, 3840),
+            target_height: config.target_height.clamp(120, 2160),
+            target_fps: config.fps_num.clamp(1, 60),
+        });
+        if self
+            .begin_start_stream(PublishSettings::webcam(&config), capture)
             .await
         {
-            Ok(info) => info,
-            Err(e) => {
-                warn!(error = %e, "start_video_stream RPC failed for webcam");
-                capture.stop();
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::Error(format!(
-                        "Failed to publish webcam stream: {e}"
-                    )))
-                    .await;
-                return;
-            }
-        };
-
-        let video_transport = conn.session.video_transport();
-        match VideoPublishEngine::start(
-            capture,
-            Box::new(encoder),
-            VideoPublishStartParams {
-                video_track_id: stream_info.video_track_id,
-                kind: VideoStreamKind::VideoStreamWebcam,
-                width: encode_w,
-                height: encode_h,
-                max_width: done.config.target_width,
-                max_height: done.config.target_height,
-                fps_num,
-                bitrate_kbps,
-                chroma_444: false,
-                video_transport,
-                attached_audio: None,
-            },
-        ) {
-            Ok(publisher) => {
-                let preview = publisher.preview_slot();
-                if let Some(voice) = conn.voice.as_mut() {
-                    voice
-                        .active_streams
-                        .retain(|s| s.video_track_id != stream_info.video_track_id);
-                    voice.active_streams.push(stream_info.clone());
-                    voice.webcam_publisher = Some((stream_info.clone(), publisher));
-                    let streams = voice.active_streams.clone();
-                    let _ = self
-                        .update_tx
-                        .send(ClientUpdate::WebcamStarted {
-                            info: stream_info,
-                            backend_label,
-                            preview,
-                        })
-                        .await;
-                    let _ = self
-                        .update_tx
-                        .send(ClientUpdate::VideoStreamsUpdated(streams))
-                        .await;
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, "failed to launch webcam VideoPublishEngine");
-                let _ = conn
-                    .session
-                    .stop_video_stream(stream_info.video_track_id)
-                    .await;
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::Error(format!(
-                        "Failed to start webcam publisher: {e}"
-                    )))
-                    .await;
-            }
+            self.active_webcam_config = config;
         }
     }
 
-    async fn finish_start_screen_share(&mut self, done: PendingCaptureCompletion) {
-        self.pending_screen_share = false;
-        let capture = match done.result {
-            Ok(stream) => stream,
+    /// Publishes a capture started by [`Self::begin_start_stream`]: opens the encoder (and any
+    /// paired audio), registers the stream with the SFU and starts the publisher, replacing a
+    /// previous stream of the same kind.
+    async fn finish_start_stream(&mut self, done: PendingPublish) {
+        let PendingPublish {
+            origin_channel_id,
+            settings,
+            result,
+        } = done;
+        let stream = settings.stream;
+        *self.pending_mut(stream) = false;
+        let capture = match result {
+            Ok(capture) => capture,
             Err(CaptureError::Cancelled) => {
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::ScreenShareCancelled)
-                    .await;
+                self.update_tx.emit(stream.cancelled()).await;
                 return;
             }
             Err(e) => {
-                warn!(error = %e, "screen capture failed to start");
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::Error(format!("Screen capture failed: {e}")))
+                warn!(stream = stream.noun(), error = %e, "video capture failed to start");
+                self.update_tx
+                    .emit(ClientUpdate::Error(format!(
+                        "{} failed: {e}",
+                        stream.capture_name()
+                    )))
                     .await;
                 return;
             }
         };
 
-        // Ensure the user is still in the same voice channel where they clicked Share Screen.
+        // Ensure the user is still in the voice channel where they started it.
         let still_same_room = self
             .active
             .as_ref()
             .and_then(|c| c.voice.as_ref())
-            .is_some_and(|v| v.channel_id == done.origin_channel_id);
+            .is_some_and(|v| v.channel_id == origin_channel_id);
         if !still_same_room {
             capture.stop();
             return;
         }
 
-        // Replace any previous local screen share cleanly before publishing the new one.
-        self.stop_local_screen_share().await;
+        self.stop_local_stream(stream).await;
 
         let cap_info = capture.info().clone();
         let (encode_w, encode_h) = compute_encode_dimensions(
             cap_info.width,
             cap_info.height,
-            done.config.target_width,
-            done.config.target_height,
+            settings.max_width,
+            settings.max_height,
         );
-        let fps_num = done.config.fps_num.clamp(1, 240);
-        let bitrate_kbps = done.config.bitrate_kbps.clamp(200, 150_000);
-        let gop_secs = done.config.gop_secs.clamp(1, 10);
 
         // Prefer a codec with a hardware encoder (AV1 -> HEVC -> H.264) before any software one.
         // Viewers' decoders are not known yet (the server does not relay `ClientCapabilities`),
         // so no viewer constraints are passed.
-        let chosen_codec = done
-            .config
+        let chosen_codec = settings
             .codec
             .unwrap_or_else(|| self.video_capabilities.best_codec_for_viewers(&[]));
 
@@ -1908,55 +1830,56 @@ impl ActorState {
             codec: chosen_codec,
             width: encode_w,
             height: encode_h,
-            fps_num,
-            bitrate_kbps,
-            gop_secs,
-            chroma_444: done.config.chroma_444,
-            prefer_hardware: done.config.prefer_hardware,
+            fps_num: settings.fps_num,
+            bitrate_kbps: settings.bitrate_kbps,
+            gop_secs: settings.gop_secs,
+            chroma_444: settings.chroma_444,
+            prefer_hardware: settings.prefer_hardware,
         };
 
-        let encoder =
-            match tokio::task::spawn_blocking(move || FfmpegVideoEncoder::open(enc_cfg)).await {
-                Ok(Ok(enc)) => enc,
-                Ok(Err(e)) => {
-                    warn!(?chosen_codec, error = %e, "failed to open video encoder");
-                    capture.stop();
-                    let _ = self
-                        .update_tx
-                        .send(ClientUpdate::Error(format!(
-                            "Video encoder failed to start: {e}"
-                        )))
-                        .await;
-                    return;
-                }
-                Err(_) => {
-                    capture.stop();
-                    return;
-                }
-            };
+        let encoder = match tokio::task::spawn_blocking(move || FfmpegVideoEncoder::open(enc_cfg))
+            .await
+        {
+            Ok(Ok(enc)) => enc,
+            Ok(Err(e)) => {
+                warn!(stream = stream.noun(), ?chosen_codec, error = %e, "failed to open video encoder");
+                capture.stop();
+                self.update_tx
+                    .emit(ClientUpdate::Error(format!(
+                        "Video encoder for your {} failed to start: {e}",
+                        stream.noun()
+                    )))
+                    .await;
+                return;
+            }
+            Err(_) => {
+                capture.stop();
+                return;
+            }
+        };
 
         // Open optional paired app/system audio capture before signaling `has_audio` to the SFU.
-        let audio_capture = if let Some(source_id) = done.config.audio_source_id.clone() {
-            match tokio::task::spawn_blocking(move || {
-                default_backend().open_app_audio_capture(
-                    &source_id,
-                    StreamConfig::new("Entmoot Stream Audio", 2),
-                )
-            })
-            .await
-            {
-                Ok(Ok(stream)) => Some(stream),
-                Ok(Err(e)) => {
-                    warn!(error = %e, "failed to open paired stream audio capture; continuing video-only");
-                    None
+        let audio_capture = match settings.audio_source_id.clone() {
+            Some(source_id) => {
+                match tokio::task::spawn_blocking(move || {
+                    default_backend().open_app_audio_capture(
+                        &source_id,
+                        StreamConfig::new("Entmoot Stream Audio", 2),
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(audio)) => Some(audio),
+                    Ok(Err(e)) => {
+                        warn!(error = %e, "failed to open paired stream audio capture; continuing video-only");
+                        None
+                    }
+                    Err(_) => None,
                 }
-                Err(_) => None,
             }
-        } else {
-            None
+            None => None,
         };
 
-        let has_audio = audio_capture.is_some();
         let backend_label = encoder.backend_label();
         let wire_codec = proto_codec_from_video(encoder.codec());
 
@@ -1967,7 +1890,7 @@ impl ActorState {
         if conn
             .voice
             .as_ref()
-            .is_none_or(|v| v.channel_id != done.origin_channel_id)
+            .is_none_or(|v| v.channel_id != origin_channel_id)
         {
             capture.stop();
             return;
@@ -1976,42 +1899,38 @@ impl ActorState {
         let stream_info = match conn
             .session
             .start_video_stream(StartVideoStreamRequest {
-                kind: VideoStreamKind::VideoStreamScreen as i32,
+                kind: stream.wire_kind() as i32,
                 codec: wire_codec as i32,
                 width: encode_w,
                 height: encode_h,
-                fps_num,
-                chroma_444: done.config.chroma_444,
-                with_audio: has_audio,
+                fps_num: settings.fps_num,
+                chroma_444: settings.chroma_444,
+                with_audio: audio_capture.is_some(),
             })
             .await
         {
             Ok(info) => info,
             Err(e) => {
-                warn!(error = %e, "start_video_stream RPC failed");
+                warn!(stream = stream.noun(), error = %e, "start_video_stream RPC failed");
                 capture.stop();
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::Error(format!(
-                        "Failed to publish video stream: {e}"
+                self.update_tx
+                    .emit(ClientUpdate::Error(format!(
+                        "Failed to publish your {}: {e}",
+                        stream.noun()
                     )))
                     .await;
                 return;
             }
         };
 
-        let attached_audio = audio_capture.and_then(|cap| {
-            if stream_info.audio_track_id > 0 {
-                Some(AttachedStreamAudio {
-                    capture: cap,
-                    audio_track_id: stream_info.audio_track_id,
-                    bitrate_kbps: done.config.audio_bitrate_kbps.clamp(64, 510),
-                    transport: conn.session.datagram_transport(),
-                })
-            } else {
-                None
-            }
-        });
+        let attached_audio = audio_capture
+            .filter(|_| stream_info.audio_track_id > 0)
+            .map(|audio| AttachedStreamAudio {
+                capture: audio,
+                audio_track_id: stream_info.audio_track_id,
+                bitrate_kbps: settings.audio_bitrate_kbps,
+                transport: conn.session.datagram_transport(),
+            });
 
         let video_transport = conn.session.video_transport();
         match VideoPublishEngine::start(
@@ -2019,14 +1938,14 @@ impl ActorState {
             Box::new(encoder),
             VideoPublishStartParams {
                 video_track_id: stream_info.video_track_id,
-                kind: VideoStreamKind::VideoStreamScreen,
+                kind: stream.wire_kind(),
                 width: encode_w,
                 height: encode_h,
-                max_width: done.config.target_width,
-                max_height: done.config.target_height,
-                fps_num,
-                bitrate_kbps,
-                chroma_444: done.config.chroma_444,
+                max_width: settings.max_width,
+                max_height: settings.max_height,
+                fps_num: settings.fps_num,
+                bitrate_kbps: settings.bitrate_kbps,
+                chroma_444: settings.chroma_444,
                 video_transport,
                 attached_audio,
             },
@@ -2038,32 +1957,26 @@ impl ActorState {
                         .active_streams
                         .retain(|s| s.video_track_id != stream_info.video_track_id);
                     voice.active_streams.push(stream_info.clone());
-                    voice.video_publisher = Some((stream_info.clone(), publisher));
+                    *voice.publisher_mut(stream) = Some((stream_info.clone(), publisher));
                     let streams = voice.active_streams.clone();
-                    let _ = self
-                        .update_tx
-                        .send(ClientUpdate::ScreenShareStarted {
-                            info: stream_info,
-                            backend_label,
-                            preview,
-                        })
+                    self.update_tx
+                        .emit(stream.started(stream_info, backend_label, preview))
                         .await;
-                    let _ = self
-                        .update_tx
-                        .send(ClientUpdate::VideoStreamsUpdated(streams))
+                    self.update_tx
+                        .emit(ClientUpdate::VideoStreamsUpdated(streams))
                         .await;
                 }
             }
             Err(e) => {
-                warn!(error = %e, "failed to launch VideoPublishEngine");
+                warn!(stream = stream.noun(), error = %e, "failed to launch VideoPublishEngine");
                 let _ = conn
                     .session
                     .stop_video_stream(stream_info.video_track_id)
                     .await;
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::Error(format!(
-                        "Failed to start video publisher: {e}"
+                self.update_tx
+                    .emit(ClientUpdate::Error(format!(
+                        "Failed to start your {} publisher: {e}",
+                        stream.noun()
                     )))
                     .await;
             }
@@ -2088,9 +2001,8 @@ impl ActorState {
                 voice
                     .participants
                     .sort_by(|a, b| a.display_name.cmp(&b.display_name));
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::VoiceParticipantsUpdated(
+                self.update_tx
+                    .emit(ClientUpdate::VoiceParticipantsUpdated(
                         voice.participants.clone(),
                     ))
                     .await;
@@ -2103,9 +2015,8 @@ impl ActorState {
                     voice.engine.control().remove_track(track_id);
                 }
                 voice.participants.retain(|p| p.user_id != uid);
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::VoiceParticipantsUpdated(
+                self.update_tx
+                    .emit(ClientUpdate::VoiceParticipantsUpdated(
                         voice.participants.clone(),
                     ))
                     .await;
@@ -2118,9 +2029,8 @@ impl ActorState {
                 {
                     *existing = peer;
                 }
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::VoiceParticipantsUpdated(
+                self.update_tx
+                    .emit(ClientUpdate::VoiceParticipantsUpdated(
                         voice.participants.clone(),
                     ))
                     .await;
@@ -2130,9 +2040,8 @@ impl ActorState {
                     .active_streams
                     .retain(|s| s.video_track_id != info.video_track_id);
                 voice.active_streams.push(info);
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::VideoStreamsUpdated(
+                self.update_tx
+                    .emit(ClientUpdate::VideoStreamsUpdated(
                         voice.active_streams.clone(),
                     ))
                     .await;
@@ -2151,60 +2060,28 @@ impl ActorState {
                     voice.engine.control().remove_track(audio_track_id);
                 }
 
-                let mut stopped_own_screen = false;
-                if voice
-                    .video_publisher
-                    .as_ref()
-                    .is_some_and(|(info, _)| info.video_track_id == track_id)
-                    && let Some((_, publisher)) = voice.video_publisher.take()
-                {
-                    publisher.stop();
-                    stopped_own_screen = true;
-                }
-
-                let mut stopped_own_webcam = false;
-                if voice
-                    .webcam_publisher
-                    .as_ref()
-                    .is_some_and(|(info, _)| info.video_track_id == track_id)
-                    && let Some((_, publisher)) = voice.webcam_publisher.take()
-                {
-                    publisher.stop();
-                    stopped_own_webcam = true;
-                }
+                let stopped_own = voice.stop_own_publisher(track_id);
 
                 let streams = voice.active_streams.clone();
                 if unwatched {
-                    let _ = self
-                        .update_tx
-                        .send(ClientUpdate::VideoStreamUnwatched { track_id })
+                    self.update_tx
+                        .emit(ClientUpdate::VideoStreamUnwatched { track_id })
                         .await;
                 }
-                if stopped_own_screen {
-                    let _ = self.update_tx.send(ClientUpdate::ScreenShareStopped).await;
+                if let Some(stream) = stopped_own {
+                    self.update_tx.emit(stream.stopped()).await;
                 }
-                if stopped_own_webcam {
-                    let _ = self.update_tx.send(ClientUpdate::WebcamStopped).await;
-                }
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::VideoStreamsUpdated(streams))
+                self.update_tx
+                    .emit(ClientUpdate::VideoStreamsUpdated(streams))
                     .await;
             }
             Some(voice_room_event::Event::ActiveSpeakers(speakers)) => {
-                let _ = self
-                    .update_tx
-                    .send(ClientUpdate::ActiveSpeakersUpdated(speakers.user_ids))
+                self.update_tx
+                    .emit(ClientUpdate::ActiveSpeakersUpdated(speakers.user_ids))
                     .await;
             }
             Some(voice_room_event::Event::KeyframeRequestedTrackId(track_id)) => {
-                if let Some((info, publisher)) = voice.video_publisher.as_ref()
-                    && info.video_track_id == track_id
-                {
-                    publisher.control().request_keyframe();
-                } else if let Some((info, publisher)) = voice.webcam_publisher.as_ref()
-                    && info.video_track_id == track_id
-                {
+                if let Some(publisher) = voice.own_publisher(track_id) {
                     publisher.control().request_keyframe();
                 }
             }
