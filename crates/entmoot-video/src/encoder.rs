@@ -345,7 +345,8 @@ pub struct FfmpegVideoEncoder {
     packet: AvPacket,
     sws: SwsConverter,
     next_frame_idx: i64,
-    pending_pts_us: VecDeque<u64>,
+    /// Codec pts and capture timestamp of each frame sent but not yet emitted as a packet.
+    pending_pts_us: VecDeque<(i64, u64)>,
     force_keyframe: bool,
     unrecognized_options: Vec<String>,
     last_stage_times: EncodeStageTimes,
@@ -616,14 +617,8 @@ impl FfmpegVideoEncoder {
                 ))
             };
             let is_keyframe = (raw_pkt.flags & raw::AV_PKT_FLAG_KEY as c_int) != 0;
-            let pts_us = self.pending_pts_us.pop_front().unwrap_or_else(|| {
-                if raw_pkt.pts >= 0 {
-                    (raw_pkt.pts as u64).saturating_mul(1_000_000)
-                        / u64::from(self.cfg.fps_num.max(1))
-                } else {
-                    0
-                }
-            });
+            let pts_us =
+                packet_capture_pts_us(&mut self.pending_pts_us, raw_pkt.pts, self.cfg.fps_num);
 
             out.push(EncodedVideoPacket {
                 data: bytes,
@@ -723,24 +718,13 @@ impl VideoEncoder for FfmpegVideoEncoder {
         let converted = Instant::now();
         let mut uploaded = converted;
 
+        // Nothing is committed until the encoder takes the frame, so a failed upload or send
+        // keeps a pending keyframe request for the next frame.
         let frame_pts = self.next_frame_idx;
-        self.next_frame_idx += 1;
-        let force_idr = std::mem::take(&mut self.force_keyframe);
-        self.pending_pts_us.push_back(frame.pts_us);
+        let force_idr = self.force_keyframe;
+        set_frame_type(self.sw_frame.as_mut(), frame_pts, force_idr);
 
-        {
-            let raw_sw = self.sw_frame.as_mut();
-            raw_sw.pts = frame_pts;
-            if force_idr {
-                raw_sw.pict_type = raw::AVPictureType_AV_PICTURE_TYPE_I;
-                raw_sw.flags |= raw::AV_FRAME_FLAG_KEY as c_int;
-            } else {
-                raw_sw.pict_type = raw::AVPictureType_AV_PICTURE_TYPE_NONE;
-                raw_sw.flags &= !(raw::AV_FRAME_FLAG_KEY as c_int);
-            }
-        }
-
-        let send_rc = if let (Some(hw_frames), Some(hw_frame)) =
+        let input = if let (Some(hw_frames), Some(hw_frame)) =
             (self.hw_frames_ctx.as_ref(), self.hw_frame.as_mut())
         {
             hw_frame.unref();
@@ -753,28 +737,28 @@ impl VideoEncoder for FfmpegVideoEncoder {
             };
             check_av(xfer_rc, "av_hwframe_transfer_data")?;
             uploaded = Instant::now();
-
-            let raw_hw = hw_frame.as_mut();
-            raw_hw.pts = frame_pts;
-            if force_idr {
-                raw_hw.pict_type = raw::AVPictureType_AV_PICTURE_TYPE_I;
-                raw_hw.flags |= raw::AV_FRAME_FLAG_KEY as c_int;
-            } else {
-                raw_hw.pict_type = raw::AVPictureType_AV_PICTURE_TYPE_NONE;
-                raw_hw.flags &= !(raw::AV_FRAME_FLAG_KEY as c_int);
-            }
-            // SAFETY: Valid VA-API hardware surface uploaded for this encoder context.
-            unsafe { raw::avcodec_send_frame(self.ctx.as_ptr(), hw_frame.as_ptr()) }
+            set_frame_type(hw_frame.as_mut(), frame_pts, force_idr);
+            hw_frame.as_ptr()
         } else {
-            // SAFETY: Valid software frame matching `self.ctx.pix_fmt`.
-            unsafe { raw::avcodec_send_frame(self.ctx.as_ptr(), self.sw_frame.as_ptr()) }
+            self.sw_frame.as_ptr()
         };
 
+        // SAFETY: `input` is the VA-API surface uploaded above or the software frame, matching
+        // `self.ctx.pix_fmt`; FFmpeg takes its own reference to it.
+        let mut send_rc = unsafe { raw::avcodec_send_frame(self.ctx.as_ptr(), input) };
+        if send_rc == AVERROR_EAGAIN {
+            // The encoder wants its finished packets read before it takes another frame.
+            self.drain_packets(out)?;
+            // SAFETY: As above; the rejected send took no reference.
+            send_rc = unsafe { raw::avcodec_send_frame(self.ctx.as_ptr(), input) };
+        }
         if let Err(e) = check_av(send_rc, "avcodec_send_frame") {
-            let _ = self.pending_pts_us.pop_back();
             warn!(error = %e, backend = %self.backend, "video encoder rejected frame");
             return Err(e);
         }
+        self.next_frame_idx += 1;
+        self.force_keyframe = false;
+        self.pending_pts_us.push_back((frame_pts, frame.pts_us));
 
         self.drain_packets(out)?;
         self.last_stage_times = EncodeStageTimes {
@@ -800,6 +784,48 @@ impl VideoEncoder for FfmpegVideoEncoder {
 
     fn last_stage_times(&self) -> EncodeStageTimes {
         self.last_stage_times
+    }
+}
+
+/// Sets `frame`'s codec pts and whether it must be encoded as a keyframe.
+fn set_frame_type(frame: &mut raw::AVFrame, pts: i64, keyframe: bool) {
+    frame.pts = pts;
+    if keyframe {
+        frame.pict_type = raw::AVPictureType_AV_PICTURE_TYPE_I;
+        frame.flags |= raw::AV_FRAME_FLAG_KEY as c_int;
+    } else {
+        frame.pict_type = raw::AVPictureType_AV_PICTURE_TYPE_NONE;
+        frame.flags &= !(raw::AV_FRAME_FLAG_KEY as c_int);
+    }
+}
+
+/// FFmpeg's `AV_NOPTS_VALUE`: the packet carries no pts.
+const NO_PTS: i64 = i64::MIN;
+
+/// Capture timestamp of the frame that a packet with codec pts `pkt_pts` was encoded from,
+/// taken from `pending` (codec pts, capture µs of each frame sent, in order).
+///
+/// A frame older than the packet was dropped by the encoder (rate control may skip one) and will
+/// never get a packet, so its entry is discarded instead of shifting every later timestamp.
+fn packet_capture_pts_us(pending: &mut VecDeque<(i64, u64)>, pkt_pts: i64, fps: u32) -> u64 {
+    if pkt_pts == NO_PTS {
+        // Nothing to match on: assume one packet per frame, in order.
+        return pending.pop_front().map_or(0, |(_, us)| us);
+    }
+    while pending.front().is_some_and(|&(pts, _)| pts < pkt_pts) {
+        pending.pop_front();
+    }
+    match pending.front() {
+        Some(&(pts, us)) if pts == pkt_pts => {
+            pending.pop_front();
+            us
+        }
+        _ => {
+            u64::try_from(pkt_pts)
+                .unwrap_or(0)
+                .saturating_mul(1_000_000)
+                / u64::from(fps.max(1))
+        }
     }
 }
 
@@ -1055,5 +1081,22 @@ fn copy_plane(
         unsafe {
             ptr::copy_nonoverlapping(src_row.as_ptr(), dst_ptr.add(y * dst_stride), row_bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_timestamps_survive_a_dropped_frame() {
+        let mut pending: VecDeque<(i64, u64)> = (0..4).map(|i| (i, 1_000 + i as u64)).collect();
+        assert_eq!(packet_capture_pts_us(&mut pending, 0, 60), 1_000);
+        // The encoder skipped frame 1: frame 2's packet still gets frame 2's timestamp.
+        assert_eq!(packet_capture_pts_us(&mut pending, 2, 60), 1_002);
+        assert_eq!(packet_capture_pts_us(&mut pending, NO_PTS, 60), 1_003);
+        assert!(pending.is_empty());
+        // Unknown frame: derived from the codec pts (frame 60 at 60 fps is 1 s).
+        assert_eq!(packet_capture_pts_us(&mut pending, 60, 60), 1_000_000);
     }
 }
