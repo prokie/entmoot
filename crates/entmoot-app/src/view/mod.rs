@@ -5,7 +5,7 @@ mod chat;
 mod settings;
 mod voice;
 
-use entmoot_proto::wire::{ChannelKind, Role, VoiceParticipant};
+use entmoot_proto::wire::{ChannelKind, VoiceParticipant};
 use iced::widget::{
     Column, Row, Space, button, column, container, progress_bar, row, scrollable, text, text_input,
 };
@@ -93,9 +93,6 @@ impl EntmootApp {
         let mut body = Column::new().spacing(12).padding(14).height(Length::Fill);
 
         if let Some(conn) = &self.connected {
-            let role = Role::try_from(conn.self_user.role).unwrap_or(Role::Member);
-            let can_admin = matches!(role, Role::Admin | Role::Owner);
-
             let mut header_col = column![
                 text(&conn.server_name).size(19).color(theme::TEXT_PRIMARY),
                 text(format!("{}:{}", conn.host, conn.port))
@@ -104,16 +101,14 @@ impl EntmootApp {
             ]
             .spacing(2);
 
-            let mut action_row = Row::new().spacing(6);
-            if can_admin {
-                action_row = action_row.push(
+            let action_row = Row::new()
+                .spacing(6)
+                .push(
                     button(text("Invite").size(12))
                         .padding([4, 8])
                         .style(theme::toggle_button(false, false))
                         .on_press(Message::CreateInvitePressed),
-                );
-            }
-            action_row = action_row
+                )
                 .push(
                     button(text("Refresh").size(12))
                         .padding([4, 8])

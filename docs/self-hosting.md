@@ -64,7 +64,7 @@ Forward **UDP** 4433 on your router to the server. TCP isn't used. On a VPS, ope
 
 1. On first start the server prints a **single-use owner invite** (`entmoot://…`). It prints it again on every start until someone claims it.
 2. Open the app, paste the invite and pick a display name. You are now the server's Owner.
-3. Click **Invite** in the app to get a link for up to 5 people, valid for 24 hours, and send it to your friends.
+3. Click **Invite** in the app to get a link for up to 5 people, valid for 24 hours, and send it to your friends. Everyone on the server can do this, so friends can bring their own friends. Nobody can invite someone into a higher role than their own: members invite members, and only you can create owner invites.
 
 From the command line, `invite create` takes `--role member|admin|owner`, `--max-uses N` (0 = unlimited) and `--expires-hours N` (0 = never).
 

@@ -622,6 +622,7 @@ pub async fn run_client_actor(
         self_deafened: false,
         stream_ducking_enabled: true,
         stream_ducking_gain: 0.35,
+        audio_reconnecting: false,
         update_tx,
     };
 
@@ -713,7 +714,13 @@ pub async fn run_client_actor(
                 {
                     let mut snap = voice.engine.control().telemetry_snapshot();
                     snap.path = conn.session.path_telemetry();
+                    let reconnecting = snap.capture_reconnecting || snap.playback_reconnecting;
                     actor.update_tx.try_emit(ClientUpdate::VoiceTelemetry(snap));
+                    if reconnecting != actor.audio_reconnecting {
+                        // A device went away or came back: show the current list in Settings.
+                        actor.audio_reconnecting = reconnecting;
+                        actor.emit_device_list().await;
+                    }
 
                     let video_snap = VideoTelemetrySnapshot {
                         publishing: voice
@@ -794,6 +801,9 @@ struct ActorState {
     self_deafened: bool,
     stream_ducking_enabled: bool,
     stream_ducking_gain: f32,
+    /// Whether the voice engine was reopening a microphone or speakers at the last telemetry
+    /// tick; the device list is refreshed when that changes.
+    audio_reconnecting: bool,
     update_tx: UpdateSender,
 }
 
@@ -937,9 +947,8 @@ impl ActorState {
             let video_viewers = prev_voice.video_viewers;
             prev_voice.engine.stop();
 
-            let backend = default_backend();
             match VoiceCallEngine::start(
-                &backend,
+                Arc::new(default_backend()),
                 conn.session.datagram_transport(),
                 assigned_track_id,
                 self.self_muted,
@@ -1140,9 +1149,8 @@ impl ActorState {
                     .await
                 {
                     Ok(resp) => {
-                        let backend = default_backend();
                         match VoiceCallEngine::start(
-                            &backend,
+                            Arc::new(default_backend()),
                             conn.session.datagram_transport(),
                             resp.assigned_voice_track_id,
                             self.self_muted,

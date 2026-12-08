@@ -113,12 +113,16 @@ async fn two_clients_tofu_invite_auth_and_reconnect() {
     assert_eq!(users.len(), 2);
     assert!(users.iter().all(|u| u.online));
 
-    // Member cannot mint invites.
-    let forbidden = bob.create_invite(Role::Member, 1, 0).await.unwrap_err();
-    assert!(matches!(
-        forbidden,
-        ClientError::ServerRejected { ref code, .. } if code == "FORBIDDEN"
-    ));
+    // Members can invite people as members, but not as admins or owners.
+    let bobs_invite = bob.create_invite(Role::Member, 1, 0).await.unwrap();
+    assert_eq!(bobs_invite.role, Role::Member as i32);
+    for role in [Role::Admin, Role::Owner] {
+        let forbidden = bob.create_invite(role, 1, 0).await.unwrap_err();
+        assert!(matches!(
+            forbidden,
+            ClientError::ServerRejected { ref code, .. } if code == "FORBIDDEN"
+        ));
+    }
 
     // 5. Charlie attempting to reuse Bob's single-use invite is rejected as exhausted.
     let exhausted_err =

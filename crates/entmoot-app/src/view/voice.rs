@@ -142,6 +142,17 @@ impl EntmootApp {
         .size(12)
         .color(theme::TEXT_MUTED);
 
+        let device_warning = match (
+            self.telemetry.capture_reconnecting,
+            self.telemetry.playback_reconnecting,
+        ) {
+            (true, true) => Some("Microphone and speakers disconnected, reconnecting…"),
+            (true, false) => Some("Microphone disconnected, reconnecting…"),
+            (false, true) => Some("Speakers disconnected, reconnecting…"),
+            (false, false) => None,
+        }
+        .map(|warning| text(warning).size(13).color(theme::WARN_AMBER));
+
         let mut cards = Column::new().spacing(12);
         for p in &conn.voice_participants {
             let is_self = p.user_id == conn.self_user.id;
@@ -154,7 +165,9 @@ impl EntmootApp {
                 p.display_name.clone()
             };
 
-            let status_label = if p.self_deafened {
+            let status_label = if is_self && self.telemetry.capture_reconnecting {
+                text("Mic disconnected").size(12).color(theme::WARN_AMBER)
+            } else if p.self_deafened {
                 text("Deafened").size(12).color(theme::DANGER_RED)
             } else if p.self_muted {
                 text("Muted").size(12).color(theme::WARN_AMBER)
@@ -233,9 +246,10 @@ impl EntmootApp {
             bitrate_row,
             dsp_row,
             stats_line,
-            self.view_streams(conn),
-            cards,
         ]
+        .push(device_warning)
+        .push(self.view_streams(conn))
+        .push(cards)
         .spacing(12)
         .width(Length::Fill)
         .into()

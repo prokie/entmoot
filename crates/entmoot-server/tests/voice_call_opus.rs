@@ -18,12 +18,16 @@ struct NoopStop;
 impl StopHandle for NoopStop {}
 
 struct MockAudioBackend {
+    capacity_samples: usize,
     capture_rx: Mutex<Option<rtrb::Consumer<f32>>>,
     playback_tx: Mutex<Option<rtrb::Producer<f32>>>,
+    /// Test-side ends of streams opened after the first ones, as when a device is plugged in.
+    reopened_mics: Mutex<Vec<rtrb::Producer<f32>>>,
+    reopened_speakers: Mutex<Vec<rtrb::Consumer<f32>>>,
 }
 
 struct MockAudioEndpoints {
-    backend: MockAudioBackend,
+    backend: Arc<MockAudioBackend>,
     mic_tx: rtrb::Producer<f32>,
     speaker_rx: rtrb::Consumer<f32>,
 }
@@ -33,24 +37,51 @@ impl MockAudioEndpoints {
         let (mic_tx, capture_rx) = rtrb::RingBuffer::<f32>::new(capacity_samples);
         let (playback_tx, speaker_rx) = rtrb::RingBuffer::<f32>::new(capacity_samples);
         Self {
-            backend: MockAudioBackend {
+            backend: Arc::new(MockAudioBackend {
+                capacity_samples,
                 capture_rx: Mutex::new(Some(capture_rx)),
                 playback_tx: Mutex::new(Some(playback_tx)),
-            },
+                reopened_mics: Mutex::new(Vec::new()),
+                reopened_speakers: Mutex::new(Vec::new()),
+            }),
             mic_tx,
             speaker_rx,
         }
+    }
+
+    /// Unplugs the microphone and waits until the engine has opened a new one.
+    async fn replug_mic(&mut self) {
+        let (dummy, _) = rtrb::RingBuffer::new(1);
+        drop(std::mem::replace(&mut self.mic_tx, dummy));
+        self.mic_tx = wait_for(&self.backend.reopened_mics, "a reopened microphone").await;
+    }
+
+    /// Unplugs the speakers and waits until the engine has opened new ones.
+    async fn replug_speakers(&mut self) {
+        let (_, dummy) = rtrb::RingBuffer::new(1);
+        drop(std::mem::replace(&mut self.speaker_rx, dummy));
+        self.speaker_rx = wait_for(&self.backend.reopened_speakers, "reopened speakers").await;
+    }
+}
+
+async fn wait_for<T>(slot: &Mutex<Vec<T>>, what: &str) -> T {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(end) = slot.lock().unwrap().pop() {
+            return end;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
 impl AudioBackend for MockAudioBackend {
     fn open_capture(&self, cfg: StreamConfig) -> Result<CaptureStream, AudioIoError> {
-        let consumer = self
-            .capture_rx
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| AudioIoError::Backend("mock capture already opened".into()))?;
+        let consumer = self.capture_rx.lock().unwrap().take().unwrap_or_else(|| {
+            let (mic, consumer) = rtrb::RingBuffer::new(self.capacity_samples);
+            self.reopened_mics.lock().unwrap().push(mic);
+            consumer
+        });
         Ok(CaptureStream::new(
             consumer,
             cfg.channels,
@@ -60,12 +91,11 @@ impl AudioBackend for MockAudioBackend {
     }
 
     fn open_playback(&self, cfg: StreamConfig) -> Result<PlaybackStream, AudioIoError> {
-        let producer = self
-            .playback_tx
-            .lock()
-            .unwrap()
-            .take()
-            .ok_or_else(|| AudioIoError::Backend("mock playback already opened".into()))?;
+        let producer = self.playback_tx.lock().unwrap().take().unwrap_or_else(|| {
+            let (producer, speaker) = rtrb::RingBuffer::new(self.capacity_samples);
+            self.reopened_speakers.lock().unwrap().push(speaker);
+            producer
+        });
         Ok(PlaybackStream::new(
             producer,
             cfg.channels,
@@ -192,7 +222,7 @@ async fn two_clients_stream_real_48khz_stereo_opus_over_quic() {
     };
 
     let alice_engine = VoiceCallEngine::start(
-        &alice_io.backend,
+        alice_io.backend.clone(),
         alice.datagram_transport(),
         alice_join.assigned_voice_track_id,
         false,
@@ -201,7 +231,7 @@ async fn two_clients_stream_real_48khz_stereo_opus_over_quic() {
     )
     .unwrap();
     let bob_engine = VoiceCallEngine::start(
-        &bob_io.backend,
+        bob_io.backend.clone(),
         bob.datagram_transport(),
         bob_join.assigned_voice_track_id,
         false,
@@ -393,7 +423,7 @@ async fn high_bitrate_510kbps_fits_quic_mtu_and_ptt_pauses_avoid_plc() {
     };
 
     let alice_engine = VoiceCallEngine::start(
-        &alice_io.backend,
+        alice_io.backend.clone(),
         alice.datagram_transport(),
         alice_join.assigned_voice_track_id,
         false,
@@ -402,7 +432,7 @@ async fn high_bitrate_510kbps_fits_quic_mtu_and_ptt_pauses_avoid_plc() {
     )
     .unwrap();
     let bob_engine = VoiceCallEngine::start(
-        &bob_io.backend,
+        bob_io.backend.clone(),
         bob.datagram_transport(),
         bob_join.assigned_voice_track_id,
         false,
@@ -475,6 +505,146 @@ async fn high_bitrate_510kbps_fits_quic_mtu_and_ptt_pauses_avoid_plc() {
         alice_track.jitter.target_depth_frames, 2,
         "PTT pauses must not inflate jitter buffer depth"
     );
+
+    alice_engine.stop();
+    bob_engine.stop();
+    alice.close().await;
+    bob.close().await;
+    server.shutdown().await;
+}
+
+/// Feeds `frames` 20 ms frames of a 440 Hz tone into `mic` and waits until `listener` received
+/// at least `frames - 2` more packets.
+async fn send_tone(
+    mic: &mut rtrb::Producer<f32>,
+    first_frame: usize,
+    frames: usize,
+    listener: &entmoot_client_core::VoiceControlHandle,
+) {
+    let received_before = listener.telemetry_snapshot().packets_received;
+    for f in first_frame..first_frame + frames {
+        push_all(mic, &stereo_sine_frame(440.0, f, 960));
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while listener.telemetry_snapshot().packets_received < received_before + frames as u64 - 2 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for Opus packets"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn unplugged_microphone_and_speakers_are_reopened_mid_call() {
+    let dir = tempdir().unwrap();
+    let cfg = ServerConfig {
+        server_name: "HotplugTest".to_string(),
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        public_host: "127.0.0.1".to_string(),
+        data_dir: dir.path().to_path_buf(),
+        ..ServerConfig::default()
+    };
+    let server = entmoot_server::start(cfg).await.unwrap();
+    let port = server.local_addr().port();
+    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
+
+    let mut alice = ClientSession::connect(
+        &owner_uri,
+        &ClientIdentity::generate(),
+        "Alice",
+        ClientCapabilities::default(),
+    )
+    .await
+    .unwrap();
+    let inv = alice.create_invite(Role::Member, 1, 0).await.unwrap();
+    let bob_uri = InviteUri::new(
+        "127.0.0.1",
+        port,
+        Some(server.fingerprint()),
+        Some(inv.code),
+    );
+    let mut bob = ClientSession::connect(
+        &bob_uri,
+        &ClientIdentity::generate(),
+        "Bob",
+        ClientCapabilities::default(),
+    )
+    .await
+    .unwrap();
+    let voice_channel = alice
+        .list_channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
+        .unwrap();
+    let alice_join = alice
+        .join_voice(&voice_channel.id, false, false)
+        .await
+        .unwrap();
+    let bob_join = bob
+        .join_voice(&voice_channel.id, false, false)
+        .await
+        .unwrap();
+
+    let stereo_frame_len = FrameDurationMode::Ms20.samples_per_channel() * 2;
+    let mut alice_io = MockAudioEndpoints::new(stereo_frame_len * 32);
+    let mut bob_io = MockAudioEndpoints::new(stereo_frame_len * 32);
+    let voice_cfg = VoiceEngineConfig {
+        dsp: VoiceDspConfig::BYPASS,
+        jitter_config: JitterBufferConfig {
+            initial_depth_frames: 2,
+            ..JitterBufferConfig::default()
+        },
+        ..VoiceEngineConfig::default()
+    };
+    let alice_engine = VoiceCallEngine::start(
+        alice_io.backend.clone(),
+        alice.datagram_transport(),
+        alice_join.assigned_voice_track_id,
+        false,
+        false,
+        voice_cfg.clone(),
+    )
+    .unwrap();
+    let bob_engine = VoiceCallEngine::start(
+        bob_io.backend.clone(),
+        bob.datagram_transport(),
+        bob_join.assigned_voice_track_id,
+        false,
+        false,
+        voice_cfg,
+    )
+    .unwrap();
+    let alice_ctl = alice_engine.control();
+    let bob_ctl = bob_engine.control();
+
+    send_tone(&mut alice_io.mic_tx, 0, 10, &bob_ctl).await;
+
+    // Alice's microphone is unplugged and plugged back in: her voice gets through again.
+    alice_io.replug_mic().await;
+    send_tone(&mut alice_io.mic_tx, 10, 10, &bob_ctl).await;
+    assert!(!alice_ctl.telemetry_snapshot().capture_reconnecting);
+
+    // Bob's speakers are unplugged and plugged back in: he hears Alice on the new ones.
+    bob_io.replug_speakers().await;
+    send_tone(&mut alice_io.mic_tx, 20, 10, &bob_ctl).await;
+    let mut peak_rms = 0.0f32;
+    for _ in 0..10 {
+        let frame = read_stereo_frame(
+            &mut bob_io.speaker_rx,
+            stereo_frame_len,
+            Duration::from_secs(2),
+        )
+        .await;
+        peak_rms = peak_rms.max(rms(&frame));
+    }
+    assert!(
+        peak_rms > 0.2,
+        "Bob's new speakers should play Alice's tone (peak_rms={peak_rms})"
+    );
+    assert!(!bob_ctl.telemetry_snapshot().playback_reconnecting);
 
     alice_engine.stop();
     bob_engine.stop();

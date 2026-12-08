@@ -10,7 +10,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 
 ## Phase 2 — Studio Audio DSP & Diagnostics
 - [x] 48 kHz DeepFilterNet3 neural noise suppression (`deep-filter-rt`), the new default, keeping RNNoise (`nnnoiseless`) as the low-CPU fallback. Configs saved with RNNoise (`Neural`) keep it.
-- [ ] Audio device hot-plug recovery.
+- [x] Audio device hot-plug recovery: the voice engine reopens a microphone or speaker stream that ended (unplugged, audio server restarted), uses the system default while the chosen device is missing and goes back to it, and follows default-device changes on Windows. PipeWire already moves streams between devices on its own. Windows parts not yet tested on Windows.
 - [ ] Complete the voice diagnostics overlay: downlink loss % (only the server sees it) and each track's bitrate and codec settings. Packet counts, xruns, AEC ERLE, per-track jitter, RTT, uplink loss and connection throughput are shown.
 
 ## Phase 3 — Text Chat & File Sharing

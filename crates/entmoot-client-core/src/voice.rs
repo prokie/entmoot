@@ -1,6 +1,8 @@
 //! Live voice-call audio engine bridging `entmoot-audio` (OS capture/playback, 48 kHz Opus,
 //! VAD/PTT, jitter buffer, stereo mixer) to `entmoot-client-core`'s QUIC datagram transport.
 
+mod devices;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, mpsc};
@@ -100,6 +102,11 @@ pub struct VoiceTelemetrySnapshot {
     pub capture_xruns: u64,
     /// Cumulative OS playback ring-buffer underruns.
     pub playback_xruns: u64,
+    /// The microphone stream ended (device unplugged, audio server restarted) and is being
+    /// reopened.
+    pub capture_reconnecting: bool,
+    /// The speaker stream ended and is being reopened.
+    pub playback_reconnecting: bool,
     /// Live speaking activity and jitter telemetry per remote `track_id`.
     pub remote_tracks: HashMap<u32, RemoteTrackTelemetry>,
     /// QUIC path to the server. Filled in by the client actor; the engine leaves it default.
@@ -110,13 +117,26 @@ enum TxCommand {
     BitrateKbps(u32),
     InputMode(InputMode),
     DspConfig(VoiceDspConfig),
+    /// A reopened microphone stream from the [`devices::DeviceSupervisor`].
+    ReplaceCapture(CaptureStream),
 }
 
 enum RxCommand {
-    SetTrackVolume { track_id: u32, volume: f32 },
-    SetTrackMuted { track_id: u32, muted: bool },
+    SetTrackVolume {
+        track_id: u32,
+        volume: f32,
+    },
+    SetTrackMuted {
+        track_id: u32,
+        muted: bool,
+    },
     RemoveTrack(u32),
-    SetStreamDucking { enabled: bool, gain: f32 },
+    SetStreamDucking {
+        enabled: bool,
+        gain: f32,
+    },
+    /// A reopened speaker stream from the [`devices::DeviceSupervisor`].
+    ReplacePlayback(PlaybackStream),
 }
 
 struct SharedVoiceState {
@@ -126,10 +146,39 @@ struct SharedVoiceState {
     ptt_pressed: AtomicBool,
     packets_sent: AtomicU64,
     packets_received: AtomicU64,
-    capture_telemetry: Arc<StreamTelemetry>,
-    playback_telemetry: Arc<StreamTelemetry>,
+    /// Set by the TX thread when the microphone stream ended, cleared when it installs a new one.
+    capture_lost: AtomicBool,
+    /// Set by the RX thread when the speaker stream ended, cleared when it installs a new one.
+    playback_lost: AtomicBool,
+    /// Telemetry of the current streams, replaced along with them.
+    capture_telemetry: RwLock<Arc<StreamTelemetry>>,
+    playback_telemetry: RwLock<Arc<StreamTelemetry>>,
     local_state: RwLock<(f32, bool, Option<f64>)>,
     remote_tracks: RwLock<HashMap<u32, RemoteTrackTelemetry>>,
+}
+
+impl SharedVoiceState {
+    fn new(
+        initial_muted: bool,
+        initial_deafened: bool,
+        capture_telemetry: Arc<StreamTelemetry>,
+        playback_telemetry: Arc<StreamTelemetry>,
+    ) -> Self {
+        Self {
+            stop_flag: AtomicBool::new(false),
+            self_muted: AtomicBool::new(initial_muted),
+            self_deafened: AtomicBool::new(initial_deafened),
+            ptt_pressed: AtomicBool::new(false),
+            packets_sent: AtomicU64::new(0),
+            packets_received: AtomicU64::new(0),
+            capture_lost: AtomicBool::new(false),
+            playback_lost: AtomicBool::new(false),
+            capture_telemetry: RwLock::new(capture_telemetry),
+            playback_telemetry: RwLock::new(playback_telemetry),
+            local_state: RwLock::new((0.0, false, None)),
+            remote_tracks: RwLock::new(HashMap::new()),
+        }
+    }
 }
 
 /// Cloneable, thread-safe control handle for adjusting voice settings from the UI or hotkey thread.
@@ -219,8 +268,18 @@ impl VoiceControlHandle {
             echo_return_loss_enhancement_db,
             packets_sent: self.shared.packets_sent.load(Ordering::Relaxed),
             packets_received: self.shared.packets_received.load(Ordering::Relaxed),
-            capture_xruns: self.shared.capture_telemetry.xruns(),
-            playback_xruns: self.shared.playback_telemetry.xruns(),
+            capture_xruns: self
+                .shared
+                .capture_telemetry
+                .read()
+                .map_or(0, |t| t.xruns()),
+            playback_xruns: self
+                .shared
+                .playback_telemetry
+                .read()
+                .map_or(0, |t| t.xruns()),
+            capture_reconnecting: self.shared.capture_lost.load(Ordering::Relaxed),
+            playback_reconnecting: self.shared.playback_lost.load(Ordering::Relaxed),
             remote_tracks,
             path: PathTelemetry::default(),
         }
@@ -236,13 +295,17 @@ pub struct VoiceCallEngine {
     rx_net_task: TokioJoinHandle<()>,
     tx_thread: Option<JoinHandle<()>>,
     rx_thread: Option<JoinHandle<()>>,
+    device_thread: Option<JoinHandle<()>>,
 }
 
 impl VoiceCallEngine {
     /// Starts full-duplex voice capture, Opus encoding, QUIC datagram RX/TX, and stereo mixing
     /// for an active voice room using the SFU-assigned `assigned_voice_track_id`.
+    ///
+    /// The engine keeps `backend` to reopen the microphone or speakers when their stream ends,
+    /// e.g. because the device was unplugged.
     pub fn start(
-        backend: &dyn AudioBackend,
+        backend: Arc<dyn AudioBackend>,
         transport: VoiceDatagramTransport,
         assigned_voice_track_id: u32,
         initial_muted: bool,
@@ -256,8 +319,8 @@ impl VoiceCallEngine {
         let mut playback_cfg = StreamConfig::new("Entmoot Voice Playback", 2);
         playback_cfg.device_id = config.playback_device_id.clone();
 
-        let capture = backend.open_capture(capture_cfg)?;
-        let playback = backend.open_playback(playback_cfg)?;
+        let capture = backend.open_capture(capture_cfg.clone())?;
+        let playback = backend.open_playback(playback_cfg.clone())?;
 
         let encoder =
             OpusVoiceEncoder::new(assigned_voice_track_id, config.profile, config.frame_mode)?;
@@ -265,18 +328,12 @@ impl VoiceCallEngine {
         let mut mixer = AudioMixer::new(config.frame_mode, config.jitter_config);
         mixer.set_stream_ducking(config.stream_ducking_enabled, config.stream_ducking_gain);
 
-        let shared = Arc::new(SharedVoiceState {
-            stop_flag: AtomicBool::new(false),
-            self_muted: AtomicBool::new(initial_muted),
-            self_deafened: AtomicBool::new(initial_deafened),
-            ptt_pressed: AtomicBool::new(false),
-            packets_sent: AtomicU64::new(0),
-            packets_received: AtomicU64::new(0),
-            capture_telemetry: Arc::clone(capture.telemetry()),
-            playback_telemetry: Arc::clone(playback.telemetry()),
-            local_state: RwLock::new((0.0, false, None)),
-            remote_tracks: RwLock::new(HashMap::new()),
-        });
+        let shared = Arc::new(SharedVoiceState::new(
+            initial_muted,
+            initial_deafened,
+            Arc::clone(capture.telemetry()),
+            Arc::clone(playback.telemetry()),
+        ));
 
         let (tx_cmd_tx, tx_cmd_rx) = mpsc::channel::<TxCommand>();
         let (rx_cmd_tx, rx_cmd_rx) = mpsc::channel::<RxCommand>();
@@ -334,6 +391,19 @@ impl VoiceCallEngine {
                 run_rx_loop(playback, aec_ref_tx, mixer, pkt_rx, rx_cmd_rx, rx_shared);
             })?;
 
+        // 4. Device supervisor: reopens the microphone or speakers when their stream ends.
+        let supervisor = devices::DeviceSupervisor::new(
+            backend,
+            Arc::clone(&shared),
+            tx_cmd_tx.clone(),
+            rx_cmd_tx.clone(),
+            capture_cfg,
+            playback_cfg,
+        );
+        let device_thread = thread::Builder::new()
+            .name("entmoot-voice-devices".to_string())
+            .spawn(move || supervisor.run())?;
+
         info!(
             track_id = assigned_voice_track_id,
             profile = ?config.profile,
@@ -350,6 +420,7 @@ impl VoiceCallEngine {
             rx_net_task,
             tx_thread: Some(tx_thread),
             rx_thread: Some(rx_thread),
+            device_thread: Some(device_thread),
         })
     }
 
@@ -370,6 +441,10 @@ impl VoiceCallEngine {
             let _ = handle.join();
         }
         if let Some(handle) = self.rx_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.device_thread.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
         info!("stopped VoiceCallEngine");
@@ -410,6 +485,10 @@ fn run_tx_loop(mut ctx: TxLoopContext) {
                 }
                 TxCommand::InputMode(mode) => ctx.gate.set_mode(mode),
                 TxCommand::DspConfig(dsp_cfg) => ctx.dsp.update_config(dsp_cfg),
+                TxCommand::ReplaceCapture(stream) => {
+                    ctx.capture = stream;
+                    ctx.shared.capture_lost.store(false, Ordering::Relaxed);
+                }
             }
         }
 
@@ -430,6 +509,13 @@ fn run_tx_loop(mut ctx: TxLoopContext) {
         }
 
         if !ctx.capture.try_read_frame(&mut mic_pcm) {
+            if ctx.capture.is_disconnected()
+                && !ctx.shared.capture_lost.swap(true, Ordering::Relaxed)
+                && let Ok(mut guard) = ctx.shared.local_state.write()
+            {
+                // Nothing arrives until the device supervisor reopens it: show a silent mic.
+                *guard = (0.0, false, None);
+            }
             thread::sleep(Duration::from_millis(2));
             continue;
         }
@@ -533,20 +619,32 @@ fn run_rx_loop(
     shared: Arc<SharedVoiceState>,
 ) {
     let stereo_frame_len = mixer.expected_stereo_pcm_len();
-    let target_queued = (stereo_frame_len * 2).min(playback.capacity_samples());
     let mut mix_buf = vec![0.0f32; stereo_frame_len];
     let mut known_tracks: Vec<u32> = Vec::new();
 
     while !shared.stop_flag.load(Ordering::Relaxed) {
-        drain_rx_commands(&cmd_rx, &mut mixer, &mut known_tracks);
+        drain_rx_commands(
+            &cmd_rx,
+            &mut mixer,
+            &mut known_tracks,
+            &mut playback,
+            &shared,
+        );
         drain_rx_packets(&pkt_rx, &mut mixer, &mut known_tracks, &shared);
 
+        let target_queued = (stereo_frame_len * 2).min(playback.capacity_samples());
         let mut produced_any = false;
         while !shared.stop_flag.load(Ordering::Relaxed)
             && playback.queued_samples() < target_queued
             && playback.free_samples() >= stereo_frame_len
         {
-            drain_rx_commands(&cmd_rx, &mut mixer, &mut known_tracks);
+            drain_rx_commands(
+                &cmd_rx,
+                &mut mixer,
+                &mut known_tracks,
+                &mut playback,
+                &shared,
+            );
             drain_rx_packets(&pkt_rx, &mut mixer, &mut known_tracks, &shared);
 
             if shared.self_deafened.load(Ordering::Relaxed) {
@@ -580,6 +678,10 @@ fn run_rx_loop(
         }
 
         if !produced_any {
+            if playback.is_disconnected() {
+                // Nothing plays until the device supervisor reopens it.
+                shared.playback_lost.store(true, Ordering::Relaxed);
+            }
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -607,6 +709,8 @@ fn drain_rx_commands(
     cmd_rx: &mpsc::Receiver<RxCommand>,
     mixer: &mut AudioMixer,
     known_tracks: &mut Vec<u32>,
+    playback: &mut PlaybackStream,
+    shared: &SharedVoiceState,
 ) {
     while let Ok(cmd) = cmd_rx.try_recv() {
         match cmd {
@@ -622,6 +726,10 @@ fn drain_rx_commands(
             }
             RxCommand::SetStreamDucking { enabled, gain } => {
                 mixer.set_stream_ducking(enabled, gain);
+            }
+            RxCommand::ReplacePlayback(stream) => {
+                *playback = stream;
+                shared.playback_lost.store(false, Ordering::Relaxed);
             }
         }
     }

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
-use tracing::{error, info};
+use tracing::{info, warn};
 use wasapi::{
     AudioClient, DeviceEnumerator, DeviceState, Direction, SampleType, StreamMode, WaveFormat,
     initialize_mta,
@@ -69,6 +69,21 @@ pub fn list_devices() -> Result<Vec<AudioDeviceInfo>, AudioIoError> {
 
     devices.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
     Ok(devices)
+}
+
+/// Endpoint ID of the current default capture or render device.
+pub fn default_device_id(kind: AudioDeviceKind) -> Option<String> {
+    initialize_mta().ok().ok()?;
+    let direction = match kind {
+        AudioDeviceKind::Input => Direction::Capture,
+        AudioDeviceKind::Output => Direction::Render,
+    };
+    DeviceEnumerator::new()
+        .ok()?
+        .get_default_device(direction)
+        .ok()?
+        .get_id()
+        .ok()
 }
 
 /// Enumerates active Windows audio playback sessions for WASAPI Process Loopback capture plus
@@ -347,7 +362,9 @@ fn run_capture_loop(
 
     while !stop_flag.load(Ordering::Relaxed) {
         if let Err(e) = capture_client.read_from_device_to_deque(&mut byte_queue) {
-            error!(error = %e, "WASAPI capture read failed");
+            // Usually AUDCLNT_E_DEVICE_INVALIDATED: the device was unplugged or disabled. Ending
+            // the thread lets the caller see the stream as disconnected and reopen it.
+            warn!(stream = %cfg.stream_name, error = %e, "WASAPI capture stream failed");
             break;
         }
 
@@ -554,7 +571,7 @@ fn run_playback_loop(
         let avail_frames = match audio_client.get_available_space_in_frames() {
             Ok(n) => n as usize,
             Err(e) => {
-                error!(error = %e, "WASAPI available space query failed");
+                warn!(stream = %cfg.stream_name, error = %e, "WASAPI playback stream failed");
                 break;
             }
         };
@@ -589,7 +606,7 @@ fn run_playback_loop(
         }
 
         if let Err(e) = render_client.write_to_device(&scratch[..total_bytes], None) {
-            error!(error = %e, "WASAPI playback write failed");
+            warn!(stream = %cfg.stream_name, error = %e, "WASAPI playback stream failed");
             break;
         }
     }

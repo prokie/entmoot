@@ -640,37 +640,39 @@ async fn control_loop(
             }
 
             Some(client_envelope::Payload::CreateInvite(req)) => {
-                if !is_admin_or_owner(user.role) {
-                    warn!(user_id = %user.id, "non-admin attempted to create invite");
-                    error_payload("FORBIDDEN", "only admins and owners can create invites")
+                // Everyone can invite people, but not into a higher role than their own.
+                let requested_role = Role::try_from(req.role).unwrap_or(Role::Member);
+                if !can_invite_as(user.role, requested_role) {
+                    warn!(
+                        user_id = %user.id,
+                        role = ?user.role,
+                        ?requested_role,
+                        "refused an invite for a higher role than the inviter's"
+                    );
+                    error_payload(
+                        "FORBIDDEN",
+                        "you can only invite people as members or your own role",
+                    )
                 } else {
-                    let requested_role = Role::try_from(req.role).unwrap_or(Role::Member);
-                    if requested_role == Role::Owner && user.role != Role::Owner {
-                        warn!(user_id = %user.id, "non-owner attempted to mint owner invite");
-                        error_payload("FORBIDDEN", "only the server owner can mint owner invites")
-                    } else {
-                        match state
-                            .db
-                            .create_invite(
-                                requested_role,
-                                Some(&user.id),
-                                req.max_uses,
-                                req.expires_in_secs,
-                            )
-                            .await
-                        {
-                            Ok(inv) => {
-                                server_envelope::Payload::CreateInvite(CreateInviteResponse {
-                                    code: inv.code,
-                                    role: inv.role as i32,
-                                    max_uses: inv.max_uses,
-                                    expires_at_ms: inv.expires_at_ms,
-                                    public_host: state.public_host.clone(),
-                                    public_port: u32::from(state.public_port),
-                                })
-                            }
-                            Err(e) => error_payload("INTERNAL", e.to_string()),
-                        }
+                    match state
+                        .db
+                        .create_invite(
+                            requested_role,
+                            Some(&user.id),
+                            req.max_uses,
+                            req.expires_in_secs,
+                        )
+                        .await
+                    {
+                        Ok(inv) => server_envelope::Payload::CreateInvite(CreateInviteResponse {
+                            code: inv.code,
+                            role: inv.role as i32,
+                            max_uses: inv.max_uses,
+                            expires_at_ms: inv.expires_at_ms,
+                            public_host: state.public_host.clone(),
+                            public_port: u32::from(state.public_port),
+                        }),
+                        Err(e) => error_payload("INTERNAL", e.to_string()),
                     }
                 }
             }
@@ -1013,6 +1015,16 @@ fn is_admin_or_owner(role: Role) -> bool {
     matches!(role, Role::Admin | Role::Owner)
 }
 
+/// Whether someone with `inviter`'s role may create an invite that grants `invited`: anyone can
+/// invite members, admins can also invite admins, and only owners can invite owners.
+fn can_invite_as(inviter: Role, invited: Role) -> bool {
+    match invited {
+        Role::Member => true,
+        Role::Admin => is_admin_or_owner(inviter),
+        Role::Owner => inviter == Role::Owner,
+    }
+}
+
 fn auth_error_message(code: AuthErrorCode) -> &'static str {
     match code {
         AuthErrorCode::AuthErrorInvalidInvite => "invite code does not exist",
@@ -1027,6 +1039,18 @@ mod tests {
     use entmoot_proto::wire::VoiceParticipant;
 
     use super::*;
+
+    #[test]
+    fn invites_never_grant_a_higher_role_than_the_inviters() {
+        use entmoot_proto::wire::Role::{Admin, Member, Owner};
+        assert!(can_invite_as(Member, Member));
+        assert!(!can_invite_as(Member, Admin));
+        assert!(!can_invite_as(Member, Owner));
+        assert!(can_invite_as(Admin, Member));
+        assert!(can_invite_as(Admin, Admin));
+        assert!(!can_invite_as(Admin, Owner));
+        assert!(can_invite_as(Owner, Owner));
+    }
 
     fn channel(id: &str, people: &[&str]) -> VoiceChannelParticipants {
         VoiceChannelParticipants {

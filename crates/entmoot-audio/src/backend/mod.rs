@@ -7,8 +7,8 @@ pub mod pipewire;
 pub mod wasapi;
 
 use crate::io::{
-    AudioAppSource, AudioBackend, AudioDeviceInfo, AudioIoError, CaptureStream, PlaybackStream,
-    StreamConfig,
+    AudioAppSource, AudioBackend, AudioDeviceInfo, AudioDeviceKind, AudioIoError, CaptureStream,
+    PlaybackStream, StreamConfig,
 };
 
 /// Default OS-native audio backend for the current platform.
@@ -97,6 +97,19 @@ impl AudioBackend for NativeAudioBackend {
         {
             let _ = cfg;
             Err(AudioIoError::UnsupportedPlatform)
+        }
+    }
+
+    fn default_device_id(&self, kind: AudioDeviceKind) -> Option<String> {
+        // PipeWire's session manager moves streams without a target to the new default itself.
+        #[cfg(target_os = "windows")]
+        {
+            wasapi::default_device_id(kind)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = kind;
+            None
         }
     }
 }

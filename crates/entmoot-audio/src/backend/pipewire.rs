@@ -367,6 +367,50 @@ pub fn open_playback(cfg: StreamConfig) -> Result<PlaybackStream, AudioIoError> 
     ))
 }
 
+/// Quits `mainloop` when the connection to the PipeWire daemon fails (e.g. it restarted).
+///
+/// Ending the stream's thread drops its end of the ring buffer, which the caller sees as
+/// [`CaptureStream::is_disconnected`] or [`PlaybackStream::is_disconnected`] and can reopen.
+fn quit_on_core_error(
+    core: &pw::core::CoreRc,
+    mainloop: &pw::main_loop::MainLoopRc,
+    stream_name: &str,
+) -> pw::core::Listener {
+    let mainloop = mainloop.clone();
+    let stream_name = stream_name.to_string();
+    core.add_listener_local()
+        .error(move |id, _seq, res, message| {
+            if id == pw::core::PW_ID_CORE {
+                warn!(stream = %stream_name, res, message, "lost the PipeWire connection");
+                mainloop.quit();
+            }
+        })
+        .register()
+}
+
+/// A `state_changed` callback that quits `mainloop` when the stream fails or is disconnected,
+/// like [`quit_on_core_error`]. A stream whose device is unplugged doesn't fail: the session
+/// manager moves it to another device.
+fn quit_on_stream_failure<D>(
+    mainloop: &pw::main_loop::MainLoopRc,
+    stream_name: &str,
+) -> impl FnMut(&pw::stream::Stream, &mut D, pw::stream::StreamState, pw::stream::StreamState) + 'static
+{
+    let mainloop = mainloop.clone();
+    let stream_name = stream_name.to_string();
+    move |_stream, _state, _old, new| match new {
+        pw::stream::StreamState::Error(error) => {
+            warn!(stream = %stream_name, %error, "PipeWire stream failed");
+            mainloop.quit();
+        }
+        pw::stream::StreamState::Unconnected => {
+            warn!(stream = %stream_name, "PipeWire stream was disconnected");
+            mainloop.quit();
+        }
+        _ => {}
+    }
+}
+
 fn run_capture_loop(
     cfg: StreamConfig,
     mode: PipeWireCaptureMode,
@@ -401,6 +445,7 @@ fn run_capture_loop(
     let _cmd_attach = cmd_rx.attach(mainloop.loop_(), move |cmd| match cmd {
         PwCommand::Quit => quit_loop.quit(),
     });
+    let _core_listener = quit_on_core_error(&core, &mainloop, &cfg.stream_name);
 
     let media_role = match mode {
         PipeWireCaptureMode::Microphone => "Communication",
@@ -447,6 +492,7 @@ fn run_capture_loop(
             producer,
             telemetry,
         })
+        .state_changed(quit_on_stream_failure(&mainloop, &cfg.stream_name))
         .process(|stream, state| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
@@ -584,6 +630,7 @@ fn run_playback_loop(
     let _cmd_attach = cmd_rx.attach(mainloop.loop_(), move |cmd| match cmd {
         PwCommand::Quit => quit_loop.quit(),
     });
+    let _core_listener = quit_on_core_error(&core, &mainloop, &cfg.stream_name);
 
     let mut props = properties! {
         *pw::keys::APP_NAME => "Entmoot",
@@ -617,6 +664,7 @@ fn run_playback_loop(
             channels: usize::from(cfg.channels),
             telemetry,
         })
+        .state_changed(quit_on_stream_failure(&mainloop, &cfg.stream_name))
         .process(|stream, state| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;

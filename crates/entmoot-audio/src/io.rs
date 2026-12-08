@@ -189,6 +189,12 @@ impl CaptureStream {
     pub fn telemetry(&self) -> &Arc<StreamTelemetry> {
         &self.telemetry
     }
+
+    /// Whether the OS stream has ended on its own (device unplugged, audio server restarted), so
+    /// no more samples will arrive. Reopen it to recover.
+    pub fn is_disconnected(&self) -> bool {
+        self.consumer.is_abandoned()
+    }
 }
 
 /// Active 48 kHz `f32` audio playback stream backed by a wait-free SPSC ring buffer.
@@ -264,6 +270,12 @@ impl PlaybackStream {
     pub fn telemetry(&self) -> &Arc<StreamTelemetry> {
         &self.telemetry
     }
+
+    /// Whether the OS stream has ended on its own (device unplugged, audio server restarted), so
+    /// nothing written is played any more. Reopen it to recover.
+    pub fn is_disconnected(&self) -> bool {
+        self.producer.is_abandoned()
+    }
 }
 
 /// Trait implemented by OS-native (PipeWire, WASAPI) and in-memory mock audio backends.
@@ -289,6 +301,13 @@ pub trait AudioBackend: Send + Sync {
     }
     /// Opens a 48 kHz `f32` audio output (speaker/headset) stream.
     fn open_playback(&self, cfg: StreamConfig) -> Result<PlaybackStream, AudioIoError>;
+    /// ID of the current default device of `kind`, for callers that reopen streams opened on the
+    /// default device when it changes. `None` if the backend moves such streams to the new
+    /// default by itself (PipeWire) or can't tell.
+    fn default_device_id(&self, kind: AudioDeviceKind) -> Option<String> {
+        let _ = kind;
+        None
+    }
 }
 
 #[cfg(test)]
@@ -321,6 +340,22 @@ mod tests {
         assert_eq!(prx.pop().unwrap(), -0.25);
         assert_eq!(prx.pop().unwrap(), 0.5);
         assert_eq!(prx.pop().unwrap(), -0.5);
+    }
+
+    #[test]
+    fn streams_report_when_the_os_side_ended() {
+        let (tx, rx) = rtrb::RingBuffer::<f32>::new(16);
+        let tel = Arc::new(StreamTelemetry::default());
+        let capture = CaptureStream::new(rx, 1, Arc::clone(&tel), Box::new(NoopStop));
+        assert!(!capture.is_disconnected());
+        drop(tx);
+        assert!(capture.is_disconnected());
+
+        let (ptx, prx) = rtrb::RingBuffer::<f32>::new(16);
+        let playback = PlaybackStream::new(ptx, 2, tel, Box::new(NoopStop));
+        assert!(!playback.is_disconnected());
+        drop(prx);
+        assert!(playback.is_disconnected());
     }
 
     #[test]
