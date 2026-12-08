@@ -236,7 +236,14 @@ pub struct EncodedVideoPacket {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    /// Serializes tests that exercise the host's hardware VA-API / GPU video engine.
+    /// Running multiple VA-API encode/decode sessions concurrently on AMD VCN 4.0 (Navi 32)
+    /// across parallel test threads can trip Mesa/amdgpu VCN ring resets during encoder reopens.
+    static HW_VIDEO_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn synthetic_bgra_frame(width: u32, height: u32, frame_idx: u32) -> VideoFrame {
         let mut frame = VideoFrame::new_bgra(width, height, u64::from(frame_idx) * 16_666);
@@ -260,6 +267,7 @@ mod tests {
 
     #[test]
     fn probe_discovers_working_encoders_and_negotiates_best_shared_codec() {
+        let _hw_guard = HW_VIDEO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let caps = probe_capabilities();
         assert!(
             !caps.encoders.is_empty(),
@@ -413,6 +421,7 @@ mod tests {
 
     #[test]
     fn hardware_encode_decode_roundtrip_zero_delay_and_pli() {
+        let _hw_guard = HW_VIDEO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         run_roundtrip_check(true);
     }
 
@@ -433,13 +442,14 @@ mod tests {
             let Ok(mut enc) = FfmpegVideoEncoder::open(cfg) else {
                 continue;
             };
-            let Ok(mut dec) = FfmpegVideoDecoder::open(codec, prefer_hardware) else {
-                continue;
-            };
             let label = enc.backend_label();
 
-            let mut decoded = Vec::new();
+            // Encode all frames before opening the hardware decoder so the test mirrors a real
+            // publisher -> viewer stream and avoids triggering an AMD VCN 4.0 / Mesa VA-API
+            // driver hang when reopening `hevc_vaapi` at a new size alongside an active HEVC
+            // VA-API decode context on the same GPU.
             let mut sources = Vec::new();
+            let mut encoded = Vec::new();
             let mut packets = Vec::new();
             for (i, (w, h)) in [(320, 180); 3]
                 .into_iter()
@@ -453,13 +463,22 @@ mod tests {
                 let source = synthetic_bgra_frame(w, h, i as u32);
                 enc.encode(&source, &mut packets).unwrap();
                 sources.push(source);
-                for pkt in &packets {
-                    if pkt.is_keyframe {
-                        // As the viewer does with each GOP header.
-                        dec.set_display_dimensions(w, h);
-                    }
-                    dec.decode(&pkt.data, pkt.pts_us, &mut decoded).unwrap();
+                for pkt in packets.drain(..) {
+                    encoded.push((w, h, pkt));
                 }
+            }
+            drop(enc);
+
+            let Ok(mut dec) = FfmpegVideoDecoder::open(codec, prefer_hardware) else {
+                continue;
+            };
+            let mut decoded = Vec::new();
+            for (w, h, pkt) in &encoded {
+                if pkt.is_keyframe {
+                    // As the viewer does with each GOP header.
+                    dec.set_display_dimensions(*w, *h);
+                }
+                dec.decode(&pkt.data, pkt.pts_us, &mut decoded).unwrap();
             }
 
             assert_eq!(
@@ -506,6 +525,7 @@ mod tests {
 
     #[test]
     fn hardware_encoder_resize_is_followed_by_decoder() {
+        let _hw_guard = HW_VIDEO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         run_resize_check(true);
     }
 

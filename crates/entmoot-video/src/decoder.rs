@@ -64,6 +64,8 @@ pub struct FfmpegVideoDecoder {
     sw_frame: AvFrame,
     sws: SwsConverter,
     display_override: Option<(u32, u32)>,
+    last_decoded_size: Option<(u32, u32)>,
+    pending_reopen: bool,
     unrecognized_options: Vec<String>,
 }
 
@@ -195,6 +197,8 @@ impl FfmpegVideoDecoder {
                 sw_frame: AvFrame::alloc()?,
                 sws: SwsConverter::new(),
                 display_override: None,
+                last_decoded_size: None,
+                pending_reopen: false,
                 unrecognized_options: Vec::new(),
             });
         }
@@ -270,6 +274,8 @@ impl FfmpegVideoDecoder {
             sw_frame: AvFrame::alloc()?,
             sws: SwsConverter::new(),
             display_override: None,
+            last_decoded_size: None,
+            pending_reopen: false,
             unrecognized_options,
         })
     }
@@ -348,6 +354,7 @@ impl FfmpegVideoDecoder {
             }
 
             let nv12 = extract_as_nv12(&mut self.sws, cpu_ref, width, height, pts_us)?;
+            self.last_decoded_size = Some((width, height));
             out.push(nv12);
         }
     }
@@ -377,6 +384,24 @@ impl VideoDecoder for FfmpegVideoDecoder {
         }
         let len = c_int::try_from(packet.len())
             .map_err(|_| VideoError::InvalidConfig("packet exceeds c_int::MAX"))?;
+
+        if self.pending_reopen && self.is_hardware() {
+            // Reopen the hardware decoder BEFORE feeding a keyframe at a new resolution.
+            // Reusing an open VA-API / D3D11VA context across a resolution change can decode into
+            // a stale smaller surface pool or corrupt reference surfaces / GPU VCN state.
+            let display_override = self.display_override;
+            self.raw_frame.unref();
+            self.sw_frame.unref();
+            let mut fresh = Self::try_open_hw(self.codec)?;
+            fresh.display_override = display_override;
+            *self = fresh;
+            info!(
+                codec = ?self.codec,
+                backend = %self.backend,
+                size = ?self.display_override,
+                "reopened hardware decoder for resolution change"
+            );
+        }
 
         self.packet.unref();
         // SAFETY: Allocates an FFmpeg-owned padded packet buffer (`AV_INPUT_BUFFER_PADDING_SIZE`).
@@ -438,6 +463,10 @@ impl VideoDecoder for FfmpegVideoDecoder {
 
     fn set_display_dimensions(&mut self, width: u32, height: u32) {
         if width >= 2 && height >= 2 && width.is_multiple_of(2) && height.is_multiple_of(2) {
+            self.pending_reopen = self.is_hardware()
+                && self
+                    .last_decoded_size
+                    .is_some_and(|prev| prev != (width, height));
             self.display_override = Some((width, height));
         } else {
             self.display_override = None;
