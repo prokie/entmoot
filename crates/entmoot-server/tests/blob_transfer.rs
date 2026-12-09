@@ -2,7 +2,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use entmoot_client_core::blobs::{download_file, upload_file};
-use entmoot_client_core::{BlobUploadOutcome, ClientError, ClientIdentity, ClientSession};
+use entmoot_client_core::{
+    BlobTransport, BlobUploadOutcome, ClientError, ClientIdentity, ClientSession,
+};
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::wire::ClientCapabilities;
 use entmoot_server::config::ServerConfig;
@@ -41,6 +43,20 @@ fn was_accepted(result: Result<BlobUploadOutcome, ClientError>) -> bool {
         Err(ClientError::ServerRejected { code, .. }) if code == "QUOTA_EXCEEDED" => false,
         other => panic!("unexpected upload result {other:?}"),
     }
+}
+
+/// Whether the server accepts an upload of `size` bytes within 5 s. An upload the test accepted
+/// and abandoned keeps its quota until the server sees the stream reset, a moment after the
+/// client gives up on it.
+async fn accepted_soon(blobs: &BlobTransport, size: u64) -> bool {
+    for _ in 0..100 {
+        let probe = blobs.upload(hash_of(b"never sent"), size, &[][..], |_| {});
+        if was_accepted(probe.await) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
 }
 
 #[tokio::test]
@@ -130,15 +146,15 @@ async fn blobs_upload_deduplicate_download_and_respect_limits() {
     assert!(was_accepted(
         blobs.upload(unsent, free, &[][..], |_| {}).await
     ));
-    let mut accepted_again = false;
-    for _ in 0..20 {
-        if was_accepted(blobs.upload(unsent, free, &[][..], |_| {}).await) {
-            accepted_again = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(accepted_again, "an abandoned upload kept its quota");
+    assert!(
+        accepted_soon(&blobs, free).await,
+        "an abandoned upload kept its quota"
+    );
+    // That one was abandoned too: until its quota is back, nothing else fits.
+    assert!(
+        accepted_soon(&blobs, 1).await,
+        "an abandoned upload kept its quota"
+    );
 
     // More uploads than the server runs at once queue for a stream instead of failing.
     let mut tasks = JoinSet::new();
