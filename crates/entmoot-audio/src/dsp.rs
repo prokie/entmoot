@@ -1,9 +1,12 @@
 //! Full-band 48 kHz sender voice DSP chain:
-//! High-Pass Filter -> WebRTC AEC3 Echo Cancellation -> AGC2 -> Neural Noise Suppression
-//! (DeepFilterNet3 or RNNoise) -> `-1 dBFS` Soft Limiter.
+//! High-Pass Filter -> WebRTC AEC3 Echo Cancellation -> Noise Suppression (WebRTC, RNNoise or
+//! DeepFilterNet3) -> AGC2 -> `-1 dBFS` Soft Limiter.
 //!
-//! Linear echo cancellation (Sonora AEC3) always runs *before* nonlinear neural denoising so the
-//! adaptive echo filter tracks the acoustic room path accurately without neural distortion.
+//! Linear echo cancellation (Sonora AEC3) runs *before* nonlinear neural denoising so the
+//! adaptive echo filter tracks the acoustic room path without neural distortion. Gain control
+//! runs *after* denoising, so it measures and raises clean speech instead of pumping up the
+//! background noise. Sonora runs its stages in a fixed order, so AGC2 is a second
+//! [`AudioProcessing`] instance after the denoiser.
 
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
@@ -13,8 +16,8 @@ use ndarray::{ArrayView2, ArrayViewMut2};
 use nnnoiseless::DenoiseState;
 use serde::{Deserialize, Serialize};
 use sonora::config::{
-    EchoCanceller, GainController2, HighPassFilter, MaxProcessingRate, NoiseSuppression,
-    NoiseSuppressionLevel, Pipeline,
+    AdaptiveDigital, EchoCanceller, GainController2, HighPassFilter, MaxProcessingRate,
+    NoiseSuppression, NoiseSuppressionLevel, Pipeline,
 };
 use sonora::{AudioProcessing, Config as SonoraConfig, StreamConfig as SonoraStreamConfig};
 
@@ -85,7 +88,9 @@ impl VoiceDspConfig {
         auto_gain_control: false,
     };
 
-    fn to_sonora_config(self) -> SonoraConfig {
+    /// The stages before the neural denoiser: high-pass filter, AEC3 and WebRTC noise
+    /// suppression.
+    fn front_sonora_config(self) -> SonoraConfig {
         SonoraConfig {
             pipeline: Pipeline {
                 maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz,
@@ -104,15 +109,30 @@ impl VoiceDspConfig {
                 | NoiseSuppressionMode::Neural
                 | NoiseSuppressionMode::DeepFilter => None,
             },
-            gain_controller2: self.auto_gain_control.then(GainController2::default),
             ..SonoraConfig::default()
         }
     }
 
-    fn needs_sonora(self) -> bool {
+    /// The stage after the denoiser: AGC2 with its adaptive digital gain (which
+    /// `GainController2::default()` leaves off, keeping only the limiter).
+    fn agc_sonora_config(self) -> SonoraConfig {
+        SonoraConfig {
+            pipeline: Pipeline {
+                maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz,
+                multi_channel_capture: true,
+                ..Pipeline::default()
+            },
+            gain_controller2: self.auto_gain_control.then(|| GainController2 {
+                adaptive_digital: Some(AdaptiveDigital::default()),
+                ..GainController2::default()
+            }),
+            ..SonoraConfig::default()
+        }
+    }
+
+    fn needs_front_sonora(self) -> bool {
         self.high_pass_filter
             || self.echo_cancellation
-            || self.auto_gain_control
             || matches!(self.noise_suppression, NoiseSuppressionMode::Classic)
     }
 }
@@ -133,7 +153,10 @@ pub struct DspFrameMetrics {
 pub struct VoiceDspChain {
     capture_channels: usize,
     config: VoiceDspConfig,
+    /// High-pass filter, AEC3 and WebRTC noise suppression, before the neural denoiser.
     apm: AudioProcessing,
+    /// AGC2, after the neural denoiser.
+    agc: AudioProcessing,
     denoisers: Vec<Box<DenoiseState<'static>>>,
     /// Present while [`NoiseSuppressionMode::DeepFilter`] is selected.
     deep_filter: Option<DeepFilter>,
@@ -158,13 +181,15 @@ impl VoiceDspChain {
             });
         }
 
+        let capture = SonoraStreamConfig::new(SAMPLE_RATE, capture_channels as u16);
         let apm = AudioProcessing::builder()
-            .config(config.to_sonora_config())
-            .capture_config(SonoraStreamConfig::new(
-                SAMPLE_RATE,
-                capture_channels as u16,
-            ))
+            .config(config.front_sonora_config())
+            .capture_config(capture)
             .render_config(SonoraStreamConfig::new(SAMPLE_RATE, 2))
+            .build();
+        let agc = AudioProcessing::builder()
+            .config(config.agc_sonora_config())
+            .capture_config(capture)
             .build();
 
         let denoisers = (0..capture_channels).map(|_| DenoiseState::new()).collect();
@@ -177,6 +202,7 @@ impl VoiceDspChain {
             capture_channels,
             config,
             apm,
+            agc,
             denoisers,
             deep_filter,
             cap_in: [[0.0; DSP_SUBFRAME_SAMPLES]; 2],
@@ -216,7 +242,8 @@ impl VoiceDspChain {
             self.deep_filter = None;
         }
         self.config = config;
-        self.apm.apply_config(config.to_sonora_config());
+        self.apm.apply_config(config.front_sonora_config());
+        self.agc.apply_config(config.agc_sonora_config());
     }
 
     /// Feeds interleaved 48 kHz stereo far-end playback audio into AEC3's render reference path.
@@ -259,7 +286,8 @@ impl VoiceDspChain {
             });
         }
 
-        let use_sonora = self.config.needs_sonora();
+        let use_front_sonora = self.config.needs_front_sonora();
+        let use_agc = self.config.auto_gain_control;
         let use_neural = matches!(self.config.noise_suppression, NoiseSuppressionMode::Neural);
         let mut deep_filter = match self.config.noise_suppression {
             NoiseSuppressionMode::DeepFilter => self.deep_filter.as_mut(),
@@ -278,18 +306,9 @@ impl VoiceDspChain {
                 }
             }
 
-            // 2. Linear WebRTC APM stage (HPF -> AEC3 -> optional Classic NS -> AGC2).
-            if use_sonora {
-                if ch == 1 {
-                    let src: [&[f32]; 1] = [&self.cap_in[0][..]];
-                    let mut dst: [&mut [f32]; 1] = [&mut self.cap_out[0][..]];
-                    let _ = self.apm.process_capture_f32(&src, &mut dst);
-                } else {
-                    let src: [&[f32]; 2] = [&self.cap_in[0][..], &self.cap_in[1][..]];
-                    let (out0, out1) = self.cap_out.split_at_mut(1);
-                    let mut dst: [&mut [f32]; 2] = [&mut out0[0][..], &mut out1[0][..]];
-                    let _ = self.apm.process_capture_f32(&src, &mut dst);
-                }
+            // 2. Linear WebRTC APM stage (HPF -> AEC3 -> optional Classic NS).
+            if use_front_sonora {
+                process_capture(&mut self.apm, ch, &self.cap_in, &mut self.cap_out);
             } else {
                 for c in 0..ch {
                     self.cap_out[c].copy_from_slice(&self.cap_in[c]);
@@ -313,18 +332,26 @@ impl VoiceDspChain {
                 }
             }
 
-            // 4. Re-interleave back into caller buffer.
+            // 4. AGC2 on the denoised signal, into the (no longer needed) input buffers.
+            let processed = if use_agc {
+                process_capture(&mut self.agc, ch, &self.cap_out, &mut self.cap_in);
+                &self.cap_in
+            } else {
+                &self.cap_out
+            };
+
+            // 5. Re-interleave back into caller buffer.
             if ch == 1 {
-                subframe.copy_from_slice(&self.cap_out[0]);
+                subframe.copy_from_slice(&processed[0]);
             } else {
                 for (i, [l, r]) in subframe.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                    *l = self.cap_out[0][i];
-                    *r = self.cap_out[1][i];
+                    *l = processed[0][i];
+                    *r = processed[1][i];
                 }
             }
         }
 
-        // 5. Transparent -1 dBFS safety limiter prevents post-AGC clipping into Opus.
+        // 6. Transparent -1 dBFS safety limiter prevents post-AGC clipping into Opus.
         self.limiter.process_in_place(interleaved_pcm);
 
         let erle_db = self
@@ -337,6 +364,24 @@ impl VoiceDspChain {
             neural_speech_probability: max_speech_prob,
             echo_return_loss_enhancement_db: erle_db,
         })
+    }
+}
+
+/// Runs one planar 10 ms subframe of `channels` (`1` or `2`) through `apm`'s capture path.
+fn process_capture(
+    apm: &mut AudioProcessing,
+    channels: usize,
+    src: &[[f32; DSP_SUBFRAME_SAMPLES]; 2],
+    dst: &mut [[f32; DSP_SUBFRAME_SAMPLES]; 2],
+) {
+    let [dst_left, dst_right] = dst;
+    if channels == 1 {
+        let _ = apm.process_capture_f32(&[&src[0][..]], &mut [&mut dst_left[..]]);
+    } else {
+        let _ = apm.process_capture_f32(
+            &[&src[0][..], &src[1][..]],
+            &mut [&mut dst_left[..], &mut dst_right[..]],
+        );
     }
 }
 
@@ -484,6 +529,56 @@ mod tests {
             noise_suppression: NoiseSuppressionMode::DeepFilter,
             ..VoiceDspConfig::BYPASS
         }
+    }
+
+    /// `seconds` of a voice-like mono signal at `level` RMS: a vowel on a gliding 120–160 Hz
+    /// pitch, in four-syllables-a-second bursts (AGC2 only adapts to what its VAD calls speech).
+    fn voice(seconds: f32, level: f32) -> Vec<f32> {
+        use std::f32::consts::{PI, TAU};
+        let rate = SAMPLE_RATE as f32;
+        let mut phase = 0.0f32;
+        let mut samples: Vec<f32> = (0..(seconds * rate) as usize)
+            .map(|n| {
+                let t = n as f32 / rate;
+                let f0 = 140.0 + 20.0 * (TAU * 0.7 * t).sin();
+                phase += TAU * f0 / rate;
+                let vowel: f32 = (1..=25)
+                    .map(|k| {
+                        let f = k as f32 * f0;
+                        // Formants near 700 Hz and 1.2 kHz.
+                        let formants = 1.0 / (1.0 + ((f - 700.0) / 150.0).powi(2))
+                            + 0.6 / (1.0 + ((f - 1200.0) / 200.0).powi(2));
+                        (formants + 0.05) * (k as f32 * phase).sin()
+                    })
+                    .sum();
+                vowel * (PI * 4.0 * t).sin().abs()
+            })
+            .collect();
+        let scale = level / rms(&samples);
+        samples.iter_mut().for_each(|s| *s *= scale);
+        samples
+    }
+
+    #[test]
+    fn gain_control_raises_a_quiet_voice() {
+        // About -40 dBFS.
+        let input = voice(6.0, 0.01);
+        let gain_db = |auto_gain_control| {
+            let config = VoiceDspConfig {
+                auto_gain_control,
+                ..VoiceDspConfig::BYPASS
+            };
+            let mut dsp = VoiceDspChain::new(1, config).unwrap();
+            let mut output = input.clone();
+            for frame in output.as_chunks_mut::<DSP_SUBFRAME_SAMPLES>().0 {
+                dsp.process_capture_in_place(frame).unwrap();
+            }
+            let last_second = output.len() - SAMPLE_RATE as usize;
+            20.0 * (rms(&output[last_second..]) / rms(&input[last_second..])).log10()
+        };
+        assert!(gain_db(false).abs() < 0.5);
+        let raised = gain_db(true);
+        assert!(raised > 10.0, "raised by only {raised:.1} dB");
     }
 
     #[test]
