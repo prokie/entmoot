@@ -8,7 +8,9 @@
 //! background noise. Sonora runs its stages in a fixed order, so AGC2 is a second
 //! [`AudioProcessing`] instance after the denoiser.
 
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::thread;
 use std::time::Instant;
 
 use deep_filter_rt::tract::{DfParams, DfTract, RuntimeParams};
@@ -158,8 +160,10 @@ pub struct VoiceDspChain {
     /// AGC2, after the neural denoiser.
     agc: AudioProcessing,
     denoisers: Vec<Box<DenoiseState<'static>>>,
-    /// Present while [`NoiseSuppressionMode::DeepFilter`] is selected.
-    deep_filter: Option<DeepFilter>,
+    /// Off unless [`NoiseSuppressionMode::DeepFilter`] is selected.
+    deep_filter: DeepFilterState,
+    /// Whether a Sonora processing error was logged, so a persistent one is logged only once.
+    sonora_error_logged: bool,
     // Pre-allocated 10 ms planar scratch buffers (up to 2 channels).
     cap_in: [[f32; DSP_SUBFRAME_SAMPLES]; 2],
     cap_out: [[f32; DSP_SUBFRAME_SAMPLES]; 2],
@@ -173,6 +177,9 @@ pub struct VoiceDspChain {
 impl VoiceDspChain {
     /// Creates a new 48 kHz [`VoiceDspChain`] for `capture_channels` (`1` or `2`) and stereo render
     /// reference (`2` channels).
+    ///
+    /// With [`NoiseSuppressionMode::DeepFilter`] selected, this loads its model first if no chain
+    /// has loaded it yet, which blocks for about 50 ms in release builds.
     pub fn new(capture_channels: usize, config: VoiceDspConfig) -> Result<Self, AudioError> {
         if capture_channels != 1 && capture_channels != 2 {
             return Err(AudioError::InvalidFrameLength {
@@ -194,8 +201,10 @@ impl VoiceDspChain {
 
         let denoisers = (0..capture_channels).map(|_| DenoiseState::new()).collect();
         let deep_filter = match config.noise_suppression {
-            NoiseSuppressionMode::DeepFilter => Some(DeepFilter::new(capture_channels)?),
-            _ => None,
+            NoiseSuppressionMode::DeepFilter => {
+                DeepFilterState::Ready(Box::new(DeepFilter::new(capture_channels)?))
+            }
+            _ => DeepFilterState::Off,
         };
 
         Ok(Self {
@@ -205,6 +214,7 @@ impl VoiceDspChain {
             agc,
             denoisers,
             deep_filter,
+            sonora_error_logged: false,
             cap_in: [[0.0; DSP_SUBFRAME_SAMPLES]; 2],
             cap_out: [[0.0; DSP_SUBFRAME_SAMPLES]; 2],
             ren_in: [[0.0; DSP_SUBFRAME_SAMPLES]; 2],
@@ -222,40 +232,87 @@ impl VoiceDspChain {
 
     /// Updates DSP toggles at runtime without recreating the audio stream.
     ///
-    /// Switching to [`NoiseSuppressionMode::DeepFilter`] starts it from a clean state. The first
-    /// time in the process, that loads its model, which blocks for about 50 ms in release builds.
+    /// Switching to a neural denoiser starts it from a clean state. The first time in the process,
+    /// [`NoiseSuppressionMode::DeepFilter`] loads its model on a background thread; the
+    /// microphone passes through without noise suppression until it is ready. If it fails to
+    /// load, noise suppression stays off and [`Self::config`] reports it as
+    /// [`NoiseSuppressionMode::Off`], so selecting it again retries.
     pub fn update_config(&mut self, config: VoiceDspConfig) {
         if self.config == config {
             return;
         }
-        let deep_filter_on = config.noise_suppression == NoiseSuppressionMode::DeepFilter;
-        let deep_filter_was_on = self.config.noise_suppression == NoiseSuppressionMode::DeepFilter;
-        if deep_filter_on && !deep_filter_was_on {
-            self.deep_filter = match DeepFilter::new(self.capture_channels) {
-                Ok(filter) => Some(filter),
-                Err(e) => {
-                    error!(error = %e, "DeepFilterNet3 failed to load; noise suppression is off");
-                    None
-                }
-            };
-        } else if !deep_filter_on {
-            self.deep_filter = None;
-        }
+        let previous_mode = self.config.noise_suppression;
         self.config = config;
         self.apm.apply_config(config.front_sonora_config());
         self.agc.apply_config(config.agc_sonora_config());
+
+        if config.noise_suppression == previous_mode {
+            return;
+        }
+        self.deep_filter = DeepFilterState::Off;
+        match config.noise_suppression {
+            NoiseSuppressionMode::DeepFilter => {
+                match DeepFilterState::start(self.capture_channels) {
+                    Ok(state) => self.deep_filter = state,
+                    Err(e) => self.deep_filter_failed(&e),
+                }
+            }
+            NoiseSuppressionMode::Neural => {
+                // RNNoise would otherwise resume from the audio it saw when it was last on.
+                for denoiser in &mut self.denoisers {
+                    *denoiser = DenoiseState::new();
+                }
+            }
+            NoiseSuppressionMode::Off | NoiseSuppressionMode::Classic => {}
+        }
+    }
+
+    /// Takes the DeepFilterNet3 model once its background load finishes.
+    fn poll_deep_filter(&mut self) {
+        let DeepFilterState::Loading(loaded) = &self.deep_filter else {
+            return;
+        };
+        let result = match loaded.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(AudioError::Denoiser(
+                "the model loading thread panicked".into(),
+            )),
+        };
+        match result {
+            Ok(filter) => {
+                debug!("DeepFilterNet3 noise suppression started");
+                self.deep_filter = DeepFilterState::Ready(filter);
+            }
+            Err(e) => self.deep_filter_failed(&e),
+        }
+    }
+
+    /// Turns noise suppression off after DeepFilterNet3 failed to load. Off and DeepFilter use the
+    /// same Sonora configs, so the APMs need no update.
+    fn deep_filter_failed(&mut self, error: &AudioError) {
+        error!(%error, "DeepFilterNet3 failed to load; noise suppression is off");
+        self.deep_filter = DeepFilterState::Off;
+        self.config.noise_suppression = NoiseSuppressionMode::Off;
     }
 
     /// Feeds interleaved 48 kHz stereo far-end playback audio into AEC3's render reference path.
     ///
-    /// Processes complete 10 ms stereo subframes (`960` floats each); any trailing partial samples
-    /// are ignored.
+    /// `interleaved_stereo_pcm.len()` must be a multiple of a 10 ms stereo subframe (`960`
+    /// floats). Debug builds assert that; release builds ignore a trailing partial subframe.
     pub fn feed_render_reference(&mut self, interleaved_stereo_pcm: &[f32]) {
+        let subframe_interleaved = DSP_SUBFRAME_SAMPLES * 2;
+        debug_assert!(
+            interleaved_stereo_pcm
+                .len()
+                .is_multiple_of(subframe_interleaved),
+            "render reference of {} floats is not whole 10 ms stereo subframes",
+            interleaved_stereo_pcm.len()
+        );
         if !self.config.echo_cancellation {
             return;
         }
 
-        let subframe_interleaved = DSP_SUBFRAME_SAMPLES * 2;
         for chunk in interleaved_stereo_pcm.chunks_exact(subframe_interleaved) {
             for (i, &[l, r]) in chunk.as_chunks::<2>().0.iter().enumerate() {
                 self.ren_in[0][i] = l;
@@ -265,7 +322,9 @@ impl VoiceDspChain {
             let src: [&[f32]; 2] = [&self.ren_in[0][..], &self.ren_in[1][..]];
             let (out0, out1) = self.ren_out.split_at_mut(1);
             let mut dst: [&mut [f32]; 2] = [&mut out0[0][..], &mut out1[0][..]];
-            let _ = self.apm.process_render_f32(&src, &mut dst);
+            if let Err(e) = self.apm.process_render_f32(&src, &mut dst) {
+                log_sonora_error(&mut self.sonora_error_logged, &e);
+            }
         }
     }
 
@@ -286,12 +345,13 @@ impl VoiceDspChain {
             });
         }
 
+        self.poll_deep_filter();
         let use_front_sonora = self.config.needs_front_sonora();
         let use_agc = self.config.auto_gain_control;
         let use_neural = matches!(self.config.noise_suppression, NoiseSuppressionMode::Neural);
-        let mut deep_filter = match self.config.noise_suppression {
-            NoiseSuppressionMode::DeepFilter => self.deep_filter.as_mut(),
-            _ => None,
+        let mut deep_filter = match &mut self.deep_filter {
+            DeepFilterState::Ready(filter) => Some(filter),
+            DeepFilterState::Off | DeepFilterState::Loading(_) => None,
         };
         let mut max_speech_prob: Option<f32> = None;
 
@@ -308,7 +368,13 @@ impl VoiceDspChain {
 
             // 2. Linear WebRTC APM stage (HPF -> AEC3 -> optional Classic NS).
             if use_front_sonora {
-                process_capture(&mut self.apm, ch, &self.cap_in, &mut self.cap_out);
+                process_capture(
+                    &mut self.apm,
+                    ch,
+                    &self.cap_in,
+                    &mut self.cap_out,
+                    &mut self.sonora_error_logged,
+                );
             } else {
                 for c in 0..ch {
                     self.cap_out[c].copy_from_slice(&self.cap_in[c]);
@@ -317,7 +383,7 @@ impl VoiceDspChain {
 
             // 3. Nonlinear neural denoiser after linear AEC3: DeepFilterNet3 over all channels at
             //    once, or RNNoise per channel.
-            if let Some(filter) = deep_filter.as_deref_mut() {
+            if let Some(filter) = deep_filter.as_mut() {
                 filter.process_in_place(&mut self.cap_out[..ch]);
             } else if use_neural {
                 for c in 0..ch {
@@ -334,7 +400,13 @@ impl VoiceDspChain {
 
             // 4. AGC2 on the denoised signal, into the (no longer needed) input buffers.
             let processed = if use_agc {
-                process_capture(&mut self.agc, ch, &self.cap_out, &mut self.cap_in);
+                process_capture(
+                    &mut self.agc,
+                    ch,
+                    &self.cap_out,
+                    &mut self.cap_in,
+                    &mut self.sonora_error_logged,
+                );
                 &self.cap_in
             } else {
                 &self.cap_out
@@ -367,21 +439,36 @@ impl VoiceDspChain {
     }
 }
 
-/// Runs one planar 10 ms subframe of `channels` (`1` or `2`) through `apm`'s capture path.
+/// Runs one planar 10 ms subframe of `channels` (`1` or `2`) through `apm`'s capture path. On an
+/// error the subframe passes through unchanged.
 fn process_capture(
     apm: &mut AudioProcessing,
     channels: usize,
     src: &[[f32; DSP_SUBFRAME_SAMPLES]; 2],
     dst: &mut [[f32; DSP_SUBFRAME_SAMPLES]; 2],
+    error_logged: &mut bool,
 ) {
-    let [dst_left, dst_right] = dst;
-    if channels == 1 {
-        let _ = apm.process_capture_f32(&[&src[0][..]], &mut [&mut dst_left[..]]);
+    let [dst_left, dst_right] = &mut *dst;
+    let result = if channels == 1 {
+        apm.process_capture_f32(&[&src[0][..]], &mut [&mut dst_left[..]])
     } else {
-        let _ = apm.process_capture_f32(
+        apm.process_capture_f32(
             &[&src[0][..], &src[1][..]],
             &mut [&mut dst_left[..], &mut dst_right[..]],
-        );
+        )
+    };
+    if let Err(e) = result {
+        dst[..channels].copy_from_slice(&src[..channels]);
+        log_sonora_error(error_logged, &e);
+    }
+}
+
+/// Logs a Sonora processing error the first time one happens. Sonora only fails on stream
+/// configs that don't match the audio, which [`VoiceDspChain`] rules out, so this is a bug.
+fn log_sonora_error(error_logged: &mut bool, error: &sonora::Error) {
+    if !*error_logged {
+        *error_logged = true;
+        error!(%error, "WebRTC audio processing failed; skipping its stages");
     }
 }
 
@@ -389,6 +476,34 @@ fn process_capture(
 /// milliseconds and a few dozen MB; each [`DeepFilter`] gets a clone, which takes microseconds
 /// and shares the model's weights.
 static DEEP_FILTER_MODELS: [OnceLock<Mutex<DfTract>>; 2] = [OnceLock::new(), OnceLock::new()];
+
+/// DeepFilterNet3 noise suppression in a [`VoiceDspChain`].
+enum DeepFilterState {
+    /// Another mode is selected, or DeepFilterNet3 failed to load.
+    Off,
+    /// The model is loading on a background thread; the capture passes through meanwhile.
+    Loading(Receiver<Result<Box<DeepFilter>, AudioError>>),
+    Ready(Box<DeepFilter>),
+}
+
+impl DeepFilterState {
+    /// Starts DeepFilterNet3 for `channels`: right away if its model is loaded, otherwise on a
+    /// background thread, so the audio thread calling this never blocks on the load.
+    fn start(channels: usize) -> Result<Self, AudioError> {
+        if DEEP_FILTER_MODELS[channels - 1].get().is_some() {
+            return DeepFilter::new(channels).map(|filter| Self::Ready(Box::new(filter)));
+        }
+        let (loaded_tx, loaded_rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("entmoot-deepfilter-load".into())
+            .spawn(move || {
+                // The chain may have dropped the receiver by now; the model is cached either way.
+                let _ = loaded_tx.send(DeepFilter::new(channels).map(Box::new));
+            })
+            .map_err(|e| AudioError::Denoiser(e.to_string()))?;
+        Ok(Self::Loading(loaded_rx))
+    }
+}
 
 /// DeepFilterNet3 noise suppression for all capture channels, with a fresh state.
 struct DeepFilter {
@@ -615,17 +730,81 @@ mod tests {
         assert_eq!(raw, clean, "bypass leaves the signal alone");
 
         dsp.update_config(deep_filter_only());
+        wait_for_deep_filter(&mut dsp);
         let (raw, clean) = denoise_noise(&mut dsp, 1, 30);
         assert!(clean < raw * 0.25, "raw={raw:.4}, clean={clean:.4}");
 
-        dsp.update_config(VoiceDspConfig {
-            noise_suppression: NoiseSuppressionMode::Neural,
-            ..VoiceDspConfig::BYPASS
-        });
-        assert!(dsp.deep_filter.is_none(), "leaving DeepFilter frees it");
+        dsp.update_config(neural_only());
+        assert!(
+            matches!(dsp.deep_filter, DeepFilterState::Off),
+            "leaving DeepFilter frees it"
+        );
         let mut frame = vec![0.01f32; 960];
         let metrics = dsp.process_capture_in_place(&mut frame).unwrap();
         assert!(metrics.neural_speech_probability.is_some(), "RNNoise runs");
+    }
+
+    /// Processes silent frames until DeepFilterNet3 has finished loading.
+    fn wait_for_deep_filter(dsp: &mut VoiceDspChain) {
+        let started = Instant::now();
+        while matches!(dsp.deep_filter, DeepFilterState::Loading(_)) {
+            assert!(started.elapsed() < std::time::Duration::from_secs(120));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            dsp.process_capture_in_place(&mut [0.0; 960]).unwrap();
+        }
+        assert!(matches!(dsp.deep_filter, DeepFilterState::Ready(_)));
+    }
+
+    fn neural_only() -> VoiceDspConfig {
+        VoiceDspConfig {
+            noise_suppression: NoiseSuppressionMode::Neural,
+            ..VoiceDspConfig::BYPASS
+        }
+    }
+
+    #[test]
+    fn failed_deep_filter_load_turns_noise_suppression_off_until_retried() {
+        let mut dsp = VoiceDspChain::new(1, VoiceDspConfig::BYPASS).unwrap();
+        // A loader thread that panicked.
+        let (_, loaded) = mpsc::sync_channel(1);
+        dsp.config = deep_filter_only();
+        dsp.deep_filter = DeepFilterState::Loading(loaded);
+
+        let mut frame = lcg_noise(&mut 7, 960, 0.15);
+        let raw = frame.clone();
+        dsp.process_capture_in_place(&mut frame).unwrap();
+        assert_eq!(frame, raw, "the microphone passes through");
+        assert!(matches!(dsp.deep_filter, DeepFilterState::Off));
+        assert_eq!(dsp.config().noise_suppression, NoiseSuppressionMode::Off);
+
+        dsp.update_config(deep_filter_only());
+        assert!(
+            !matches!(dsp.deep_filter, DeepFilterState::Off),
+            "selecting DeepFilter again retries the load"
+        );
+    }
+
+    #[test]
+    fn rnnoise_restarts_from_a_clean_state() {
+        let noise = |seed| {
+            let mut seed = seed;
+            (0..10)
+                .map(|_| lcg_noise(&mut seed, 960, 0.15))
+                .collect::<Vec<_>>()
+        };
+        let mut fresh = VoiceDspChain::new(1, neural_only()).unwrap();
+        let mut reused = VoiceDspChain::new(1, neural_only()).unwrap();
+        for mut frame in noise(1) {
+            reused.process_capture_in_place(&mut frame).unwrap();
+        }
+        reused.update_config(VoiceDspConfig::BYPASS);
+        reused.update_config(neural_only());
+
+        for (mut a, mut b) in noise(2).into_iter().zip(noise(2)) {
+            fresh.process_capture_in_place(&mut a).unwrap();
+            reused.process_capture_in_place(&mut b).unwrap();
+            assert_eq!(a, b);
+        }
     }
 
     #[test]
