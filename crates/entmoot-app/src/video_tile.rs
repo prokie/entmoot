@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use entmoot_client_core::{DecodedVideoFrame, VideoFrameSlot};
 use iced::widget::shader::{self, Action, Viewport};
@@ -15,6 +16,13 @@ use iced::{Event, Rectangle, mouse, wgpu, window};
 
 /// Size in bytes of the per-tile uniform (`Params` in `video_tile.wgsl`).
 const PARAMS_SIZE: u64 = 16;
+
+/// How long an un-prepared tile's GPU textures survive [`shader::Pipeline::trim`] before eviction.
+///
+/// `iced_wgpu` shares one [`VideoPipeline`] across all windows and calls `trim()` after every
+/// window's frame. A short TTL keeps textures in a popout window alive while the main window
+/// repaints, while still freeing closed tiles promptly.
+const TILE_IDLE_TTL: Duration = Duration::from_secs(2);
 
 /// [`shader::Program`] that draws the newest decoded frame of one watched video track.
 pub struct VideoTile {
@@ -86,8 +94,9 @@ impl shader::Primitive for VideoPrimitive {
         _viewport: &Viewport,
     ) {
         // Keep the last uploaded frame alive even if this one can't be shown.
+        let now = Instant::now();
         if let Some(tile) = pipeline.tiles.get_mut(&self.track_id) {
-            tile.used = true;
+            tile.last_used = now;
         }
         let Some(frame) = self.frame.as_deref() else {
             return;
@@ -96,7 +105,7 @@ impl shader::Primitive for VideoPrimitive {
         let Some(layout) = Nv12Layout::of(frame, max_dim) else {
             return;
         };
-        pipeline.upload(device, queue, self.track_id, frame, layout, bounds);
+        pipeline.upload(device, queue, self.track_id, frame, layout, bounds, now);
     }
 
     fn draw(&self, pipeline: &VideoPipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
@@ -171,8 +180,8 @@ struct TileTextures {
     uv: wgpu::Texture,
     params: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    /// Set when the tile is prepared; tiles not prepared since the last trim are dropped.
-    used: bool,
+    /// Last time this tile was prepared; tiles idle longer than [`TILE_IDLE_TTL`] are dropped.
+    last_used: Instant,
 }
 
 impl shader::Pipeline for VideoPipeline {
@@ -276,13 +285,21 @@ impl shader::Pipeline for VideoPipeline {
     }
 
     fn trim(&mut self) {
-        // Called once per rendered frame: free textures of tiles that are no longer shown.
-        self.tiles.retain(|_, tile| std::mem::take(&mut tile.used));
+        // Called after every window's rendered frame: free textures that have been idle across
+        // all windows longer than `TILE_IDLE_TTL`.
+        self.trim_stale(Instant::now());
     }
 }
 
 impl VideoPipeline {
+    /// Drops cached tile textures that have not been prepared within [`TILE_IDLE_TTL`] of `now`.
+    fn trim_stale(&mut self, now: Instant) {
+        self.tiles
+            .retain(|_, tile| now.saturating_duration_since(tile.last_used) < TILE_IDLE_TTL);
+    }
+
     /// Uploads `frame` into the tile for `track_id` (if it is new) and updates the letterbox.
+    #[allow(clippy::too_many_arguments)]
     fn upload(
         &mut self,
         device: &wgpu::Device,
@@ -291,6 +308,7 @@ impl VideoPipeline {
         frame: &DecodedVideoFrame,
         layout: Nv12Layout,
         bounds: &Rectangle,
+        now: Instant,
     ) {
         let (width, height) = (layout.width, layout.height);
         let tile = self.tiles.entry(track_id).or_insert_with(|| {
@@ -300,6 +318,7 @@ impl VideoPipeline {
                 &self.sampler,
                 width,
                 height,
+                now,
             )
         });
         if tile.width != width || tile.height != height {
@@ -309,9 +328,10 @@ impl VideoPipeline {
                 &self.sampler,
                 width,
                 height,
+                now,
             );
         }
-        tile.used = true;
+        tile.last_used = now;
 
         if tile.generation != frame.generation {
             write_plane(
@@ -352,6 +372,7 @@ impl TileTextures {
         sampler: &wgpu::Sampler,
         width: u32,
         height: u32,
+        now: Instant,
     ) -> Self {
         let texture = |label, format, w, h| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -421,7 +442,7 @@ impl TileTextures {
             uv,
             params,
             bind_group,
-            used: true,
+            last_used: now,
         }
     }
 }
@@ -690,5 +711,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn trim_keeps_recently_used_tiles_for_other_windows_and_evicts_stale() {
+        let Some((device, queue)) = test_gpu().await else {
+            return;
+        };
+        let mut pipeline = <VideoPipeline as shader::Pipeline>::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let frame = nv12(4, 2);
+        let layout = Nv12Layout::of(&frame, 8192).expect("valid layout");
+        let bounds = Rectangle::new(iced::Point::ORIGIN, iced::Size::new(4.0, 2.0));
+        let t0 = Instant::now();
+        pipeline.upload(&device, &queue, 42, &frame, layout, &bounds, t0);
+        assert!(pipeline.tiles.contains_key(&42));
+
+        // Another window's frame shortly afterward must not evict an active popout tile.
+        pipeline.trim_stale(t0 + Duration::from_millis(500));
+        assert!(pipeline.tiles.contains_key(&42));
+
+        // Once the tile has gone unused past the TTL, its textures are freed.
+        pipeline.trim_stale(t0 + TILE_IDLE_TTL + Duration::from_millis(1));
+        assert!(!pipeline.tiles.contains_key(&42));
     }
 }

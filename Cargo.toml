@@ -74,7 +74,7 @@ rustls = { version = "0.23.48", default-features = false, features = [
 ] }
 rustls-pki-types = "1.16.0"
 rustls-platform-verifier = "0.7.1"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11.3"
 sonora = "0.3"
 sqlx = { version = "0.9.1", default-features = false, features = [

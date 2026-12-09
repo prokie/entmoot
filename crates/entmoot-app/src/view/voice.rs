@@ -1,19 +1,13 @@
-//! Voice stage: call controls, participants, streams and video tiles.
+//! Voice stage: call controls, participants, stream directory and video stage mount.
 
 use crate::stats::{Counter, format_bitrate};
-use crate::video_tile::VideoTile;
 use entmoot_audio::NoiseSuppressionMode;
 use entmoot_client_core::SavedInputMode;
 use entmoot_proto::wire::{VideoCodec, VideoStreamInfo, VideoStreamKind};
-use iced::widget::{
-    Column, Row, Space, button, column, container, mouse_area, row, shader, slider, stack, text,
-};
+use iced::widget::{Column, Row, Space, button, column, container, row, slider, text};
 use iced::{Alignment, Element, Length};
 
-use crate::{
-    ConnectedServerState, EntmootApp, LocalVideoState, Message, PREVIEW_TILE_HEIGHT,
-    VIDEO_TILE_HEIGHT, theme,
-};
+use crate::{ConnectedServerState, EntmootApp, LocalVideoState, Message, theme};
 
 impl EntmootApp {
     pub(super) fn view_voice_stage<'a>(
@@ -350,7 +344,7 @@ impl EntmootApp {
             if let LocalVideoState::Live {
                 info,
                 backend_label,
-                preview,
+                ..
             } = state
             {
                 let stats = telemetry
@@ -387,19 +381,6 @@ impl EntmootApp {
                     ))
                     .size(12)
                     .color(theme::SPEAKING_GREEN),
-                );
-                let aspect = if info.width > 0 && info.height > 0 {
-                    info.width as f32 / info.height as f32
-                } else {
-                    16.0 / 9.0
-                };
-                col = col.push(
-                    container(
-                        shader(VideoTile::new(info.video_track_id, preview.clone()))
-                            .width(PREVIEW_TILE_HEIGHT * aspect)
-                            .height(PREVIEW_TILE_HEIGHT),
-                    )
-                    .style(theme::video_tile_style),
                 );
             }
         }
@@ -448,103 +429,11 @@ impl EntmootApp {
             );
         }
 
-        for (track_id, slot) in &conn.watched_streams {
-            let track_id = *track_id;
-            let owner = conn
-                .video_streams
-                .iter()
-                .find(|s| s.video_track_id == track_id)
-                .map_or("Stream", |s| s.owner_display_name.as_str());
-            let stats = match self.video_telemetry.watching.get(&track_id) {
-                Some(t) if t.frames_decoded > 0 => {
-                    let fps = self
-                        .rates
-                        .rate(Counter::WatchFrames(track_id))
-                        .map_or_else(|| "–".to_string(), |fps| format!("{fps:.0}"));
-                    format!(
-                        "{}×{}  •  {}  •  {fps} fps  •  {} dropped",
-                        t.width, t.height, t.backend_label, t.frames_dropped
-                    )
-                }
-                _ => "Waiting for a keyframe…".to_string(),
-            };
-            let header = row![
-                text(owner).size(13).color(theme::TEXT_PRIMARY),
-                text(stats).size(11).color(theme::TEXT_MUTED),
-                Space::new().width(Length::Fill),
-                button(text("Fullscreen").size(12))
-                    .padding([4, 10])
-                    .style(theme::toggle_button(false, false))
-                    .on_press(Message::ToggleStreamFullscreen(track_id)),
-                button(text("Stop Watching").size(12))
-                    .padding([4, 10])
-                    .style(theme::toggle_button(false, false))
-                    .on_press(Message::StopWatchingStream(track_id)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
-            let tile = container(
-                mouse_area(
-                    shader(VideoTile::new(track_id, slot.clone()))
-                        .width(Length::Fill)
-                        .height(VIDEO_TILE_HEIGHT),
-                )
-                .on_double_click(Message::ToggleStreamFullscreen(track_id)),
-            )
-            .width(Length::Fill)
-            .style(theme::video_tile_style);
-            col = col.push(column![header, tile].spacing(6));
+        if let Some(video_stage) = self.view_video_stage_section(conn) {
+            col = col.push(video_stage);
         }
 
         col.into()
-    }
-
-    /// The fullscreen stream filling the whole window, if one is set and still watched. Esc,
-    /// double-click or the corner button leaves it.
-    pub(crate) fn view_fullscreen_stream(&self) -> Option<Element<'_, Message>> {
-        let track_id = self.fullscreen_stream?;
-        let conn = self.connected.as_ref()?;
-        let (_, slot) = conn
-            .watched_streams
-            .iter()
-            .find(|(id, _)| *id == track_id)?;
-        let owner = conn
-            .video_streams
-            .iter()
-            .find(|s| s.video_track_id == track_id)
-            .map_or("Stream", |s| s.owner_display_name.as_str());
-
-        let video = container(
-            mouse_area(
-                shader(VideoTile::new(track_id, slot.clone()))
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .on_double_click(Message::ExitStreamFullscreen),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::video_tile_style);
-        let bar = container(
-            row![
-                text(owner).size(13).color(theme::TEXT_PRIMARY),
-                text("Esc to exit").size(11).color(theme::TEXT_MUTED),
-                button(text("Exit Fullscreen").size(12))
-                    .padding([4, 10])
-                    .style(theme::toggle_button(false, false))
-                    .on_press(Message::ExitStreamFullscreen),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        )
-        .padding([6, 10])
-        .style(theme::fullscreen_bar_style);
-        let overlay = container(bar)
-            .width(Length::Fill)
-            .align_x(Alignment::End)
-            .padding(12);
-
-        Some(stack![video, overlay].into())
     }
 }
 

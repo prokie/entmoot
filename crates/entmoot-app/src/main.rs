@@ -12,6 +12,7 @@ mod chat;
 mod logging;
 mod stats;
 mod theme;
+mod video_stage;
 mod video_tile;
 mod view;
 
@@ -29,32 +30,33 @@ use entmoot_client_core::{
 };
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::wire::{
-    ChannelInfo, ChannelKind, Role, UserInfo, VideoStreamInfo, VoiceChannelParticipants,
-    VoiceParticipant,
+    ChannelInfo, ChannelKind, Role, UserInfo, VideoStreamInfo, VideoStreamKind,
+    VoiceChannelParticipants, VoiceParticipant,
 };
 use iced::futures::{SinkExt, Stream};
 use iced::keyboard::{self, Key, Location};
 use iced::widget::{Id, markdown, operation};
-use iced::{Subscription, Task, Theme, clipboard, window};
+use iced::{Size, Subscription, Task, Theme, clipboard, window};
 use stats::{Counter, RateMeter};
 use tokio::sync::mpsc;
+use video_stage::{VideoLayout, VideoStageState};
 
 const CHAT_TIMELINE_ID: Id = Id::new("chat-timeline");
 
-/// Height of a watched stream's video tile; the frame is letterboxed inside it.
-const VIDEO_TILE_HEIGHT: f32 = 480.0;
-/// Height of the self-preview tile of our own screen share.
-const PREVIEW_TILE_HEIGHT: f32 = 216.0;
+/// Initial logical size of the main Entmoot window.
+const MAIN_WINDOW_SIZE: Size = Size::new(1180.0, 760.0);
+/// Initial logical size of the video popout window.
+const POPOUT_WINDOW_SIZE: Size = Size::new(960.0, 600.0);
+/// Minimum logical size of the video popout window (allows compact PiP resizing).
+const POPOUT_MIN_SIZE: Size = Size::new(360.0, 240.0);
 
 fn main() -> iced::Result {
     logging::init(&profile_store().log_dir());
 
-    iced::application(EntmootApp::boot, EntmootApp::update, EntmootApp::view)
+    iced::daemon(EntmootApp::boot, EntmootApp::update, EntmootApp::view)
         .title(EntmootApp::title)
         .theme(Theme::Dark)
         .subscription(EntmootApp::subscription)
-        .window_size((1180.0, 760.0))
-        .centered()
         .run()
 }
 
@@ -84,6 +86,7 @@ enum Message {
     ActorReady(mpsc::UnboundedSender<ClientCommand>),
     CoreUpdate(Box<ClientUpdate>),
     KeyboardEvent(keyboard::Event),
+    WindowClosed(window::Id),
     ShowJoinView,
     ToggleAudioSettings,
     DisplayNameChanged(String),
@@ -146,7 +149,23 @@ enum Message {
     StopWebcam,
     WatchStream(u32),
     StopWatchingStream(u32),
-    /// Shows a watched stream fullscreen, or leaves fullscreen if it already is.
+    /// Switches the multi-tile video stage between Grid and Spotlight layouts.
+    SetVideoLayout(VideoLayout),
+    /// Pins a specific video tile into Spotlight mode (and switches to Spotlight).
+    SpotlightStream(u32),
+    /// Shows or hides the horizontal filmstrip below the spotlighted tile.
+    ToggleFilmstrip,
+    /// Opens the video popout window (or focuses it if already open).
+    OpenPopoutWindow,
+    /// Opens the popout window focused on a specific video tile.
+    PopOutStream(u32),
+    /// Closes the video popout window and returns video tiles to the main window.
+    ClosePopoutWindow,
+    /// Brings an already-open popout window to the front.
+    FocusPopoutWindow,
+    /// Toggles always-on-top for the popout window.
+    TogglePopoutOnTop,
+    /// Shows a video tile fullscreen in the active video window, or leaves fullscreen if it already is.
     ToggleStreamFullscreen(u32),
     ExitStreamFullscreen,
     CreateInvitePressed,
@@ -214,7 +233,19 @@ impl ConnectedServerState {
     }
 }
 
+/// Which video track is currently fullscreen, and which window is hosting it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FullscreenState {
+    track_id: u32,
+    window: window::Id,
+}
+
 struct EntmootApp {
+    main_window: window::Id,
+    /// Separate popout window hosting the multi-tile video stage, if open.
+    popout_window: Option<window::Id>,
+    /// Whether the popout window is pinned always-on-top.
+    popout_on_top: bool,
     cmd_tx: Option<mpsc::UnboundedSender<ClientCommand>>,
     display_name_input: String,
     invite_uri_input: String,
@@ -248,14 +279,24 @@ struct EntmootApp {
     rates: RateMeter,
     error_banner: Option<String>,
     status_toast: Option<String>,
-    /// Watched stream shown fullscreen in place of the whole UI.
-    fullscreen_stream: Option<u32>,
+    /// Multi-tile video stage layout (grid, spotlight, filmstrip).
+    video_stage: VideoStageState,
+    /// Video tile shown fullscreen in place of its host window's UI.
+    fullscreen: Option<FullscreenState>,
 }
 
 impl EntmootApp {
     fn boot() -> (Self, Task<Message>) {
+        let (main_window, open_main) = window::open(window::Settings {
+            size: MAIN_WINDOW_SIZE,
+            position: window::Position::Centered,
+            ..window::Settings::default()
+        });
         (
             Self {
+                main_window,
+                popout_window: None,
+                popout_on_top: false,
                 cmd_tx: None,
                 display_name_input: String::new(),
                 invite_uri_input: String::new(),
@@ -288,27 +329,66 @@ impl EntmootApp {
                 rates: RateMeter::default(),
                 error_banner: None,
                 status_toast: None,
-                fullscreen_stream: None,
+                video_stage: VideoStageState::default(),
+                fullscreen: None,
             },
-            Task::none(),
+            open_main.discard(),
         )
     }
 
-    fn title(&self) -> String {
+    fn title(&self, window_id: window::Id) -> String {
+        if self.popout_window == Some(window_id) {
+            return self.popout_window_title();
+        }
         match &self.connected {
             Some(s) => format!("Entmoot — {}", s.server_name),
             None => "Entmoot".to_string(),
         }
     }
 
-    fn subscription(&self) -> Subscription<Message> {
-        let actor = Subscription::run(client_actor_stream);
-        // Push-to-Talk and Esc (to leave a fullscreen stream) need key events.
-        if self.input_mode == SavedInputMode::PushToTalk || self.fullscreen_stream.is_some() {
-            Subscription::batch([actor, keyboard::listen().map(Message::KeyboardEvent)])
-        } else {
-            actor
+    fn popout_window_title(&self) -> String {
+        let Some(conn) = &self.connected else {
+            return "Entmoot — Video".to_string();
+        };
+        let channel = conn
+            .active_voice_channel
+            .as_deref()
+            .and_then(|id| conn.channels.iter().find(|c| c.id == id))
+            .map(|c| c.name.as_str());
+        if let Some(fs) = self.fullscreen
+            && self.popout_window == Some(fs.window)
+            && let Some(owner) = self.track_owner_label(conn, fs.track_id)
+        {
+            return format!("Entmoot — {owner}");
         }
+        let count = self.active_video_tracks().len();
+        match (channel, count) {
+            (Some(ch), 1) => {
+                let owner = self
+                    .active_video_tracks()
+                    .first()
+                    .and_then(|(id, _)| self.track_owner_label(conn, *id));
+                match owner {
+                    Some(name) => format!("Entmoot — {name} ({ch})"),
+                    None => format!("Entmoot Video — {ch}"),
+                }
+            }
+            (Some(ch), n) if n > 1 => format!("Entmoot Video — {ch} ({n} streams)"),
+            (Some(ch), _) => format!("Entmoot Video — {ch}"),
+            (None, _) => "Entmoot — Video".to_string(),
+        }
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![
+            Subscription::run(client_actor_stream),
+            window::close_events().map(Message::WindowClosed),
+        ];
+        // Push-to-Talk and Esc (to leave a fullscreen stream) need key events.
+        if self.input_mode == SavedInputMode::PushToTalk || self.fullscreen.is_some() {
+            subs.push(keyboard::listen().map(Message::KeyboardEvent));
+        }
+        Subscription::batch(subs)
     }
 
     fn send_cmd(&self, cmd: ClientCommand) {
@@ -331,30 +411,133 @@ impl EntmootApp {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
-        let task = self.handle_message(message);
+        let mut tasks = vec![self.handle_message(message)];
+        let active_tracks = self.active_video_tracks();
+        self.video_stage.reconcile(&active_tracks);
+
         // The stream can end, or the connection drop, while it is fullscreen.
-        if let Some(track_id) = self.fullscreen_stream
-            && !self.is_watching(track_id)
+        if let Some(fs) = self.fullscreen
+            && !active_tracks.iter().any(|(id, _)| *id == fs.track_id)
         {
-            return Task::batch([task, self.exit_stream_fullscreen()]);
+            tasks.push(self.exit_stream_fullscreen());
         }
-        task
+        // Close an empty popout automatically when all video tiles end or voice is left.
+        if self.popout_window.is_some() && active_tracks.is_empty() {
+            tasks.push(self.close_popout_window());
+        }
+        Task::batch(tasks)
     }
 
-    /// Whether `track_id` is being watched, i.e. has a decoded-frame slot to draw.
-    fn is_watching(&self, track_id: u32) -> bool {
-        self.connected
-            .as_ref()
-            .is_some_and(|c| c.watched_streams.iter().any(|(id, _)| *id == track_id))
+    /// Ordered `(track_id, kind)` list of every active video tile: watched remote streams first,
+    /// then live local screen share and webcam previews.
+    fn active_video_tracks(&self) -> Vec<(u32, VideoStreamKind)> {
+        let Some(conn) = self.connected.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(conn.watched_streams.len() + 2);
+        for (track_id, _) in &conn.watched_streams {
+            let kind = conn
+                .video_streams
+                .iter()
+                .find(|s| s.video_track_id == *track_id)
+                .map_or(VideoStreamKind::VideoStreamScreen, VideoStreamInfo::kind);
+            out.push((*track_id, kind));
+        }
+        if let LocalVideoState::Live { info, .. } = &conn.screen_share {
+            out.push((info.video_track_id, VideoStreamKind::VideoStreamScreen));
+        }
+        if let LocalVideoState::Live { info, .. } = &conn.webcam {
+            out.push((info.video_track_id, VideoStreamKind::VideoStreamWebcam));
+        }
+        out
     }
 
-    /// Leaves stream fullscreen and puts the window back.
+    /// Returns the frame slot for any active video tile (`watched_streams` or local preview).
+    fn find_video_slot(&self, track_id: u32) -> Option<VideoFrameSlot> {
+        let conn = self.connected.as_ref()?;
+        if let Some((_, slot)) = conn.watched_streams.iter().find(|(id, _)| *id == track_id) {
+            return Some(slot.clone());
+        }
+        for state in [&conn.screen_share, &conn.webcam] {
+            if let LocalVideoState::Live { info, preview, .. } = state
+                && info.video_track_id == track_id
+            {
+                return Some(preview.clone());
+            }
+        }
+        None
+    }
+
+    /// Human-readable owner name for an active video track (watched or local).
+    fn track_owner_label(&self, conn: &ConnectedServerState, track_id: u32) -> Option<String> {
+        if let Some(info) = conn
+            .video_streams
+            .iter()
+            .find(|s| s.video_track_id == track_id)
+        {
+            if info.owner_user_id == conn.self_user.id {
+                return Some(format!("{} (You)", info.owner_display_name));
+            }
+            return Some(info.owner_display_name.clone());
+        }
+        for state in [&conn.screen_share, &conn.webcam] {
+            if let LocalVideoState::Live { info, .. } = state
+                && info.video_track_id == track_id
+            {
+                return Some(format!("{} (You)", conn.self_user.display_name));
+            }
+        }
+        None
+    }
+
+    /// Leaves stream fullscreen and restores whichever window entered it.
     fn exit_stream_fullscreen(&mut self) -> Task<Message> {
-        let Some(track_id) = self.fullscreen_stream.take() else {
+        let Some(fs) = self.fullscreen.take() else {
             return Task::none();
         };
-        tracing::debug!(track_id, "stream left fullscreen");
-        window::oldest().and_then(|id| window::set_mode(id, window::Mode::Windowed))
+        tracing::debug!(track_id = fs.track_id, "stream left fullscreen");
+        window::set_mode(fs.window, window::Mode::Windowed)
+    }
+
+    /// Opens the video popout window (or focuses it if already open).
+    fn open_popout_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.popout_window {
+            return window::gain_focus(id);
+        }
+        if self.active_video_tracks().is_empty() {
+            return Task::none();
+        }
+        let exit_main_fs = if self
+            .fullscreen
+            .is_some_and(|fs| fs.window == self.main_window)
+        {
+            self.exit_stream_fullscreen()
+        } else {
+            Task::none()
+        };
+        let (id, open_task) = window::open(window::Settings {
+            size: POPOUT_WINDOW_SIZE,
+            min_size: Some(POPOUT_MIN_SIZE),
+            resizable: true,
+            ..window::Settings::default()
+        });
+        self.popout_window = Some(id);
+        self.popout_on_top = false;
+        tracing::info!("video popout window opened");
+        Task::batch([exit_main_fs, open_task.discard()])
+    }
+
+    /// Closes the video popout window and returns video tiles to the main window.
+    fn close_popout_window(&mut self) -> Task<Message> {
+        let Some(id) = self.popout_window.take() else {
+            return Task::none();
+        };
+        self.popout_on_top = false;
+        if self.fullscreen.is_some_and(|fs| fs.window == id) {
+            self.fullscreen = None;
+        }
+        tracing::info!("video popout window closed");
+        window::close(id)
     }
 
     fn handle_message(&mut self, message: Message) -> Task<Message> {
@@ -364,7 +547,7 @@ impl EntmootApp {
             }
             Message::CoreUpdate(update) => return self.apply_core_update(*update),
             Message::KeyboardEvent(ev) => {
-                if self.fullscreen_stream.is_some()
+                if self.fullscreen.is_some()
                     && matches!(
                         &ev,
                         keyboard::Event::KeyPressed {
@@ -377,6 +560,20 @@ impl EntmootApp {
                 }
                 if self.input_mode == SavedInputMode::PushToTalk {
                     self.handle_keyboard_ptt(ev);
+                }
+            }
+            Message::WindowClosed(id) => {
+                if id == self.main_window {
+                    tracing::info!("main window closed; exiting");
+                    return iced::exit();
+                }
+                if self.popout_window == Some(id) {
+                    self.popout_window = None;
+                    self.popout_on_top = false;
+                    if self.fullscreen.is_some_and(|fs| fs.window == id) {
+                        self.fullscreen = None;
+                    }
+                    tracing::info!("video popout window closed by user");
                 }
             }
             Message::ShowJoinView => {
@@ -683,16 +880,67 @@ impl EntmootApp {
             Message::StopWatchingStream(track_id) => {
                 self.send_cmd(ClientCommand::StopWatchingVideoStream { track_id });
             }
+            Message::SetVideoLayout(layout) => {
+                let tracks = self.active_video_tracks();
+                self.video_stage.set_layout(layout, &tracks);
+                tracing::debug!(?layout, "video stage layout changed");
+            }
+            Message::SpotlightStream(track_id) => {
+                let tracks = self.active_video_tracks();
+                if self.video_stage.spotlight(track_id, &tracks) {
+                    tracing::debug!(track_id, "video tile spotlighted");
+                }
+            }
+            Message::ToggleFilmstrip => {
+                self.video_stage.toggle_filmstrip();
+            }
+            Message::OpenPopoutWindow => return self.open_popout_window(),
+            Message::PopOutStream(track_id) => {
+                let tracks = self.active_video_tracks();
+                if tracks.len() > 1 {
+                    self.video_stage.spotlight(track_id, &tracks);
+                }
+                return self.open_popout_window();
+            }
+            Message::ClosePopoutWindow => return self.close_popout_window(),
+            Message::FocusPopoutWindow => {
+                if let Some(id) = self.popout_window {
+                    return window::gain_focus(id);
+                }
+            }
+            Message::TogglePopoutOnTop => {
+                if let Some(id) = self.popout_window {
+                    self.popout_on_top = !self.popout_on_top;
+                    let level = if self.popout_on_top {
+                        window::Level::AlwaysOnTop
+                    } else {
+                        window::Level::Normal
+                    };
+                    return window::set_level(id, level);
+                }
+            }
             Message::ToggleStreamFullscreen(track_id) => {
-                if self.fullscreen_stream == Some(track_id) {
+                if self.fullscreen.is_some_and(|fs| fs.track_id == track_id) {
                     return self.exit_stream_fullscreen();
                 }
-                if self.is_watching(track_id) {
+                if self.find_video_slot(track_id).is_some() {
+                    let target_window = self.popout_window.unwrap_or(self.main_window);
                     tracing::debug!(track_id, "stream entered fullscreen");
-                    let was_fullscreen = self.fullscreen_stream.replace(track_id).is_some();
-                    if !was_fullscreen {
-                        return window::oldest()
-                            .and_then(|id| window::set_mode(id, window::Mode::Fullscreen));
+                    let prev = self.fullscreen.replace(FullscreenState {
+                        track_id,
+                        window: target_window,
+                    });
+                    match prev {
+                        Some(old) if old.window == target_window => {}
+                        Some(old) => {
+                            return Task::batch([
+                                window::set_mode(old.window, window::Mode::Windowed),
+                                window::set_mode(target_window, window::Mode::Fullscreen),
+                            ]);
+                        }
+                        None => {
+                            return window::set_mode(target_window, window::Mode::Fullscreen);
+                        }
                     }
                 }
             }
@@ -945,6 +1193,7 @@ impl EntmootApp {
                 self.telemetry = VoiceTelemetrySnapshot::default();
                 self.video_telemetry = VideoTelemetrySnapshot::default();
                 self.rates.clear();
+                self.video_stage.reset();
                 if let Some(msg) = reason {
                     self.error_banner = Some(msg);
                 }
@@ -995,6 +1244,7 @@ impl EntmootApp {
                 self.telemetry = VoiceTelemetrySnapshot::default();
                 self.video_telemetry = VideoTelemetrySnapshot::default();
                 self.rates.clear();
+                self.video_stage.reset();
             }
             ClientUpdate::VoiceParticipantsUpdated(participants) => {
                 if let Some(conn) = self.connected.as_mut() {
@@ -1037,6 +1287,7 @@ impl EntmootApp {
                 self.telemetry = VoiceTelemetrySnapshot::default();
                 self.video_telemetry = VideoTelemetrySnapshot::default();
                 self.rates.clear();
+                self.video_stage.reset();
                 if let Some((channel_id, last_read_message_id)) = mark_read {
                     self.send_cmd(ClientCommand::MarkRead {
                         channel_id,
@@ -1309,31 +1560,32 @@ mod tests {
     #[test]
     fn fullscreen_toggles_and_ends_with_the_stream() {
         let mut app = connected_app();
+        let main = app.main_window;
         let _ = app.update(Message::ToggleStreamFullscreen(7));
         assert_eq!(
-            app.fullscreen_stream, None,
-            "only a watched stream goes fullscreen"
+            app.fullscreen, None,
+            "only an active video stream goes fullscreen"
         );
 
         let _ = app.update(watching(7));
         let _ = app.update(Message::ToggleStreamFullscreen(7));
-        assert_eq!(app.fullscreen_stream, Some(7));
-        assert!(app.view_fullscreen_stream().is_some());
-        let _ = app.update(Message::ToggleStreamFullscreen(7));
         assert_eq!(
-            app.fullscreen_stream, None,
-            "toggling again leaves fullscreen"
+            app.fullscreen,
+            Some(FullscreenState {
+                track_id: 7,
+                window: main
+            })
         );
+        assert!(app.view_fullscreen_stream(main).is_some());
+        let _ = app.update(Message::ToggleStreamFullscreen(7));
+        assert_eq!(app.fullscreen, None, "toggling again leaves fullscreen");
 
         let _ = app.update(Message::ToggleStreamFullscreen(7));
         let _ = app.update(core_update(ClientUpdate::VideoStreamUnwatched {
             track_id: 7,
         }));
-        assert_eq!(
-            app.fullscreen_stream, None,
-            "the stream ending leaves fullscreen"
-        );
-        assert!(app.view_fullscreen_stream().is_none());
+        assert_eq!(app.fullscreen, None, "the stream ending leaves fullscreen");
+        assert!(app.view_fullscreen_stream(main).is_none());
     }
 
     #[test]
@@ -1351,6 +1603,122 @@ mod tests {
             text: None,
             repeat: false,
         }));
-        assert_eq!(app.fullscreen_stream, None);
+        assert_eq!(app.fullscreen, None);
+    }
+
+    #[test]
+    fn popout_opens_docks_and_closes_when_streams_end() {
+        let mut app = connected_app();
+        // Cannot open popout when no video tiles exist.
+        let _ = app.update(Message::OpenPopoutWindow);
+        assert_eq!(app.popout_window, None);
+
+        let _ = app.update(watching(7));
+        let _ = app.update(watching(8));
+        let _ = app.update(Message::OpenPopoutWindow);
+        let popout = app.popout_window.expect("popout window should open");
+        assert_ne!(popout, app.main_window);
+
+        // Pin always-on-top toggles cleanly.
+        let _ = app.update(Message::TogglePopoutOnTop);
+        assert!(app.popout_on_top);
+
+        // Docking closes the popout and clears always-on-top.
+        let _ = app.update(Message::ClosePopoutWindow);
+        assert_eq!(app.popout_window, None);
+        assert!(!app.popout_on_top);
+
+        // Re-opening and ending all streams auto-closes the popout.
+        let _ = app.update(Message::OpenPopoutWindow);
+        assert!(app.popout_window.is_some());
+        let _ = app.update(core_update(ClientUpdate::VideoStreamUnwatched {
+            track_id: 7,
+        }));
+        assert!(
+            app.popout_window.is_some(),
+            "popout stays open while another stream remains"
+        );
+        let _ = app.update(core_update(ClientUpdate::VideoStreamUnwatched {
+            track_id: 8,
+        }));
+        assert_eq!(
+            app.popout_window, None,
+            "popout auto-closes when the last stream ends"
+        );
+    }
+
+    #[test]
+    fn popout_fullscreen_targets_popout_window_and_clears_on_close() {
+        let mut app = connected_app();
+        let _ = app.update(watching(11));
+        let _ = app.update(watching(12));
+        let _ = app.update(Message::PopOutStream(12));
+
+        let popout = app.popout_window.expect("popout should open");
+        assert_eq!(app.video_stage.layout, VideoLayout::Spotlight);
+        assert_eq!(app.video_stage.spotlight_track, Some(12));
+
+        let _ = app.update(Message::ToggleStreamFullscreen(12));
+        assert_eq!(
+            app.fullscreen,
+            Some(FullscreenState {
+                track_id: 12,
+                window: popout
+            })
+        );
+        assert!(app.view_fullscreen_stream(popout).is_some());
+        assert!(app.view_fullscreen_stream(app.main_window).is_none());
+
+        // Closing the popout via OS close button clears both popout and its fullscreen state.
+        let _ = app.update(Message::WindowClosed(popout));
+        assert_eq!(app.popout_window, None);
+        assert_eq!(app.fullscreen, None);
+    }
+
+    #[test]
+    fn leaving_voice_resets_video_stage_and_closes_popout() {
+        let mut app = connected_app();
+        let _ = app.update(watching(1));
+        let _ = app.update(watching(2));
+        let _ = app.update(Message::SpotlightStream(2));
+        let _ = app.update(Message::ToggleFilmstrip);
+        let _ = app.update(Message::OpenPopoutWindow);
+
+        let _ = app.update(core_update(ClientUpdate::VoiceLeft));
+        assert_eq!(app.popout_window, None);
+        assert_eq!(app.video_stage, VideoStageState::default());
+        assert_eq!(app.fullscreen, None);
+    }
+
+    #[test]
+    fn views_and_titles_render_for_grid_spotlight_popout_and_fullscreen() {
+        let mut app = connected_app();
+        let _ = app.update(watching(1));
+        let _ = app.update(watching(2));
+        let _ = app.update(watching(3));
+
+        // Main window renders in Grid and Spotlight + Filmstrip modes.
+        let _ = app.view(app.main_window);
+        let _ = app.update(Message::SetVideoLayout(VideoLayout::Spotlight));
+        assert_eq!(app.video_stage.spotlight_track, Some(1));
+        let _ = app.view(app.main_window);
+        let _ = app.update(Message::SpotlightStream(3));
+        assert_eq!(app.video_stage.spotlight_track, Some(3));
+        let _ = app.update(Message::ToggleFilmstrip);
+        let _ = app.view(app.main_window);
+
+        // Popout window renders in Spotlight, Grid, and Fullscreen modes with a distinct title.
+        let _ = app.update(Message::OpenPopoutWindow);
+        let popout = app.popout_window.expect("popout should open");
+        assert!(app.title(popout).contains("Entmoot"));
+        assert_ne!(app.title(popout), app.title(app.main_window));
+        let _ = app.view(app.main_window);
+        let _ = app.view(popout);
+
+        let _ = app.update(Message::SetVideoLayout(VideoLayout::Grid));
+        let _ = app.view(popout);
+
+        let _ = app.update(Message::ToggleStreamFullscreen(2));
+        let _ = app.view(popout);
     }
 }

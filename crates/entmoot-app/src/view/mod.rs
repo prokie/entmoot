@@ -3,20 +3,24 @@
 
 mod chat;
 mod settings;
+mod video;
 mod voice;
 
 use entmoot_proto::wire::{ChannelKind, VoiceParticipant};
 use iced::widget::{
     Column, Row, Space, button, column, container, progress_bar, row, scrollable, text, text_input,
 };
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Length, window};
 
 use crate::{ActiveStage, EntmootApp, Message, theme};
 
 impl EntmootApp {
-    pub(super) fn view(&self) -> Element<'_, Message> {
-        if let Some(fullscreen) = self.view_fullscreen_stream() {
+    pub(super) fn view(&self, window_id: window::Id) -> Element<'_, Message> {
+        if let Some(fullscreen) = self.view_fullscreen_stream(window_id) {
             return fullscreen;
+        }
+        if self.popout_window == Some(window_id) {
+            return self.view_popout_window();
         }
         let rail = self.view_server_rail();
         let sidebar = self.view_sidebar();

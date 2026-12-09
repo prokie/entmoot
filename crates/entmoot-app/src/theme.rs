@@ -273,7 +273,6 @@ pub fn subtle_action_button(_theme: &Theme, status: button::Status) -> button::S
     }
 }
 
-/// Black backdrop behind a video tile, visible in the letterbox bars.
 /// Translucent bar over a fullscreen stream, readable on any video.
 pub fn fullscreen_bar_style(_theme: &Theme) -> container::Style {
     container::Style {
@@ -289,9 +288,59 @@ pub fn fullscreen_bar_style(_theme: &Theme) -> container::Style {
     }
 }
 
+/// Compact translucent pill over a video tile (for stats or labels in grid/filmstrip).
+pub fn video_overlay_pill_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color {
+            a: 0.72,
+            ..BG_VOICE_BAR
+        })),
+        border: Border {
+            radius: 6.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Black backdrop behind a fullscreen video tile, visible in the letterbox bars.
 pub fn video_tile_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(Color::BLACK)),
+        ..container::Style::default()
+    }
+}
+
+/// Framed black video tile card for Grid, Spotlight, and Filmstrip, with a green speaking border.
+pub fn video_tile_frame_style(speaking: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(Color::BLACK)),
+        border: Border {
+            color: if speaking {
+                SPEAKING_GREEN
+            } else {
+                BORDER_SUBTLE
+            },
+            width: if speaking { 2.0 } else { 1.0 },
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Filmstrip thumbnail container with dark card chrome and speaking highlight.
+pub fn filmstrip_tile_style(speaking: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(BG_CARD)),
+        border: Border {
+            color: if speaking {
+                SPEAKING_GREEN
+            } else {
+                BORDER_SUBTLE
+            },
+            width: if speaking { 2.0 } else { 1.0 },
+            radius: 8.0.into(),
+        },
         ..container::Style::default()
     }
 }
