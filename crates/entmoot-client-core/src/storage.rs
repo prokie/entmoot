@@ -172,6 +172,27 @@ impl ClientProfileStore {
         }
     }
 
+    /// Opens the named profile `name` inside the standard OS profile directories
+    /// (`~/.config/entmoot/profiles/<name>` & `~/.local/share/entmoot/profiles/<name>` on Linux),
+    /// so several identities can run side by side, e.g. for local testing, and survive reboots.
+    ///
+    /// Returns `None` if `name` is empty or has characters other than ASCII letters, digits, `-`
+    /// and `_`.
+    pub fn open_named(name: &str) -> Option<Self> {
+        let valid = !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !valid {
+            return None;
+        }
+        let base = Self::open_default();
+        Some(Self {
+            config_dir: base.config_dir.join("profiles").join(name),
+            data_dir: base.data_dir.join("profiles").join(name),
+        })
+    }
+
     /// Creates a store rooted at explicit directories (used for testing and portable installs).
     pub fn open_at(config_dir: PathBuf, data_dir: PathBuf) -> Self {
         Self {
@@ -224,6 +245,26 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn named_profiles_live_next_to_the_default_one() {
+        let default = ClientProfileStore::open_default();
+        let bob = ClientProfileStore::open_named("bob-2").unwrap();
+        assert_eq!(
+            bob.identity_path(),
+            default.data_dir.join("profiles/bob-2/identity.pem")
+        );
+        assert_eq!(
+            bob.config_path(),
+            default.config_dir.join("profiles/bob-2/config.toml")
+        );
+        for bad in ["", "..", "a/b", "a\\b", "bob bob"] {
+            assert!(
+                ClientProfileStore::open_named(bad).is_none(),
+                "{bad:?} must be refused"
+            );
+        }
+    }
 
     #[test]
     fn config_roundtrip_and_server_upsert() {

@@ -589,6 +589,11 @@ pub async fn run_client_actor(
         "{:02x}{:02x}{:02x}{:02x}…{:02x}{:02x}",
         pk[0], pk[1], pk[2], pk[3], pk[30], pk[31]
     );
+    info!(
+        identity = %store.identity_path().display(),
+        public_key = %public_key_short,
+        "client profile loaded"
+    );
     update_tx
         .emit(ClientUpdate::ProfileLoaded {
             config: config.clone(),

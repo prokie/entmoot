@@ -75,6 +75,13 @@ Client:
 cargo run --release -p entmoot-app
 ```
 
+To test with several users on one machine, give each instance its own named profile. Each has its own identity, settings and saved servers, and keeps them across reboots:
+
+```sh
+ENTMOOT_PROFILE=alice cargo run -p entmoot-app
+ENTMOOT_PROFILE=bob cargo run -p entmoot-app
+```
+
 ## Release
 
 Bump `version` in the root `Cargo.toml`, commit, then tag and push:

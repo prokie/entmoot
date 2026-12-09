@@ -3,7 +3,9 @@
 //! All networking, Ed25519 identity management, profile persistence, global Push-to-Talk,
 //! and 48 kHz Opus voice I/O live in `entmoot-client-core`; this binary is a thin reactive view.
 //!
-//! Set `ENTMOOT_PROFILE_DIR=/tmp/alice` to launch isolated instances side by side for testing.
+//! Set `ENTMOOT_PROFILE=alice` to run instances with separate identities side by side for
+//! testing; each named profile is kept next to the default one, so it survives reboots.
+//! `ENTMOOT_PROFILE_DIR=<dir>` puts a profile at an explicit path instead.
 
 // Release builds on Windows open no console window; logs go to the profile's log file instead.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
@@ -1491,14 +1493,20 @@ impl EntmootApp {
     }
 }
 
-/// The profile in `ENTMOOT_PROFILE_DIR` if set, otherwise the OS-standard one.
+/// The profile at `ENTMOOT_PROFILE_DIR`, else the named profile `ENTMOOT_PROFILE`, else the
+/// OS-standard one.
+///
+/// # Panics
+/// If `ENTMOOT_PROFILE` isn't a valid name, rather than silently using another identity.
 fn profile_store() -> ClientProfileStore {
-    match std::env::var_os("ENTMOOT_PROFILE_DIR") {
-        Some(dir) => {
-            let p = PathBuf::from(dir);
-            ClientProfileStore::open_at(p.join("config"), p.join("data"))
-        }
-        None => ClientProfileStore::open_default(),
+    if let Some(dir) = std::env::var_os("ENTMOOT_PROFILE_DIR") {
+        let p = PathBuf::from(dir);
+        return ClientProfileStore::open_at(p.join("config"), p.join("data"));
+    }
+    match std::env::var("ENTMOOT_PROFILE") {
+        Ok(name) => ClientProfileStore::open_named(&name)
+            .expect("ENTMOOT_PROFILE may only contain letters, digits, '-' and '_'"),
+        Err(_) => ClientProfileStore::open_default(),
     }
 }
 
