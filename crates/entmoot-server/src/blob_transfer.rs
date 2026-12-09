@@ -152,7 +152,7 @@ async fn receive_upload(
         })
     };
 
-    if let Some(size) = state.blobs.size_of(&hash).await.map_err(internal)? {
+    if let Some(size) = state.blobs.claim(&hash).await.map_err(internal)? {
         debug!(%user_id, %hash, size, "upload skipped; blob already stored");
         // Blobs stored before images were inspected get their thumbnail now.
         inspect_upload(&state.blobs, &state.db, &hash).await;

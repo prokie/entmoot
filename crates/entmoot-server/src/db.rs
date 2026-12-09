@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
@@ -674,7 +674,8 @@ impl Database {
             .ok_or(ChatDbError::NotFound("message does not exist"))
     }
 
-    /// Soft-deletes a message (permitted for the author, Admins, and Owner), returning its channel ID.
+    /// Soft-deletes a message and removes its attachments (permitted for the author, Admins, and
+    /// Owner), returning its channel ID.
     pub async fn delete_message(
         &self,
         message_id: &str,
@@ -699,12 +700,19 @@ impl Database {
             ));
         }
 
+        // The message's files go with it; the blob sweeper deletes those nothing else attaches.
         let now_ms = unix_now_ms();
+        let mut tx = self.pool.begin().await?;
         sqlx::query("UPDATE messages SET deleted_at_ms = ?1 WHERE id = ?2")
             .bind(now_ms)
             .bind(message_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        sqlx::query("DELETE FROM attachments WHERE message_id = ?1")
+            .bind(message_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
 
         Ok(channel_id)
     }
@@ -830,6 +838,44 @@ impl Database {
                 thumb_hash: r.get("thumb_hash"),
             }
         }))
+    }
+
+    /// Hashes of every blob that a message attaches (files and their thumbnails) or that is a
+    /// user's avatar.
+    pub async fn referenced_blob_hashes(&self) -> Result<HashSet<String>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT blob_hash AS hash FROM attachments \
+             UNION SELECT thumb_hash FROM attachments WHERE thumb_hash IS NOT NULL \
+             UNION SELECT avatar_blob_hash FROM users WHERE avatar_blob_hash IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(|r| r.get("hash")).collect())
+    }
+
+    /// `(image blob, thumbnail blob)` for every recorded image that has a thumbnail.
+    pub async fn image_thumbnails(&self) -> Result<Vec<(String, String)>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT blob_hash, thumb_hash FROM blob_images WHERE thumb_hash IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get("blob_hash"), r.get("thumb_hash")))
+            .collect())
+    }
+
+    /// Removes what is recorded about the image blobs `blob_hashes`, before they are deleted.
+    pub async fn forget_blob_images(&self, blob_hashes: &[String]) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        for hash in blob_hashes {
+            sqlx::query("DELETE FROM blob_images WHERE blob_hash = ?1")
+                .bind(hash)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await
     }
 
     /// Records what the image blob `blob_hash` is; a record made meanwhile is kept.

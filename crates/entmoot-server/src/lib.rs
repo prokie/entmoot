@@ -1,4 +1,5 @@
 pub mod attachments;
+pub mod blob_gc;
 mod blob_transfer;
 pub mod blobs;
 pub mod channels;
@@ -22,6 +23,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+use crate::blob_gc::{SweepReport, spawn_blob_sweeper, sweep_unreferenced_blobs};
 use crate::blobs::BlobStore;
 use crate::channels::ChannelDirectory;
 use crate::config::ServerConfig;
@@ -34,10 +36,12 @@ pub struct RunningServer {
     fingerprint: CertFingerprint,
     bootstrap_invite_uri: Option<InviteUri>,
     db: Database,
+    state: Arc<ServerState>,
     endpoint: quinn::Endpoint,
     shutdown_tx: watch::Sender<bool>,
     accept_task: JoinHandle<()>,
     active_speaker_task: JoinHandle<()>,
+    blob_sweeper: JoinHandle<()>,
 }
 
 impl RunningServer {
@@ -57,6 +61,12 @@ impl RunningServer {
         &self.db
     }
 
+    /// Deletes the blobs nothing uses that were last stored or claimed more than `grace` ago,
+    /// as the server does by itself every [`blob_gc::SWEEP_INTERVAL`].
+    pub async fn sweep_unreferenced_blobs(&self, grace: Duration) -> anyhow::Result<SweepReport> {
+        sweep_unreferenced_blobs(&self.state.blobs, &self.state.db, grace).await
+    }
+
     /// Closes every connection and stops accepting new ones.
     pub async fn shutdown(self) {
         info!("entmoot-server shutting down");
@@ -64,6 +74,7 @@ impl RunningServer {
         self.endpoint.close(0u32.into(), b"server shutdown");
         let _ = self.accept_task.await;
         self.active_speaker_task.abort();
+        self.blob_sweeper.abort();
     }
 }
 
@@ -129,8 +140,11 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         public_port: local_addr.port(),
     });
 
+    let blob_sweeper = spawn_blob_sweeper(Arc::clone(&state));
+
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let accept_endpoint = endpoint.clone();
+    let accept_state = Arc::clone(&state);
 
     let accept_task = tokio::spawn(async move {
         loop {
@@ -142,7 +156,7 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
                     let Some(incoming) = incoming else {
                         break;
                     };
-                    let state = Arc::clone(&state);
+                    let state = Arc::clone(&accept_state);
                     tokio::spawn(async move {
                         match incoming.await {
                             Ok(conn) => handle_connection(conn, state).await,
@@ -159,10 +173,12 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         fingerprint,
         bootstrap_invite_uri,
         db,
+        state,
         endpoint,
         shutdown_tx,
         accept_task,
         active_speaker_task,
+        blob_sweeper,
     })
 }
 

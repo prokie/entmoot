@@ -2,14 +2,18 @@
 //! per-file size limit and a disk quota over all of them.
 //!
 //! The files themselves are the record of what is stored; [`BlobStore::open`] sums their sizes.
+//! A blob's modification time is when it was last stored or claimed (an upload of a blob already
+//! stored), which is how the sweeper in [`crate::blob_gc`] tells abandoned uploads from new ones.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use entmoot_proto::blob::BlobHash;
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tracing::{info, warn};
 
 /// Name of the directory, inside the blob store, that uploads are written to before they are
@@ -91,7 +95,19 @@ pub struct BlobStore {
     /// Held while checking whether a blob exists and moving a new one into place, so two
     /// uploads of the same blob are counted once.
     commits: tokio::sync::Mutex<()>,
+    /// Read-locked by whatever relies on a blob staying stored for a moment (claims, commits,
+    /// attaching to a message); write-locked by the sweeper while it deletes blobs.
+    sweep: RwLock<()>,
     next_temp_id: AtomicU64,
+}
+
+/// Keeps the sweeper from deleting blobs while held; see [`BlobStore::pin`].
+pub type BlobPin<'a> = RwLockReadGuard<'a, ()>;
+
+/// Lets its holder delete blobs; see [`BlobStore::lock_for_sweep`].
+#[derive(Debug)]
+pub struct SweepLock<'a> {
+    _guard: RwLockWriteGuard<'a, ()>,
 }
 
 impl BlobStore {
@@ -129,6 +145,7 @@ impl BlobStore {
                 reserved: 0,
             })),
             commits: tokio::sync::Mutex::new(()),
+            sweep: RwLock::new(()),
             next_temp_id: AtomicU64::new(0),
         })
     }
@@ -155,6 +172,71 @@ impl BlobStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The size of the stored blob `hash`, or `None` if it is not stored. A stored blob counts
+    /// as just uploaded, so the sweeper leaves it alone while the client attaches it.
+    pub async fn claim(&self, hash: &BlobHash) -> io::Result<Option<u64>> {
+        let _pin = self.pin().await;
+        let path = self.path(hash);
+        tokio::task::spawn_blocking(move || touch(&path))
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    /// Keeps the sweeper from deleting any blob until the returned guard is dropped. Hold it
+    /// from checking that a blob exists until a reference to it is saved.
+    pub async fn pin(&self) -> BlobPin<'_> {
+        self.sweep.read().await
+    }
+
+    /// Waits until no one holds a [`BlobPin`], then keeps new ones from being taken until the
+    /// returned lock is dropped.
+    pub async fn lock_for_sweep(&self) -> SweepLock<'_> {
+        SweepLock {
+            _guard: self.sweep.write().await,
+        }
+    }
+
+    /// Every stored blob last stored or claimed at or before `cutoff`.
+    pub async fn unused_since(&self, cutoff: SystemTime) -> io::Result<Vec<BlobHash>> {
+        let dir = self.dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut unused = Vec::new();
+            for_each_blob(&dir, |hash, meta| {
+                if meta.modified()? <= cutoff {
+                    unused.push(hash);
+                }
+                Ok(())
+            })?;
+            Ok(unused)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    /// When the blob `hash` was last stored or claimed, or `None` if it is not stored.
+    pub async fn last_used(&self, hash: &BlobHash) -> io::Result<Option<SystemTime>> {
+        match tokio::fs::metadata(self.path(hash)).await {
+            Ok(meta) => meta.modified().map(Some),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Deletes the blob `hash` and frees its quota space. Returns its size, or `None` if it was
+    /// not stored.
+    pub async fn remove(&self, _lock: &SweepLock<'_>, hash: &BlobHash) -> io::Result<Option<u64>> {
+        let path = self.path(hash);
+        let size = match tokio::fs::metadata(&path).await {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        tokio::fs::remove_file(&path).await?;
+        let mut usage = lock(&self.usage);
+        usage.stored = usage.stored.saturating_sub(size);
+        Ok(Some(size))
     }
 
     /// Holds quota space for an upload of `size` bytes.
@@ -190,7 +272,7 @@ impl BlobStore {
     /// hash. Returns `Ok(None)` if the size limit or quota leaves no room for it.
     pub async fn store_bytes(&self, data: &[u8]) -> io::Result<Option<BlobHash>> {
         let hash = BlobHash::from_bytes(*blake3::hash(data).as_bytes());
-        if self.size_of(&hash).await?.is_some() {
+        if self.claim(&hash).await?.is_some() {
             return Ok(Some(hash));
         }
         let Ok(reservation) = self.reserve(data.len() as u64) else {
@@ -207,16 +289,23 @@ impl BlobStore {
 
     /// Moves a verified upload from `temp` into place as blob `hash` and counts its reserved
     /// space as stored. Returns `true` if the blob was already stored, in which case `temp` is
-    /// deleted and the reservation released.
+    /// deleted, the reservation released and the stored blob claimed.
     pub async fn commit(
         &self,
         reservation: Reservation,
         hash: &BlobHash,
         temp: &Path,
     ) -> io::Result<bool> {
+        let _pin = self.pin().await;
         let _commit = self.commits.lock().await;
         let dest = self.path(hash);
-        if tokio::fs::try_exists(&dest).await? {
+        let claimed = {
+            let dest = dest.clone();
+            tokio::task::spawn_blocking(move || touch(&dest))
+                .await
+                .map_err(io::Error::other)??
+        };
+        if claimed.is_some() {
             let _ = tokio::fs::remove_file(temp).await;
             return Ok(true);
         }
@@ -229,9 +318,23 @@ impl BlobStore {
     }
 }
 
-/// Counts the blobs in `dir` (`<xx>/<hash>` files) and adds up their sizes.
-fn scan_blobs(dir: &Path) -> io::Result<(u64, u64)> {
-    let (mut count, mut bytes) = (0, 0);
+/// Sets the modification time of the file at `path` to now and returns its size, or `None` if
+/// there is no such file.
+fn touch(path: &Path) -> io::Result<Option<u64>> {
+    let file = match fs::OpenOptions::new().write(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    file.set_modified(SystemTime::now())?;
+    Ok(Some(file.metadata()?.len()))
+}
+
+/// Calls `f` with every blob in `dir` (`<xx>/<hash>` files) and its metadata.
+fn for_each_blob(
+    dir: &Path,
+    mut f: impl FnMut(BlobHash, fs::Metadata) -> io::Result<()>,
+) -> io::Result<()> {
     for shard in fs::read_dir(dir)? {
         let shard = shard?;
         if !shard.file_type()?.is_dir() || shard.file_name() == TEMP_DIR_NAME {
@@ -239,22 +342,37 @@ fn scan_blobs(dir: &Path) -> io::Result<(u64, u64)> {
         }
         for entry in fs::read_dir(shard.path())? {
             let entry = entry?;
-            let is_blob = entry
+            let Some(hash) = entry
                 .file_name()
                 .to_str()
-                .is_some_and(|name| BlobHash::parse(name).is_ok());
+                .and_then(|name| BlobHash::parse(name).ok())
+            else {
+                continue;
+            };
             let meta = entry.metadata()?;
-            if is_blob && meta.is_file() {
-                count += 1;
-                bytes += meta.len();
+            if meta.is_file() {
+                f(hash, meta)?;
             }
         }
     }
+    Ok(())
+}
+
+/// Counts the blobs in `dir` and adds up their sizes.
+fn scan_blobs(dir: &Path) -> io::Result<(u64, u64)> {
+    let (mut count, mut bytes) = (0, 0);
+    for_each_blob(dir, |_, meta| {
+        count += 1;
+        bytes += meta.len();
+        Ok(())
+    })?;
     Ok((count, bytes))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     const LIMITS: BlobLimits = BlobLimits {
@@ -329,6 +447,58 @@ mod tests {
         // Only 90 of the 150 quota bytes are left.
         assert_eq!(store.store_bytes(&[2; 100]).await.unwrap(), None);
         assert_eq!(store.stored_bytes(), 60);
+    }
+
+    /// Makes the blob `hash` look last used `age` ago.
+    fn age(store: &BlobStore, hash: &BlobHash, age: Duration) {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(store.path(hash))
+            .unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    #[tokio::test]
+    async fn claims_and_duplicate_uploads_renew_old_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(dir.path(), LIMITS).unwrap();
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        let a = store.store_bytes(b"first").await.unwrap().unwrap();
+        let b = store.store_bytes(b"second").await.unwrap().unwrap();
+        assert!(store.unused_since(hour_ago).await.unwrap().is_empty());
+
+        let day = Duration::from_secs(24 * 3600);
+        age(&store, &a, day);
+        age(&store, &b, day);
+        let mut unused = store.unused_since(hour_ago).await.unwrap();
+        unused.sort();
+        let mut both = vec![a, b];
+        both.sort();
+        assert_eq!(unused, both);
+
+        assert_eq!(store.claim(&a).await.unwrap(), Some(5));
+        let reservation = store.reserve(6).unwrap();
+        let temp = write_temp(&store, b"second").await;
+        assert!(store.commit(reservation, &b, &temp).await.unwrap());
+        assert!(store.unused_since(hour_ago).await.unwrap().is_empty());
+        assert_eq!(store.claim(&hash_of(b"never stored")).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn removing_a_blob_frees_its_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(dir.path(), LIMITS).unwrap();
+        let hash = store.store_bytes(&[3; 100]).await.unwrap().unwrap();
+        assert!(store.reserve(60).is_err());
+
+        let lock = store.lock_for_sweep().await;
+        assert_eq!(store.remove(&lock, &hash).await.unwrap(), Some(100));
+        assert_eq!(store.remove(&lock, &hash).await.unwrap(), None);
+        drop(lock);
+        assert_eq!(store.stored_bytes(), 0);
+        assert_eq!(store.size_of(&hash).await.unwrap(), None);
+        assert_eq!(store.last_used(&hash).await.unwrap(), None);
+        assert!(store.reserve(100).is_ok());
     }
 
     #[tokio::test]

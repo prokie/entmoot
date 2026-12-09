@@ -852,6 +852,12 @@ async fn control_loop(
             }
 
             Some(client_envelope::Payload::SendMessage(req)) => {
+                // Keeps the attached blobs from being swept before the message refers to them.
+                let pin = if req.attachments.is_empty() {
+                    None
+                } else {
+                    Some(state.blobs.pin().await)
+                };
                 let created =
                     match resolve_attachments(&state.blobs, &state.db, &req.attachments).await {
                         Ok(attachments) => {
@@ -868,6 +874,7 @@ async fn control_loop(
                         }
                         Err(e) => Err(e),
                     };
+                drop(pin);
                 match created {
                     Ok(msg) => {
                         let _ = state.chat_tx.send(ChatEvent {

@@ -2,7 +2,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use entmoot_client_core::blobs::upload_file;
-use entmoot_client_core::{ClientError, ClientIdentity, ClientSession, ServerEvent};
+use entmoot_client_core::{
+    BlobTransport, BlobUploadOutcome, ClientError, ClientIdentity, ClientSession, ServerEvent,
+};
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::InviteUri;
 use entmoot_proto::wire::{
@@ -199,6 +201,139 @@ async fn uploaded_files_attach_to_messages_with_image_thumbnails() {
     assert_eq!(rejection_code(result), "INVALID_ARGUMENT");
 
     bob.close().await;
+    alice.close().await;
+    server.shutdown().await;
+}
+
+/// Whether the server still stores blob `hash`.
+async fn is_stored(blobs: &BlobTransport, hash: BlobHash) -> bool {
+    match blobs.download(hash, &mut Vec::new(), |_| {}).await {
+        Ok(_) => true,
+        Err(ClientError::ServerRejected { code, .. }) if code == "NOT_FOUND" => false,
+        Err(e) => panic!("download failed: {e:?}"),
+    }
+}
+
+#[tokio::test]
+async fn blobs_nothing_uses_are_deleted_after_a_grace_period() {
+    let dir = tempdir().unwrap();
+    let cfg = ServerConfig {
+        server_name: "Sweeping".to_string(),
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        public_host: "127.0.0.1".to_string(),
+        data_dir: dir.path().join("server"),
+        ..ServerConfig::default()
+    };
+    let server = entmoot_server::start(cfg).await.unwrap();
+    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
+    let mut alice = ClientSession::connect(
+        &owner_uri,
+        &ClientIdentity::generate(),
+        "Alice",
+        ClientCapabilities::default(),
+    )
+    .await
+    .unwrap();
+    let general = alice
+        .initial_channels()
+        .iter()
+        .find(|c| c.kind == ChannelKind::ChannelText as i32)
+        .unwrap()
+        .id
+        .clone();
+    let scratch = alice
+        .create_channel("scratch", ChannelKind::ChannelText, 0)
+        .await
+        .unwrap()
+        .id;
+
+    let file = |name: &str, contents: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    };
+    let photo = dir.path().join("photo.png");
+    ImageBuffer::from_fn(800, 600, |x, y| Rgb([(x / 4) as u8, (y / 3) as u8, 64]))
+        .save_with_format(&photo, ImageFormat::Png)
+        .unwrap();
+    let blobs = alice.blob_transport();
+    let upload = async |path: std::path::PathBuf| upload_file(&blobs, &path, |_| {}).await.unwrap();
+    let kept = upload(file("kept.txt", "still attached")).await;
+    let shared = upload(file("shared.txt", "attached twice")).await;
+    let abandoned = upload(file("abandoned.txt", "never sent")).await;
+    let in_scratch = upload(file("scratch.txt", "in a deleted channel")).await;
+    let photo = upload(photo).await;
+
+    alice
+        .send_message_with_attachments(
+            &general,
+            "",
+            None,
+            vec![
+                attach(kept.hash, "kept.txt"),
+                attach(shared.hash, "shared.txt"),
+            ],
+        )
+        .await
+        .unwrap();
+    let deleted = alice
+        .send_message_with_attachments(
+            &general,
+            "",
+            None,
+            vec![
+                attach(photo.hash, "photo.png"),
+                attach(shared.hash, "shared.txt"),
+            ],
+        )
+        .await
+        .unwrap();
+    let thumb = BlobHash::parse(deleted.attachments[0].thumb_hash.as_ref().unwrap()).unwrap();
+    alice.delete_message(&deleted.id).await.unwrap();
+    alice
+        .send_message_with_attachments(&scratch, "", None, vec![attach(in_scratch.hash, "x")])
+        .await
+        .unwrap();
+    alice.delete_channel(&scratch).await.unwrap();
+
+    // Recent uploads are kept, attached or not.
+    let report = server
+        .sweep_unreferenced_blobs(Duration::from_secs(3600))
+        .await
+        .unwrap();
+    assert_eq!(report.deleted, 0);
+    assert!(is_stored(&blobs, abandoned.hash).await);
+
+    // Past the grace period, only blobs a message still attaches are kept. Deleting the photo
+    // frees its thumbnail too.
+    let report = server
+        .sweep_unreferenced_blobs(Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(report.deleted, 4);
+    for (hash, stored) in [
+        (kept.hash, true),
+        (shared.hash, true),
+        (abandoned.hash, false),
+        (in_scratch.hash, false),
+        (photo.hash, false),
+        (thumb, false),
+    ] {
+        assert_eq!(is_stored(&blobs, hash).await, stored, "{hash}");
+    }
+
+    // A deleted blob is uploaded again in full.
+    let again = upload(dir.path().join("abandoned.txt")).await;
+    assert_eq!(again.outcome, BlobUploadOutcome::Stored);
+    assert_eq!(
+        server
+            .sweep_unreferenced_blobs(Duration::from_secs(3600))
+            .await
+            .unwrap()
+            .deleted,
+        0
+    );
+
     alice.close().await;
     server.shutdown().await;
 }
