@@ -541,11 +541,30 @@ fn view_inline_image<'a>(
 ) -> Element<'a, Message> {
     let (width, height) = fit_within(width, height, INLINE_IMAGE_MAX.0, INLINE_IMAGE_MAX.1);
     let content: Element<'a, Message> = match conn.images.get(&thumb) {
-        Some(ImageSlot::Ready(handle)) => image(handle.clone())
-            .width(width)
-            .height(height)
-            .content_fit(ContentFit::Fill)
-            .into(),
+        Some(ImageSlot::Ready(loaded)) => {
+            let thumbnail = image(loaded.first().clone())
+                .width(width)
+                .height(height)
+                .content_fit(ContentFit::Fill);
+            if attachment.mime_type == "image/gif" {
+                // Thumbnails are still; the viewer plays the animation.
+                let badge = container(text("GIF").size(10).color(theme::TEXT_PRIMARY))
+                    .padding([1, 5])
+                    .style(theme::video_overlay_pill_style);
+                stack![
+                    thumbnail,
+                    container(badge)
+                        .width(width)
+                        .height(height)
+                        .align_x(Alignment::Start)
+                        .align_y(Alignment::End)
+                        .padding(6),
+                ]
+                .into()
+            } else {
+                thumbnail.into()
+            }
+        }
         slot => {
             let label = if matches!(slot, Some(ImageSlot::Failed)) {
                 "Image unavailable"

@@ -5,16 +5,21 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
-use std::io::{self, Cursor};
+use std::io::{self, BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use entmoot_proto::blob::BlobHash;
-use image::imageops::FilterType;
+use image::codecs::gif::GifDecoder;
+use image::codecs::webp::WebPDecoder;
+use image::imageops::{self, FilterType};
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
+use image::{
+    AnimationDecoder, Delay, DynamicImage, Frames, ImageDecoder, ImageFormat, ImageReader, Limits,
+    RgbaImage,
+};
 use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info, warn};
 
@@ -28,6 +33,13 @@ pub const MAX_DISPLAY_SIDE: u32 = 4096;
 const MAX_DECODE_SIDE: u32 = 16_384;
 /// Memory a decoder may allocate for one image.
 const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
+/// Decoded frames of one animation may take up this many bytes; later frames are dropped.
+const MAX_ANIMATION_BYTES: usize = 256 * 1024 * 1024;
+/// Frames meant to show for this long or less are shown for [`SHORT_FRAME_DELAY`], as browsers
+/// do: such delays are usually a mistake, and would make animations run far too fast.
+const MIN_FRAME_DELAY: Duration = Duration::from_millis(10);
+/// See [`MIN_FRAME_DELAY`].
+const SHORT_FRAME_DELAY: Duration = Duration::from_millis(100);
 /// The image cache is trimmed to this size when the client starts.
 pub const IMAGE_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 /// Shortest time between two progress reports of one transfer.
@@ -47,8 +59,18 @@ pub struct DecodedImage {
     pub width: u32,
     /// Height in pixels.
     pub height: u32,
+    /// One frame for a still image; an animation's frames in order, to be looped. Never
+    /// empty.
+    pub frames: Vec<ImageFrame>,
+}
+
+/// One frame of a [`DecodedImage`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImageFrame {
     /// `width * height` RGBA pixels, row by row.
     pub rgba: Bytes,
+    /// How long an animation shows it; zero for a still image.
+    pub delay: Duration,
 }
 
 impl fmt::Debug for DecodedImage {
@@ -56,6 +78,7 @@ impl fmt::Debug for DecodedImage {
         f.debug_struct("DecodedImage")
             .field("width", &self.width)
             .field("height", &self.height)
+            .field("frames", &self.frames.len())
             .finish_non_exhaustive()
     }
 }
@@ -176,7 +199,13 @@ impl Attachments {
         self.spawn(async move {
             let result = load_image(&blobs, &cache_dir, hash).await;
             match &result {
-                Ok(image) => debug!(%hash, image.width, image.height, "image loaded"),
+                Ok(image) => debug!(
+                    %hash,
+                    image.width,
+                    image.height,
+                    frames = image.frames.len(),
+                    "image loaded"
+                ),
                 Err(e) => warn!(%hash, error = %e, "failed to load an image"),
             }
             let result = result.map_err(|e| e.to_string());
@@ -349,14 +378,15 @@ pub async fn save_blob(
 }
 
 /// Decodes the image file at `path` the right way up, scaled down to fit
-/// [`MAX_DISPLAY_SIDE`]. Animated images show their first frame.
+/// [`MAX_DISPLAY_SIDE`]: every frame of an animated GIF or WebP, else the image itself.
 fn decode_for_display(path: &Path) -> Result<DecodedImage, ClientError> {
     let mut reader = ImageReader::open(path)?.with_guessed_format()?;
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_SIDE);
-    limits.max_image_height = Some(MAX_DECODE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
-    reader.limits(limits);
+    if let Some(format @ (ImageFormat::Gif | ImageFormat::WebP)) = reader.format()
+        && let Some(animation) = decode_animation(path, format)?
+    {
+        return Ok(animation);
+    }
+    reader.limits(decode_limits());
     let mut decoder = reader.into_decoder()?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut image = DynamicImage::from_decoder(decoder)?;
@@ -368,8 +398,110 @@ fn decode_for_display(path: &Path) -> Result<DecodedImage, ClientError> {
     Ok(DecodedImage {
         width: rgba.width(),
         height: rgba.height(),
-        rgba: Bytes::from(rgba.into_raw()),
+        frames: vec![ImageFrame {
+            rgba: Bytes::from(rgba.into_raw()),
+            delay: Duration::ZERO,
+        }],
     })
+}
+
+fn decode_limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits
+}
+
+/// The frames of the animated GIF or WebP at `path`, or `None` if it is a still image. Frames
+/// past [`MAX_ANIMATION_BYTES`] are dropped.
+fn decode_animation(path: &Path, format: ImageFormat) -> Result<Option<DecodedImage>, ClientError> {
+    let file = BufReader::new(fs::File::open(path)?);
+    let frames: Frames<'_> = match format {
+        ImageFormat::Gif => {
+            let mut decoder = GifDecoder::new(file)?;
+            decoder.set_limits(decode_limits())?;
+            decoder.into_frames()
+        }
+        ImageFormat::WebP => {
+            let mut decoder = WebPDecoder::new(file)?;
+            if !decoder.has_animation() {
+                return Ok(None);
+            }
+            decoder.set_limits(decode_limits())?;
+            decoder.into_frames()
+        }
+        _ => return Ok(None),
+    };
+
+    let mut decoded: Vec<ImageFrame> = Vec::new();
+    let mut size = None;
+    let mut total_bytes = 0;
+    for frame in frames {
+        // Like browsers, play a damaged or truncated animation up to where it breaks.
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(err) if !decoded.is_empty() => {
+                debug!(path = %path.display(), frames = decoded.len(), %err, "animation cut short by a bad frame");
+                break;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let delay = frame_delay(frame.delay());
+        let mut buffer = frame.into_buffer();
+        let (width, height) =
+            *size.get_or_insert_with(|| display_size(buffer.width(), buffer.height()));
+        if (buffer.width(), buffer.height()) != (width, height) {
+            buffer = imageops::resize(&buffer, width, height, FilterType::Triangle);
+        }
+        total_bytes += buffer.len();
+        if total_bytes > MAX_ANIMATION_BYTES && !decoded.is_empty() {
+            debug!(
+                path = %path.display(),
+                frames = decoded.len(),
+                "animation cut short to bound its memory"
+            );
+            break;
+        }
+        decoded.push(ImageFrame {
+            rgba: Bytes::from(buffer.into_raw()),
+            delay,
+        });
+    }
+    let Some((width, height)) = size else {
+        return Ok(None);
+    };
+    if decoded.len() == 1 {
+        decoded[0].delay = Duration::ZERO;
+    }
+    Ok(Some(DecodedImage {
+        width,
+        height,
+        frames: decoded,
+    }))
+}
+
+/// `width` × `height` scaled down to fit [`MAX_DISPLAY_SIDE`], keeping its shape.
+fn display_size(width: u32, height: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= MAX_DISPLAY_SIDE {
+        return (width, height);
+    }
+    let scale = |side: u32| {
+        ((u64::from(side) * u64::from(MAX_DISPLAY_SIDE)) / u64::from(longest)).max(1) as u32
+    };
+    (scale(width), scale(height))
+}
+
+/// How long to show an animation frame that asks for `delay`.
+fn frame_delay(delay: Delay) -> Duration {
+    let (numer, denom) = delay.numer_denom_ms();
+    let delay = Duration::from_secs_f64(f64::from(numer) / f64::from(denom.max(1)) / 1000.0);
+    if delay <= MIN_FRAME_DELAY {
+        SHORT_FRAME_DELAY
+    } else {
+        delay
+    }
 }
 
 /// Deletes the least recently used files in the image cache at `root` until it holds at most
@@ -429,7 +561,8 @@ mod tests {
             .unwrap();
         let image = decode_for_display(&path).unwrap();
         assert_eq!((image.width, image.height), (4096, 32));
-        assert_eq!(image.rgba.len(), 4096 * 32 * 4);
+        assert_eq!(image.frames.len(), 1);
+        assert_eq!(image.frames[0].rgba.len(), 4096 * 32 * 4);
 
         let small = dir.path().join("small.png");
         ImageBuffer::from_pixel(30, 20, Rgb([1u8, 2, 3]))
@@ -437,10 +570,91 @@ mod tests {
             .unwrap();
         let image = decode_for_display(&small).unwrap();
         assert_eq!((image.width, image.height), (30, 20));
-        assert_eq!(&image.rgba[..4], &[1, 2, 3, 255]);
+        assert_eq!(&image.frames[0].rgba[..4], &[1, 2, 3, 255]);
+        assert_eq!(image.frames[0].delay, Duration::ZERO);
 
         std::fs::write(dir.path().join("broken.png"), b"not an image").unwrap();
         assert!(decode_for_display(&dir.path().join("broken.png")).is_err());
+    }
+
+    /// Frames of solid red, green and blue, shown for 50, 0 and 200 ms.
+    fn rgb_frames() -> Vec<(RgbaImage, u32)> {
+        [
+            ([255, 0, 0, 255], 50),
+            ([0, 255, 0, 255], 0),
+            ([0, 0, 255, 255], 200),
+        ]
+        .into_iter()
+        .map(|(color, ms)| (RgbaImage::from_pixel(40, 30, image::Rgba(color)), ms))
+        .collect()
+    }
+
+    fn assert_rgb_animation(image: &DecodedImage) {
+        assert_eq!((image.width, image.height), (40, 30));
+        let firsts: Vec<&[u8]> = image.frames.iter().map(|f| &f.rgba[..3]).collect();
+        assert_eq!(firsts, [&[255, 0, 0][..], &[0, 255, 0], &[0, 0, 255]]);
+        let delays: Vec<Duration> = image.frames.iter().map(|f| f.delay).collect();
+        // A frame asking for no delay is shown like browsers show it.
+        assert_eq!(delays[..2], [Duration::from_millis(50), SHORT_FRAME_DELAY]);
+        assert!(!delays[2].is_zero());
+    }
+
+    #[test]
+    fn animated_gifs_decode_every_frame_with_its_delay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anim.gif");
+        let mut encoder = image::codecs::gif::GifEncoder::new(fs::File::create(&path).unwrap());
+        encoder
+            .encode_frames(rgb_frames().into_iter().map(|(buffer, ms)| {
+                image::Frame::from_parts(buffer, 0, 0, Delay::from_numer_denom_ms(ms, 1))
+            }))
+            .unwrap();
+        drop(encoder);
+        let image = decode_for_display(&path).unwrap();
+        assert_rgb_animation(&image);
+        assert_eq!(image.frames[2].delay, Duration::from_millis(200));
+
+        // A truncated GIF plays the frames before the cut.
+        let bytes = fs::read(&path).unwrap();
+        let truncated = dir.path().join("truncated.gif");
+        fs::write(&truncated, &bytes[..bytes.len() - 8]).unwrap();
+        let image = decode_for_display(&truncated).unwrap();
+        assert_eq!(image.frames.len(), 2);
+
+        // A GIF with one frame is a still image.
+        let still = dir.path().join("still.gif");
+        RgbaImage::from_pixel(8, 8, image::Rgba([9, 9, 9, 255]))
+            .save(&still)
+            .unwrap();
+        let image = decode_for_display(&still).unwrap();
+        assert_eq!(image.frames.len(), 1);
+        assert_eq!(image.frames[0].delay, Duration::ZERO);
+    }
+
+    #[test]
+    fn animated_webps_decode_every_frame_with_its_delay() {
+        let frames = rgb_frames();
+        let mut config = webp::WebPConfig::new().unwrap();
+        config.lossless = 1;
+        let mut encoder = webp::AnimEncoder::new(40, 30, &config);
+        let mut timestamp = 0;
+        for (buffer, ms) in &frames {
+            encoder.add_frame(webp::AnimFrame::from_rgba(buffer, 40, 30, timestamp));
+            timestamp += *ms as i32;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anim.webp");
+        // The `webp` crate ends every animation at timestamp 0, which leaves the last
+        // frame's duration to libwebp, so only the earlier delays are checked.
+        fs::write(&path, &*encoder.encode()).unwrap();
+        assert_rgb_animation(&decode_for_display(&path).unwrap());
+    }
+
+    #[test]
+    fn large_animations_are_scaled_to_fit_like_still_images() {
+        assert_eq!(display_size(8192, 64), (4096, 32));
+        assert_eq!(display_size(100, 20_000), (20, 4096));
+        assert_eq!(display_size(640, 480), (640, 480));
     }
 
     #[test]

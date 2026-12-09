@@ -25,7 +25,9 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [x] Delete blobs that no message or avatar references: hourly, the server deletes files of deleted messages and channels (with their thumbnails), and uploads not attached within 24 hours. A blob's modification time marks its last upload, so re-uploading an old one restarts the 24 hours.
 - [x] Attachments in `entmoot-app`: a file picker (`rfd`, the XDG portal on Linux), drag-and-drop and Ctrl+V of clipboard images (`arboard`) upload into the composer at once, with progress; the message is sent when they finish. Images show as thumbnails and open full size in a viewer; other files show as cards with Save. The core downloads and decodes images off the UI thread into a per-server cache (`~/.cache/entmoot/images`, trimmed to 1 GiB at startup), and the app keeps only the open channel's thumbnails decoded.
 - [ ] Drag-and-drop on Wayland: winit 0.30 has no Wayland file drops, so dropping only works on X11 (and XWayland), Windows and macOS.
-- [ ] Animated GIF and WebP attachments (the viewer shows the first frame), and pasting files copied in a file manager (only clipboard images attach today).
+- [x] Animated GIF and WebP attachments play in the image viewer, looping with each frame's delay (delays of 10 ms or less show for 100 ms, like browsers). Decoded frames are capped at 256 MiB per image, and a truncated file plays up to the bad frame. Inline thumbnails stay still, and GIFs get a badge.
+- [ ] Play animated images inline in chat. Needs animated thumbnails from the server, since the inline image is the first frame of a WebP thumbnail.
+- [ ] Pasting files copied in a file manager (only clipboard images attach today).
 - [ ] User avatars (set on join, stored as a blob; `users.avatar_blob_hash` is unused today).
 
 ## Phase 4 — Screen & Game Streaming + Per-App Audio

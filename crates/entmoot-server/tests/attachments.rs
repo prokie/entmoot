@@ -394,7 +394,7 @@ async fn clients_load_images_through_their_cache_and_save_files() {
     let cache = server_cache_dir(&dir.path().join("client-cache"), "test-server");
     let thumbnail = load_image(&blobs, &cache, thumb).await.unwrap();
     assert_eq!((thumbnail.width, thumbnail.height), (512, 288));
-    assert_eq!(thumbnail.rgba.len(), 512 * 288 * 4);
+    assert_eq!(thumbnail.frames[0].rgba.len(), 512 * 288 * 4);
     let full = load_image(&blobs, &cache, photo.hash).await.unwrap();
     assert_eq!((full.width, full.height), (1600, 900));
     let cached_photo = cache.join(photo.hash.shard()).join(photo.hash.to_string());

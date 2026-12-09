@@ -56,9 +56,9 @@ impl EntmootApp {
                 self.view_channel_dialog(conn, dialog),
                 Message::ChannelDialog(ChannelDialogMsg::Close),
             ),
-            Some(conn) if let Some(attachment) = &conn.image_viewer => modal(
+            Some(conn) if let Some(viewer) = &conn.image_viewer => modal(
                 shell,
-                self.view_image_viewer(conn, attachment),
+                self.view_image_viewer(conn, viewer),
                 Message::CloseImageViewer,
             ),
             _ => shell,

@@ -1,33 +1,32 @@
 //! Image attachments shown large, over the dimmed window.
 
-use entmoot_proto::blob::BlobHash;
-use entmoot_proto::wire::AttachmentInfo;
 use iced::widget::{Space, button, column, container, image, row, text};
 use iced::{Alignment, ContentFit, Element, Length};
 
 use super::chat::save_status;
-use crate::attachments::{ImageSlot, SaveState, format_size, inline_image};
+use crate::attachments::{ImageSlot, ImageViewer, SaveState, format_size, inline_image};
 use crate::{ConnectedServerState, EntmootApp, Message, theme};
 
 impl EntmootApp {
-    /// The full image of `attachment`, its thumbnail while it loads, with its name and size
-    /// and buttons saving it and closing the viewer.
+    /// The viewer's full image (playing it if animated), its thumbnail while it loads, with
+    /// its name and size and buttons saving it and closing the viewer.
     pub(super) fn view_image_viewer<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
-        attachment: &'a AttachmentInfo,
+        viewer: &'a ImageViewer,
     ) -> Element<'a, Message> {
-        let full = BlobHash::parse(&attachment.blob_hash)
-            .ok()
-            .and_then(|hash| conn.images.get(&hash));
+        let attachment = &viewer.attachment;
+        let full = viewer.full_image().and_then(|hash| conn.images.get(&hash));
         let thumb = inline_image(attachment).and_then(|(hash, _, _)| conn.images.get(&hash));
         let (handle, status) = match (full, thumb) {
-            (Some(ImageSlot::Ready(full)), _) => (Some(full), None),
+            (Some(ImageSlot::Ready(full)), _) => (Some(full.frame_at(viewer.elapsed())), None),
             (Some(ImageSlot::Failed), Some(ImageSlot::Ready(thumb))) => {
-                (Some(thumb), Some("Could not load the full image"))
+                (Some(thumb.first()), Some("Could not load the full image"))
             }
             (Some(ImageSlot::Failed), _) => (None, Some("Could not load the image")),
-            (_, Some(ImageSlot::Ready(thumb))) => (Some(thumb), Some("Loading the full image…")),
+            (_, Some(ImageSlot::Ready(thumb))) => {
+                (Some(thumb.first()), Some("Loading the full image…"))
+            }
             _ => (None, Some("Loading…")),
         };
 

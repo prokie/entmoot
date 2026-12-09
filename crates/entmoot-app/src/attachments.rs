@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use entmoot_client_core::{DecodedImage, UploadId};
 use entmoot_proto::blob::BlobHash;
@@ -155,13 +156,83 @@ impl PendingUploads {
     }
 }
 
+/// Shortest time between redraws of an animation, whatever its frames ask for.
+const MIN_ANIMATION_TICK: Duration = Duration::from_millis(20);
+
+/// A decoded image ready to draw: a still image, or an animation's frames.
+#[derive(Debug, Clone)]
+pub struct LoadedImage {
+    /// Each frame with how long it shows. Never empty.
+    frames: Vec<(image::Handle, Duration)>,
+    /// One loop of the animation; zero for a still image.
+    loop_duration: Duration,
+}
+
+impl LoadedImage {
+    fn new(image: DecodedImage) -> Option<Self> {
+        let frames: Vec<(image::Handle, Duration)> = image
+            .frames
+            .into_iter()
+            .map(|frame| {
+                let handle = image::Handle::from_rgba(image.width, image.height, frame.rgba);
+                (handle, frame.delay)
+            })
+            .collect();
+        if frames.is_empty() {
+            return None;
+        }
+        let loop_duration = frames.iter().map(|(_, delay)| *delay).sum();
+        Some(Self {
+            frames,
+            loop_duration,
+        })
+    }
+
+    /// The first frame: the whole image if it is still.
+    pub fn first(&self) -> &image::Handle {
+        &self.frames[0].0
+    }
+
+    /// Whether it has frames to play.
+    pub fn is_animated(&self) -> bool {
+        !self.loop_duration.is_zero()
+    }
+
+    /// The frame showing `elapsed` after the animation started, looping forever.
+    pub fn frame_at(&self, elapsed: Duration) -> &image::Handle {
+        if !self.is_animated() {
+            return self.first();
+        }
+        let mut into_loop =
+            Duration::from_nanos((elapsed.as_nanos() % self.loop_duration.as_nanos()) as u64);
+        for (handle, delay) in &self.frames {
+            if into_loop < *delay {
+                return handle;
+            }
+            into_loop -= *delay;
+        }
+        self.first()
+    }
+
+    /// How often to redraw to play it: its shortest frame, within reason. `None` for a still
+    /// image.
+    pub fn tick_interval(&self) -> Option<Duration> {
+        self.frames
+            .iter()
+            .map(|(_, delay)| *delay)
+            .filter(|delay| !delay.is_zero())
+            .min()
+            .map(|delay| delay.max(MIN_ANIMATION_TICK))
+    }
+}
+
 /// A decoded image, or why there is none yet.
 #[derive(Debug, Clone)]
 pub enum ImageSlot {
     /// Asked the core for it.
     Loading,
     /// Ready to draw.
-    Ready(image::Handle),
+    Ready(LoadedImage),
     /// Could not be fetched or decoded.
     Failed,
 }
@@ -198,15 +269,55 @@ impl ImageCache {
     /// Stores a loaded image, unless it is no longer needed.
     pub fn loaded(&mut self, hash: BlobHash, result: Result<DecodedImage, String>) {
         if let Some(slot) = self.slots.get_mut(&hash) {
-            *slot = match result {
-                Ok(image) => ImageSlot::Ready(image::Handle::from_rgba(
-                    image.width,
-                    image.height,
-                    image.rgba,
-                )),
-                Err(_) => ImageSlot::Failed,
+            *slot = match result.ok().and_then(LoadedImage::new) {
+                Some(image) => ImageSlot::Ready(image),
+                None => ImageSlot::Failed,
             };
         }
+    }
+}
+
+/// The image attachment open in the viewer, and how far its animation has played.
+#[derive(Debug, Clone)]
+pub struct ImageViewer {
+    /// The attachment shown.
+    pub attachment: AttachmentInfo,
+    /// When the full image started playing.
+    started: Instant,
+    /// The latest animation tick.
+    now: Instant,
+}
+
+impl ImageViewer {
+    /// Opens `attachment`.
+    pub fn new(attachment: AttachmentInfo) -> Self {
+        let now = Instant::now();
+        Self {
+            attachment,
+            started: now,
+            now,
+        }
+    }
+
+    /// The full image's blob.
+    pub fn full_image(&self) -> Option<BlobHash> {
+        BlobHash::parse(&self.attachment.blob_hash).ok()
+    }
+
+    /// Plays the animation from its first frame, once the full image has loaded.
+    pub fn restart(&mut self, now: Instant) {
+        self.started = now;
+        self.now = now;
+    }
+
+    /// Advances the animation to `now`.
+    pub fn tick(&mut self, now: Instant) {
+        self.now = now;
+    }
+
+    /// How long the animation has played.
+    pub fn elapsed(&self) -> Duration {
+        self.now.saturating_duration_since(self.started)
     }
 }
 
@@ -265,10 +376,31 @@ pub fn percent(done: u64, total: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use entmoot_client_core::ImageFrame;
+
     use super::*;
 
     fn hash(n: u8) -> BlobHash {
         BlobHash::from_bytes([n; 32])
+    }
+
+    fn still(width: u32, height: u32) -> DecodedImage {
+        animation(width, height, &[0])
+    }
+
+    /// An animation whose frames show for `delays_ms`.
+    fn animation(width: u32, height: u32, delays_ms: &[u64]) -> DecodedImage {
+        DecodedImage {
+            width,
+            height,
+            frames: delays_ms
+                .iter()
+                .map(|ms| ImageFrame {
+                    rgba: vec![0u8; (width * height * 4) as usize].into(),
+                    delay: Duration::from_millis(*ms),
+                })
+                .collect(),
+        }
     }
 
     #[test]
@@ -326,11 +458,7 @@ mod tests {
         assert_eq!(cache.sync(&needed), vec![hash(1), hash(2)]);
         assert!(cache.sync(&needed).is_empty());
 
-        let image = DecodedImage {
-            width: 1,
-            height: 1,
-            rgba: vec![0u8; 4].into(),
-        };
+        let image = still(1, 1);
         cache.loaded(hash(1), Ok(image.clone()));
         cache.loaded(hash(2), Err("gone".into()));
         assert!(matches!(cache.get(&hash(1)), Some(ImageSlot::Ready(_))));
@@ -341,6 +469,33 @@ mod tests {
         assert!(cache.get(&hash(1)).is_none());
         cache.loaded(hash(1), Ok(image));
         assert!(cache.get(&hash(1)).is_none());
+    }
+
+    #[test]
+    fn animations_loop_through_their_frames() {
+        let image = LoadedImage::new(animation(2, 2, &[50, 100, 30])).unwrap();
+        assert!(image.is_animated());
+        let frame = |ms| {
+            let handle = image.frame_at(Duration::from_millis(ms));
+            image.frames.iter().position(|(h, _)| h == handle).unwrap()
+        };
+        assert_eq!(
+            [frame(0), frame(49), frame(50), frame(149), frame(150)],
+            [0, 0, 1, 1, 2]
+        );
+        // The loop is 180 ms long.
+        assert_eq!([frame(180), frame(235), frame(360 + 160)], [0, 1, 2]);
+        assert_eq!(image.tick_interval(), Some(Duration::from_millis(30)));
+        let fast = LoadedImage::new(animation(2, 2, &[5, 100])).unwrap();
+        assert_eq!(fast.tick_interval(), Some(MIN_ANIMATION_TICK));
+
+        let image = LoadedImage::new(still(2, 2)).unwrap();
+        assert!(!image.is_animated());
+        assert_eq!(image.tick_interval(), None);
+        assert_eq!(image.frame_at(Duration::from_secs(5)), image.first());
+
+        // An image with no frames counts as failed.
+        assert!(LoadedImage::new(animation(2, 2, &[])).is_none());
     }
 
     #[test]
