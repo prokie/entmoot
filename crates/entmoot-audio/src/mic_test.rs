@@ -150,6 +150,10 @@ impl LocalMicTest {
                         continue;
                     }
 
+                    // A silent far end, as in a call where nobody else talks. The loopback
+                    // playback is the user's own voice, so as AEC3's reference it would make
+                    // their next words look like echo and get suppressed.
+                    dsp.feed_render_reference(&silence);
                     if let Err(e) = dsp.process_capture_in_place(&mut mic_pcm) {
                         warn!(error = %e, "mic test DSP failed");
                     }
@@ -172,14 +176,12 @@ impl LocalMicTest {
                                     .decode(&opus_buf[..info.payload_len], &mut decoded_stereo)
                                     .is_ok()
                                 {
-                                    dsp.feed_render_reference(&decoded_stereo);
                                     playback.write_samples(&decoded_stereo);
                                 }
                             }
                             Err(e) => warn!(error = %e, "mic test Opus encode failed"),
                         }
                     } else {
-                        dsp.feed_render_reference(&silence);
                         playback.write_samples(&silence);
                     }
                 }
@@ -308,5 +310,84 @@ mod tests {
         assert!(handle.snapshot().gate_open);
 
         test.stop();
+    }
+
+    /// Runs `seconds` of a voice-like stereo signal through a mic test with `dsp_config` and
+    /// returns what it played back.
+    fn loop_voice_through_mic_test(dsp_config: VoiceDspConfig, seconds: usize) -> Vec<f32> {
+        let len = SAMPLE_RATE as usize * 2 * seconds;
+        let (mut mic_tx, cap_rx) = rtrb::RingBuffer::<f32>::new(len);
+        let (play_tx, mut spk_rx) = rtrb::RingBuffer::<f32>::new(len);
+        let backend = MockBackend {
+            cap: Mutex::new(Some(cap_rx)),
+            play: Mutex::new(Some(play_tx)),
+        };
+
+        // A vowel on a gliding pitch in four-syllables-a-second bursts.
+        let mut phase = 0.0f32;
+        for n in 0..len / 2 {
+            let t = n as f32 / SAMPLE_RATE as f32;
+            phase += TAU * (140.0 + 20.0 * (TAU * 0.7 * t).sin()) / SAMPLE_RATE as f32;
+            let vowel: f32 = (1..=8).map(|k| (k as f32 * phase).sin() / k as f32).sum();
+            let s = 0.15 * vowel * (TAU * 2.0 * t).sin().abs();
+            mic_tx.push(s).unwrap();
+            mic_tx.push(s).unwrap();
+        }
+
+        let test = LocalMicTest::start(
+            &backend,
+            None,
+            None,
+            AudioProfile::DEFAULT_VOICE_STEREO,
+            dsp_config,
+            InputMode::OpenMic,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while spk_rx.slots() < len {
+            assert!(Instant::now() < deadline, "timed out waiting for loopback");
+            thread::sleep(Duration::from_millis(5));
+        }
+        test.stop();
+
+        let mut samples = Vec::with_capacity(len);
+        while let Ok(s) = spk_rx.pop() {
+            samples.push(s);
+        }
+        samples
+    }
+
+    #[test]
+    fn echo_cancellation_does_not_suppress_the_users_own_voice() {
+        let frame_rms =
+            |frame: &[f32]| (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
+        let config = VoiceDspConfig {
+            high_pass_filter: true,
+            ..VoiceDspConfig::BYPASS
+        };
+        let plain = loop_voice_through_mic_test(config, 4);
+        let cancelled = loop_voice_through_mic_test(
+            VoiceDspConfig {
+                echo_cancellation: true,
+                ..config
+            },
+            4,
+        );
+
+        // Skip the first second, while AEC3 settles; compare 20 ms frames that carry voice.
+        let worst_db = plain
+            .as_chunks::<1920>()
+            .0
+            .iter()
+            .zip(cancelled.as_chunks::<1920>().0)
+            .skip(50)
+            .filter(|(plain, _)| frame_rms(*plain) > 0.03)
+            .map(|(plain, cancelled)| 20.0 * (frame_rms(cancelled) / frame_rms(plain)).log10())
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            worst_db > -6.0,
+            "AEC3 cut a voiced frame by {:.1} dB",
+            -worst_db
+        );
     }
 }
