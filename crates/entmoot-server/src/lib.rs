@@ -1,4 +1,3 @@
-mod animated_webp;
 pub mod attachments;
 pub mod blob_gc;
 mod blob_transfer;
@@ -10,6 +9,7 @@ pub mod images;
 pub mod presence;
 pub mod session;
 mod video_relay;
+mod webp_encode;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;

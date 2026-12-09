@@ -15,7 +15,7 @@ use image::{
 };
 use tracing::debug;
 
-use crate::animated_webp;
+use crate::webp_encode::{self, Pixels};
 
 /// Thumbnails fit in a square this many pixels wide.
 pub const THUMBNAIL_MAX_SIDE: u32 = 512;
@@ -73,10 +73,11 @@ pub fn inspect_image(path: &Path) -> Option<ImageInfo> {
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let (width, height) = displayed_size(decoder.dimensions(), orientation);
     let thumbnail = animated_thumbnail(path, format).or_else(|| {
-        DynamicImage::from_decoder(decoder).ok().map(|mut image| {
-            image.apply_orientation(orientation);
-            encode_thumbnail(&image)
-        })
+        let mut image = DynamicImage::from_decoder(decoder).ok()?;
+        image.apply_orientation(orientation);
+        encode_thumbnail(&image)
+            .inspect_err(|e| debug!(path = %path.display(), error = %e, "no thumbnail"))
+            .ok()
     });
     Some(ImageInfo {
         mime_type,
@@ -201,19 +202,19 @@ impl AnimatedThumbnail {
     }
 
     /// The animation as lossy WebP, or `None` if it has fewer than two frames.
-    fn encode(&self) -> Result<Option<Vec<u8>>, animated_webp::EncodeError> {
+    fn encode(&self) -> Result<Option<Vec<u8>>, webp_encode::EncodeError> {
         let Some((width, height)) = self.size.filter(|_| self.frames.len() > 1) else {
             return Ok(None);
         };
-        let frames: Vec<animated_webp::Frame<'_>> = self
+        let frames: Vec<webp_encode::Frame<'_>> = self
             .frames
             .iter()
-            .map(|(frame, duration_ms)| animated_webp::Frame {
+            .map(|(frame, duration_ms)| webp_encode::Frame {
                 rgba: frame.as_raw(),
                 duration_ms: *duration_ms,
             })
             .collect();
-        animated_webp::encode(width, height, &frames, THUMBNAIL_QUALITY).map(Some)
+        webp_encode::encode_animation(width, height, &frames, THUMBNAIL_QUALITY).map(Some)
     }
 }
 
@@ -253,7 +254,7 @@ fn displayed_size(stored: (u32, u32), orientation: Orientation) -> (u32, u32) {
 }
 
 /// Scales `image` down to fit [`THUMBNAIL_MAX_SIDE`] (never up) and encodes it as lossy WebP.
-fn encode_thumbnail(image: &DynamicImage) -> Vec<u8> {
+fn encode_thumbnail(image: &DynamicImage) -> Result<Vec<u8>, webp_encode::EncodeError> {
     let scaled;
     let image = if image.width() > THUMBNAIL_MAX_SIDE || image.height() > THUMBNAIL_MAX_SIDE {
         scaled = image.thumbnail(THUMBNAIL_MAX_SIDE, THUMBNAIL_MAX_SIDE);
@@ -262,14 +263,13 @@ fn encode_thumbnail(image: &DynamicImage) -> Vec<u8> {
         image
     };
     let (width, height) = (image.width(), image.height());
-    let encoded = if image.color().has_alpha() {
+    if image.color().has_alpha() {
         let rgba = image.to_rgba8();
-        webp::Encoder::from_rgba(&rgba, width, height).encode(THUMBNAIL_QUALITY)
+        webp_encode::encode_still(width, height, Pixels::Rgba(&rgba), THUMBNAIL_QUALITY)
     } else {
         let rgb = image.to_rgb8();
-        webp::Encoder::from_rgb(&rgb, width, height).encode(THUMBNAIL_QUALITY)
-    };
-    encoded.to_vec()
+        webp_encode::encode_still(width, height, Pixels::Rgb(&rgb), THUMBNAIL_QUALITY)
+    }
 }
 
 #[cfg(test)]
@@ -413,16 +413,20 @@ mod tests {
         let path = dir.path().join("loop");
         let images = [RED, BLUE].map(|color| RgbaImage::from_pixel(64, 48, Rgba(color)));
         let frames = [
-            animated_webp::Frame {
+            webp_encode::Frame {
                 rgba: images[0].as_raw(),
                 duration_ms: 120,
             },
-            animated_webp::Frame {
+            webp_encode::Frame {
                 rgba: images[1].as_raw(),
                 duration_ms: 80,
             },
         ];
-        std::fs::write(&path, animated_webp::encode(64, 48, &frames, 90.0).unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            webp_encode::encode_animation(64, 48, &frames, 90.0).unwrap(),
+        )
+        .unwrap();
         let info = inspect_image(&path).unwrap();
         assert_eq!(info.mime_type, "image/webp");
         let (width, height, frames) = webp_frames(&info.thumbnail.unwrap());

@@ -67,9 +67,8 @@ image = { version = "0.25.10", default-features = false, features = [
     "webp",
 ] }
 libc = "0.2.191"
-# libwebp itself (as `webp` builds it), for animated thumbnails: `webp`'s animation encoder
-# drops the last frame's duration.
-libwebp-sys = "0.9.6"
+# Lossy WebP encoding (libwebp) for thumbnails; `image` only encodes lossless still WebP.
+libwebp-sys = "0.14.5"
 # MIME types of attachments from their file names.
 mime_guess = "2.0.5"
 # Dev-only: validates `entmoot-app`'s WGSL; keep in step with the `wgpu` that `iced` uses.
@@ -124,8 +123,6 @@ wasapi = "0.28.0"
 windows-sys = { version = "0.101.0", features = [
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
-# Lossy WebP encoding (libwebp) for thumbnails; `image` only encodes lossless WebP.
-webp = { version = "0.3.1", default-features = false }
 # Pure-Rust X11 client for Push-to-Talk on X11 sessions. `iced` (winit, softbuffer, clipboard)
 # still uses 0.13, so both versions are built until it moves to 0.14.
 x11rb = { version = "0.14.0", features = ["xinput"] }

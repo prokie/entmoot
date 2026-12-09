@@ -29,7 +29,6 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ulid.workspace = true
-webp.workspace = true
 
 [dev-dependencies]
 entmoot-audio.workspace = true

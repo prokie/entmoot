@@ -595,8 +595,67 @@ mod tests {
         assert_eq!(firsts, [&[255, 0, 0][..], &[0, 255, 0], &[0, 0, 255]]);
         let delays: Vec<Duration> = image.frames.iter().map(|f| f.delay).collect();
         // A frame asking for no delay is shown like browsers show it.
-        assert_eq!(delays[..2], [Duration::from_millis(50), SHORT_FRAME_DELAY]);
-        assert!(!delays[2].is_zero());
+        assert_eq!(
+            delays,
+            [
+                Duration::from_millis(50),
+                SHORT_FRAME_DELAY,
+                Duration::from_millis(200)
+            ]
+        );
+    }
+
+    /// An animated WebP of `frames`, each showing for its milliseconds: lossless stills from
+    /// `image` (which encodes no animations) wrapped in WebP's animation chunks.
+    fn animated_webp(frames: &[(RgbaImage, u32)]) -> Vec<u8> {
+        fn chunk(out: &mut Vec<u8>, fourcc: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(payload);
+            if payload.len() % 2 == 1 {
+                out.push(0);
+            }
+        }
+        fn u24(out: &mut Vec<u8>, value: u32) {
+            out.extend_from_slice(&value.to_le_bytes()[..3]);
+        }
+
+        let (width, height) = frames[0].0.dimensions();
+        let mut body = b"WEBP".to_vec();
+        // Flags: has alpha, is animated.
+        let mut vp8x = vec![0x12, 0, 0, 0];
+        u24(&mut vp8x, width - 1);
+        u24(&mut vp8x, height - 1);
+        chunk(&mut body, b"VP8X", &vp8x);
+        // No background colour; loops forever.
+        chunk(&mut body, b"ANIM", &[0; 6]);
+        for (frame, ms) in frames {
+            let mut still = Vec::new();
+            image::codecs::webp::WebPEncoder::new_lossless(&mut still)
+                .encode(
+                    frame.as_raw(),
+                    width,
+                    height,
+                    image::ExtendedColorType::Rgba8,
+                )
+                .unwrap();
+            // A simple file: the RIFF header, then one `VP8L` chunk.
+            assert_eq!(&still[12..16], b"VP8L");
+            let mut anmf = Vec::new();
+            u24(&mut anmf, 0);
+            u24(&mut anmf, 0);
+            u24(&mut anmf, width - 1);
+            u24(&mut anmf, height - 1);
+            u24(&mut anmf, *ms);
+            // Replaces the canvas instead of blending onto it.
+            anmf.push(0x02);
+            anmf.extend_from_slice(&still[12..]);
+            chunk(&mut body, b"ANMF", &anmf);
+        }
+        let mut file = b"RIFF".to_vec();
+        file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        file.extend(body);
+        file
     }
 
     #[test]
@@ -610,9 +669,7 @@ mod tests {
             }))
             .unwrap();
         drop(encoder);
-        let image = decode_for_display(&path).unwrap();
-        assert_rgb_animation(&image);
-        assert_eq!(image.frames[2].delay, Duration::from_millis(200));
+        assert_rgb_animation(&decode_for_display(&path).unwrap());
 
         // A truncated GIF plays the frames before the cut.
         let bytes = fs::read(&path).unwrap();
@@ -633,20 +690,9 @@ mod tests {
 
     #[test]
     fn animated_webps_decode_every_frame_with_its_delay() {
-        let frames = rgb_frames();
-        let mut config = webp::WebPConfig::new().unwrap();
-        config.lossless = 1;
-        let mut encoder = webp::AnimEncoder::new(40, 30, &config);
-        let mut timestamp = 0;
-        for (buffer, ms) in &frames {
-            encoder.add_frame(webp::AnimFrame::from_rgba(buffer, 40, 30, timestamp));
-            timestamp += *ms as i32;
-        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("anim.webp");
-        // The `webp` crate ends every animation at timestamp 0, which leaves the last
-        // frame's duration to libwebp, so only the earlier delays are checked.
-        fs::write(&path, &*encoder.encode()).unwrap();
+        fs::write(&path, animated_webp(&rgb_frames())).unwrap();
         assert_rgb_animation(&decode_for_display(&path).unwrap());
     }
 

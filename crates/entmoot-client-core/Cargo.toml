@@ -36,5 +36,3 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-# Makes animated WebP files for tests; `image` only encodes stills.
-webp.workspace = true
