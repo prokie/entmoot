@@ -365,10 +365,18 @@ impl EntmootApp {
                     .on_press(Message::LeaveVoicePressed),
             );
             col = col.push(voice_hdr);
+            let capped = if conn.voice_bitrate_kbps < self.bitrate_kbps {
+                " (channel cap)"
+            } else {
+                ""
+            };
             col = col.push(
-                text(format!("{ch_name}  •  {} kbps stereo", self.bitrate_kbps))
-                    .size(11)
-                    .color(theme::TEXT_MUTED),
+                text(format!(
+                    "{ch_name}  •  {} kbps stereo{capped}",
+                    conn.voice_bitrate_kbps
+                ))
+                .size(11)
+                .color(theme::TEXT_MUTED),
             );
             col = col.push(progress_bar(0.0..=1.0, level).girth(5));
         }

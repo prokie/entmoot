@@ -287,7 +287,12 @@ pub enum ClientUpdate {
         active_streams: Vec<VideoStreamInfo>,
         /// User IDs the SFU reported as speaking at join time.
         active_speakers: Vec<String>,
+        /// Opus bitrate our voice is sent at: the preferred one, lowered to the channel's cap.
+        bitrate_kbps: u32,
     },
+    /// The bitrate our voice is sent at changed, because the preferred bitrate or the voice
+    /// channel's cap changed.
+    VoiceBitrateChanged(u32),
     /// Participant joined, left, or updated mute/deafen state in the active voice room.
     VoiceParticipantsUpdated(Vec<VoiceParticipant>),
     /// Someone joined, left, muted or deafened in any voice channel, joined or not; replaces that
@@ -381,12 +386,16 @@ struct ActiveConnection {
     port: u16,
     /// Pinned TOFU SHA-256 fingerprint (`None` when connected via WebPKI CA validation).
     pinned_fingerprint: Option<CertFingerprint>,
+    /// The server's channels, kept current from its pushes (for voice bitrate caps).
+    channels: Vec<ChannelInfo>,
     voice: Option<ActiveVoice>,
 }
 
 struct ActiveVoice {
     channel_id: String,
     assigned_track_id: u32,
+    /// Opus bitrate the voice engine sends at.
+    bitrate_kbps: u32,
     participants: Vec<VoiceParticipant>,
     active_streams: Vec<VideoStreamInfo>,
     track_volumes: HashMap<u32, f32>,
@@ -831,21 +840,59 @@ struct ActorState {
 }
 
 impl ActorState {
-    fn voice_profile(&self) -> AudioProfile {
+    fn voice_profile(&self, bitrate_kbps: u32) -> AudioProfile {
         if self.config.stereo_voice {
-            AudioProfile::VoiceStereo {
-                bitrate_kbps: self.config.audio_bitrate_kbps,
-            }
+            AudioProfile::VoiceStereo { bitrate_kbps }
         } else {
-            AudioProfile::VoiceMono {
-                bitrate_kbps: self.config.audio_bitrate_kbps,
-            }
+            AudioProfile::VoiceMono { bitrate_kbps }
         }
     }
 
-    fn build_voice_config(&self) -> VoiceEngineConfig {
+    /// Opus bitrate to send voice at in `channel_id`: the preferred bitrate, lowered to the
+    /// channel's cap.
+    fn voice_bitrate_kbps(&self, channel_id: &str) -> u32 {
+        let cap_kbps = self
+            .active
+            .as_ref()
+            .and_then(|conn| conn.channels.iter().find(|c| c.id == channel_id))
+            .map_or(0, |c| c.bitrate_cap_kbps);
+        capped_voice_bitrate_kbps(self.config.audio_bitrate_kbps, cap_kbps)
+    }
+
+    /// Moves the voice engine to the bitrate for the current preference and channel cap, and
+    /// tells the UI if it changed.
+    async fn sync_voice_bitrate(&mut self) {
+        let Some(channel_id) = self
+            .active
+            .as_ref()
+            .and_then(|c| c.voice.as_ref())
+            .map(|v| v.channel_id.clone())
+        else {
+            return;
+        };
+        let kbps = self.voice_bitrate_kbps(&channel_id);
+        let Some(voice) = self.active.as_mut().and_then(|c| c.voice.as_mut()) else {
+            return;
+        };
+        if voice.bitrate_kbps == kbps {
+            return;
+        }
+        voice.bitrate_kbps = kbps;
+        voice.engine.control().set_bitrate_kbps(kbps);
+        info!(
+            %channel_id,
+            kbps,
+            preferred_kbps = self.config.audio_bitrate_kbps,
+            "voice bitrate changed"
+        );
+        self.update_tx
+            .emit(ClientUpdate::VoiceBitrateChanged(kbps))
+            .await;
+    }
+
+    fn build_voice_config(&self, bitrate_kbps: u32) -> VoiceEngineConfig {
         VoiceEngineConfig {
-            profile: self.voice_profile(),
+            profile: self.voice_profile(bitrate_kbps),
             frame_mode: FrameDurationMode::Ms20,
             input_mode: self.config.effective_input_mode(),
             dsp: self.config.dsp,
@@ -954,7 +1001,12 @@ impl ActorState {
     async fn restart_active_audio_streams(&mut self) {
         // Restart active voice engine if currently in a voice channel, preserving any active
         // screen share and watched video streams uninterrupted.
-        let voice_cfg = self.build_voice_config();
+        let bitrate_kbps = self
+            .active
+            .as_ref()
+            .and_then(|c| c.voice.as_ref())
+            .map_or(0, |v| v.bitrate_kbps);
+        let voice_cfg = self.build_voice_config(bitrate_kbps);
         if let Some(conn) = self.active.as_mut()
             && let Some(prev_voice) = conn.voice.take()
         {
@@ -989,6 +1041,7 @@ impl ActorState {
                     conn.voice = Some(ActiveVoice {
                         channel_id,
                         assigned_track_id,
+                        bitrate_kbps,
                         participants,
                         active_streams,
                         track_volumes,
@@ -1041,7 +1094,7 @@ impl ActorState {
             &backend,
             self.config.capture_device_id.clone(),
             self.config.playback_device_id.clone(),
-            self.voice_profile(),
+            self.voice_profile(self.config.audio_bitrate_kbps),
             self.config.dsp,
             self.config.effective_input_mode(),
         ) {
@@ -1116,6 +1169,7 @@ impl ActorState {
                             host: host.clone(),
                             port,
                             pinned_fingerprint,
+                            channels: channels.clone(),
                             voice: None,
                         });
 
@@ -1157,7 +1211,8 @@ impl ActorState {
 
             ClientCommand::JoinVoice { channel_id } => {
                 self.stop_mic_test().await;
-                let voice_cfg = self.build_voice_config();
+                let bitrate_kbps = self.voice_bitrate_kbps(&channel_id);
+                let voice_cfg = self.build_voice_config(bitrate_kbps);
 
                 let Some(conn) = self.active.as_mut() else {
                     return;
@@ -1181,7 +1236,7 @@ impl ActorState {
                             voice_cfg,
                         ) {
                             Ok(engine) => {
-                                info!(channel_id = %resp.channel_id, track_id = resp.assigned_voice_track_id, "joined voice channel with live audio");
+                                info!(channel_id = %resp.channel_id, track_id = resp.assigned_voice_track_id, bitrate_kbps, "joined voice channel with live audio");
                                 let video_viewers = VideoViewerManager::new(
                                     conn.session.video_transport(),
                                     self.video_pli_tx.clone(),
@@ -1190,6 +1245,7 @@ impl ActorState {
                                 conn.voice = Some(ActiveVoice {
                                     channel_id: resp.channel_id.clone(),
                                     assigned_track_id: resp.assigned_voice_track_id,
+                                    bitrate_kbps,
                                     participants: resp.participants.clone(),
                                     active_streams: resp.active_streams.clone(),
                                     track_volumes: HashMap::new(),
@@ -1207,6 +1263,7 @@ impl ActorState {
                                         participants: resp.participants,
                                         active_streams: resp.active_streams,
                                         active_speakers: resp.active_speaker_user_ids,
+                                        bitrate_kbps,
                                     })
                                     .await;
                             }
@@ -1326,12 +1383,7 @@ impl ActorState {
             ClientCommand::SetBitrateKbps(kbps) => {
                 self.config.audio_bitrate_kbps = kbps.clamp(16, 510);
                 let _ = self.store.save_config(&self.config);
-                if let Some(voice) = self.active.as_ref().and_then(|c| c.voice.as_ref()) {
-                    voice
-                        .engine
-                        .control()
-                        .set_bitrate_kbps(self.config.audio_bitrate_kbps);
-                }
+                self.sync_voice_bitrate().await;
                 if let Some(test) = self.mic_test.as_ref() {
                     test.handle()
                         .set_bitrate_kbps(self.config.audio_bitrate_kbps);
@@ -2069,8 +2121,11 @@ impl ActorState {
     /// Applies a new channel list, leaving voice first if our voice channel is no longer in it
     /// (the server removes everyone from a deleted channel's room).
     async fn apply_channels_updated(&mut self, channels: Vec<ChannelInfo>) {
-        if let Some(conn) = self.active.as_mut()
-            && let Some(channel_id) = conn.voice.as_ref().map(|v| v.channel_id.clone())
+        let Some(conn) = self.active.as_mut() else {
+            return;
+        };
+        conn.channels = channels.clone();
+        if let Some(channel_id) = conn.voice.as_ref().map(|v| v.channel_id.clone())
             && !channels.iter().any(|c| c.id == channel_id)
         {
             info!(%channel_id, "voice channel was deleted; leaving voice");
@@ -2083,6 +2138,8 @@ impl ActorState {
             }
             self.update_tx.emit(ClientUpdate::VoiceLeft).await;
         }
+        // Our voice channel's cap may have changed.
+        self.sync_voice_bitrate().await;
         self.update_tx
             .emit(ClientUpdate::ChannelsUpdated(channels))
             .await;
@@ -2211,6 +2268,16 @@ fn update_local_participant(
     }
 }
 
+/// Opus bitrate to send voice at: `preferred_kbps`, lowered to a channel's `cap_kbps` (`0` =
+/// no cap).
+fn capped_voice_bitrate_kbps(preferred_kbps: u32, cap_kbps: u32) -> u32 {
+    if cap_kbps == 0 {
+        preferred_kbps
+    } else {
+        preferred_kbps.min(cap_kbps)
+    }
+}
+
 /// Host and port to put in an invite: the server's configured public address, unless it is
 /// unset or loopback (the default `public_host`), in which case the address this client used.
 ///
@@ -2238,7 +2305,15 @@ fn invite_address(
 
 #[cfg(test)]
 mod tests {
-    use super::invite_address;
+    use super::{capped_voice_bitrate_kbps, invite_address};
+
+    #[test]
+    fn voice_bitrate_is_lowered_to_the_channel_cap() {
+        assert_eq!(capped_voice_bitrate_kbps(192, 96), 96);
+        assert_eq!(capped_voice_bitrate_kbps(64, 96), 64);
+        // Text channels and channels from before caps existed have none.
+        assert_eq!(capped_voice_bitrate_kbps(320, 0), 320);
+    }
 
     #[test]
     fn invite_address_prefers_configured_public_host() {

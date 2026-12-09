@@ -226,6 +226,9 @@ struct ConnectedServerState {
     voice_channel_participants: HashMap<String, Vec<VoiceParticipant>>,
     /// User IDs the SFU reports as speaking in the joined voice channel.
     active_speakers: Vec<String>,
+    /// Opus bitrate our voice is sent at in the joined voice channel: the preferred bitrate,
+    /// lowered to the channel's cap.
+    voice_bitrate_kbps: u32,
     /// Streams live in the joined voice channel, including our own.
     video_streams: Vec<VideoStreamInfo>,
     /// Streams being watched, in the order they were opened, with their decoded-frame slots.
@@ -1276,6 +1279,7 @@ impl EntmootApp {
                         .map(|c| (c.channel_id, c.participants))
                         .collect(),
                     active_speakers: Vec::new(),
+                    voice_bitrate_kbps: 0,
                     video_streams: Vec::new(),
                     watched_streams: Vec::new(),
                     screen_share: LocalVideoState::Idle,
@@ -1361,9 +1365,11 @@ impl EntmootApp {
                 participants,
                 active_streams,
                 active_speakers,
+                bitrate_kbps,
             } => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.active_voice_channel = Some(channel_id);
+                    conn.voice_bitrate_kbps = bitrate_kbps;
                     conn.assigned_track_id = Some(assigned_track_id);
                     conn.voice_participants = participants;
                     conn.active_speakers = active_speakers;
@@ -1377,6 +1383,11 @@ impl EntmootApp {
                 self.video_telemetry = VideoTelemetrySnapshot::default();
                 self.rates.clear();
                 self.video_stage.reset();
+            }
+            ClientUpdate::VoiceBitrateChanged(kbps) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.voice_bitrate_kbps = kbps;
+                }
             }
             ClientUpdate::VoiceParticipantsUpdated(participants) => {
                 if let Some(conn) = self.connected.as_mut() {
@@ -1724,6 +1735,37 @@ mod tests {
         }));
         assert_eq!(app.fullscreen, None, "the stream ending leaves fullscreen");
         assert!(app.view_fullscreen_stream(main).is_none());
+    }
+
+    #[test]
+    fn voice_bitrate_follows_the_core_and_notes_a_channel_cap() {
+        let mut app = connected_app();
+        let lounge = ChannelInfo {
+            id: "lounge".into(),
+            name: "Lounge".into(),
+            kind: ChannelKind::ChannelVoice as i32,
+            position: 0,
+            bitrate_cap_kbps: 96,
+        };
+        let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![lounge])));
+        app.bitrate_kbps = 192;
+        let _ = app.update(core_update(ClientUpdate::VoiceJoined {
+            channel_id: "lounge".into(),
+            assigned_track_id: 1,
+            participants: Vec::new(),
+            active_streams: Vec::new(),
+            active_speakers: Vec::new(),
+            bitrate_kbps: 96,
+        }));
+        let conn = app.connected.as_ref().unwrap();
+        assert_eq!(conn.voice_bitrate_kbps, 96);
+        assert!(app.view_bitrate_cap_note().is_some());
+
+        // A preferred bitrate under the cap is sent as is.
+        app.bitrate_kbps = 64;
+        let _ = app.update(core_update(ClientUpdate::VoiceBitrateChanged(64)));
+        assert_eq!(app.connected.as_ref().unwrap().voice_bitrate_kbps, 64);
+        assert!(app.view_bitrate_cap_note().is_none());
     }
 
     #[test]

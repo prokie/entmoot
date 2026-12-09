@@ -99,7 +99,7 @@ impl EntmootApp {
                 .push(section_label("VOICE BITRATE CAP"))
                 .push(presets)
                 .push(
-                    text("Saved with the channel; not applied to voice yet.")
+                    text("Everyone here sends voice at this bitrate or below.")
                         .size(11)
                         .color(theme::TEXT_MUTED),
                 );

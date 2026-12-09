@@ -72,6 +72,22 @@ impl EntmootApp {
             })
     }
 
+    /// Says when the joined voice channel's cap lowers the bitrate picked above.
+    pub(crate) fn view_bitrate_cap_note(&self) -> Option<Element<'_, Message>> {
+        let capped_channel = self.connected.as_ref().and_then(|conn| {
+            let channel_id = conn.active_voice_channel.as_deref()?;
+            let channel = conn.channels.iter().find(|c| c.id == channel_id)?;
+            (conn.voice_bitrate_kbps < self.bitrate_kbps)
+                .then_some((channel.name.as_str(), conn.voice_bitrate_kbps))
+        });
+        capped_channel.map(|(name, kbps)| {
+            text(format!("{name} caps voice at {kbps} kbps."))
+                .size(12)
+                .color(theme::WARN_AMBER)
+                .into()
+        })
+    }
+
     pub(super) fn view_audio_settings(&self) -> Element<'_, Message> {
         let input_opts = self.device_options(AudioDeviceKind::Input);
         let output_opts = self.device_options(AudioDeviceKind::Output);
@@ -229,77 +245,79 @@ impl EntmootApp {
             );
         }
 
-        let dsp_card = container(
-            column![
-                text("Voice Processing (DSP)")
-                    .size(16)
-                    .color(theme::TEXT_PRIMARY),
-                row![
-                    text("Noise Suppression:").size(12).color(theme::TEXT_MUTED),
-                    button(text("DeepFilterNet").size(12))
-                        .padding([5, 10])
-                        .style(theme::toggle_button(
-                            false,
-                            self.dsp_config.noise_suppression == NoiseSuppressionMode::DeepFilter,
-                        ))
-                        .on_press(Message::SetNoiseSuppression(
-                            NoiseSuppressionMode::DeepFilter
-                        )),
-                    button(text("RNNoise (Light)").size(12))
-                        .padding([5, 10])
-                        .style(theme::toggle_button(
-                            false,
-                            self.dsp_config.noise_suppression == NoiseSuppressionMode::Neural,
-                        ))
-                        .on_press(Message::SetNoiseSuppression(NoiseSuppressionMode::Neural)),
-                    button(text("Classic").size(12))
-                        .padding([5, 10])
-                        .style(theme::toggle_button(
-                            false,
-                            self.dsp_config.noise_suppression == NoiseSuppressionMode::Classic,
-                        ))
-                        .on_press(Message::SetNoiseSuppression(NoiseSuppressionMode::Classic)),
-                    button(text("Off (Studio)").size(12))
-                        .padding([5, 10])
-                        .style(theme::toggle_button(
-                            false,
-                            self.dsp_config.noise_suppression == NoiseSuppressionMode::Off,
-                        ))
-                        .on_press(Message::SetNoiseSuppression(NoiseSuppressionMode::Off)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                row![
-                    button(text("AEC3 Echo Cancellation").size(12))
-                        .padding([5, 10])
-                        .style(theme::toggle_button(
-                            false,
-                            self.dsp_config.echo_cancellation,
-                        ))
-                        .on_press(Message::ToggleAec),
-                    button(text("AGC2 Auto Gain").size(12))
-                        .padding([5, 10])
-                        .style(theme::toggle_button(
-                            false,
-                            self.dsp_config.auto_gain_control,
-                        ))
-                        .on_press(Message::ToggleAgc),
-                    button(text("High-Pass Filter (80 Hz)").size(12))
-                        .padding([5, 10])
-                        .style(theme::toggle_button(
-                            false,
-                            self.dsp_config.high_pass_filter,
-                        ))
-                        .on_press(Message::ToggleHpf),
-                ]
-                .spacing(8),
-                bitrate_row,
+        let mut dsp_col = column![
+            text("Voice Processing (DSP)")
+                .size(16)
+                .color(theme::TEXT_PRIMARY),
+            row![
+                text("Noise Suppression:").size(12).color(theme::TEXT_MUTED),
+                button(text("DeepFilterNet").size(12))
+                    .padding([5, 10])
+                    .style(theme::toggle_button(
+                        false,
+                        self.dsp_config.noise_suppression == NoiseSuppressionMode::DeepFilter,
+                    ))
+                    .on_press(Message::SetNoiseSuppression(
+                        NoiseSuppressionMode::DeepFilter
+                    )),
+                button(text("RNNoise (Light)").size(12))
+                    .padding([5, 10])
+                    .style(theme::toggle_button(
+                        false,
+                        self.dsp_config.noise_suppression == NoiseSuppressionMode::Neural,
+                    ))
+                    .on_press(Message::SetNoiseSuppression(NoiseSuppressionMode::Neural)),
+                button(text("Classic").size(12))
+                    .padding([5, 10])
+                    .style(theme::toggle_button(
+                        false,
+                        self.dsp_config.noise_suppression == NoiseSuppressionMode::Classic,
+                    ))
+                    .on_press(Message::SetNoiseSuppression(NoiseSuppressionMode::Classic)),
+                button(text("Off (Studio)").size(12))
+                    .padding([5, 10])
+                    .style(theme::toggle_button(
+                        false,
+                        self.dsp_config.noise_suppression == NoiseSuppressionMode::Off,
+                    ))
+                    .on_press(Message::SetNoiseSuppression(NoiseSuppressionMode::Off)),
             ]
-            .spacing(10),
-        )
-        .padding(18)
-        .width(Length::Fill)
-        .style(theme::card_style);
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                button(text("AEC3 Echo Cancellation").size(12))
+                    .padding([5, 10])
+                    .style(theme::toggle_button(
+                        false,
+                        self.dsp_config.echo_cancellation,
+                    ))
+                    .on_press(Message::ToggleAec),
+                button(text("AGC2 Auto Gain").size(12))
+                    .padding([5, 10])
+                    .style(theme::toggle_button(
+                        false,
+                        self.dsp_config.auto_gain_control,
+                    ))
+                    .on_press(Message::ToggleAgc),
+                button(text("High-Pass Filter (80 Hz)").size(12))
+                    .padding([5, 10])
+                    .style(theme::toggle_button(
+                        false,
+                        self.dsp_config.high_pass_filter,
+                    ))
+                    .on_press(Message::ToggleHpf),
+            ]
+            .spacing(8),
+            bitrate_row,
+        ]
+        .spacing(10);
+        if let Some(note) = self.view_bitrate_cap_note() {
+            dsp_col = dsp_col.push(note);
+        }
+        let dsp_card = container(dsp_col)
+            .padding(18)
+            .width(Length::Fill)
+            .style(theme::card_style);
 
         // Local Mic Test loopback card
         let meter_db = if self.mic_test_running {
