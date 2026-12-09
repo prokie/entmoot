@@ -186,6 +186,25 @@ impl BlobStore {
         self.temp_dir.join(format!("{id}.part"))
     }
 
+    /// Stores `data`, made by the server itself (such as a thumbnail), as a blob and returns its
+    /// hash. Returns `Ok(None)` if the size limit or quota leaves no room for it.
+    pub async fn store_bytes(&self, data: &[u8]) -> io::Result<Option<BlobHash>> {
+        let hash = BlobHash::from_bytes(*blake3::hash(data).as_bytes());
+        if self.size_of(&hash).await?.is_some() {
+            return Ok(Some(hash));
+        }
+        let Ok(reservation) = self.reserve(data.len() as u64) else {
+            return Ok(None);
+        };
+        let temp = self.temp_path();
+        if let Err(e) = tokio::fs::write(&temp, data).await {
+            let _ = tokio::fs::remove_file(&temp).await;
+            return Err(e);
+        }
+        self.commit(reservation, &hash, &temp).await?;
+        Ok(Some(hash))
+    }
+
     /// Moves a verified upload from `temp` into place as blob `hash` and counts its reserved
     /// space as stored. Returns `true` if the blob was already stored, in which case `temp` is
     /// deleted and the reservation released.
@@ -297,6 +316,19 @@ mod tests {
             store.reserve(40).unwrap_err(),
             BlobRefusal::QuotaExceeded { free_bytes: 39 }
         );
+    }
+
+    #[tokio::test]
+    async fn server_made_blobs_are_stored_once_within_the_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(dir.path(), LIMITS).unwrap();
+        let hash = store.store_bytes(&[1; 60]).await.unwrap().unwrap();
+        assert_eq!(hash, hash_of(&[1; 60]));
+        assert_eq!(store.store_bytes(&[1; 60]).await.unwrap(), Some(hash));
+        assert_eq!(store.stored_bytes(), 60);
+        // Only 90 of the 150 quota bytes are left.
+        assert_eq!(store.store_bytes(&[2; 100]).await.unwrap(), None);
+        assert_eq!(store.stored_bytes(), 60);
     }
 
     #[tokio::test]

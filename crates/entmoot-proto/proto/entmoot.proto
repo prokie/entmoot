@@ -317,12 +317,17 @@ message VoiceRoomEvent {
 
 message AttachmentInfo {
   string id = 1;
+  // BLAKE3 hash of the file's blob, for downloading it.
   string blob_hash = 2;
   string filename = 3;
+  // `image/*` only for PNG, JPEG, GIF and WebP files the server could read.
   string mime_type = 4;
   uint64 size_bytes = 5;
+  // Images only: their displayed size.
   optional uint32 width = 6;
   optional uint32 height = 7;
+  // Images only: blob of a WebP thumbnail fitting in 512x512, absent if the image could not be
+  // decoded.
   optional string thumb_hash = 8;
 }
 
@@ -344,10 +349,20 @@ message ChatMessage {
   repeated ReactionSummary reactions = 10;
 }
 
+// An uploaded blob to attach to a new message.
+message NewAttachment {
+  string blake3_hash = 1;
+  // Shown to readers; the server keeps only the last path component.
+  string filename = 2;
+}
+
 message SendMessageRequest {
   string channel_id = 1;
+  // May be empty when the message has attachments.
   string content = 2;
   optional string reply_to_id = 3;
+  // Up to 10 files, uploaded beforehand on blob streams.
+  repeated NewAttachment attachments = 4;
 }
 
 message SendMessageResponse {

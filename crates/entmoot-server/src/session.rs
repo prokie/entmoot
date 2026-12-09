@@ -33,6 +33,7 @@ use rand::Rng;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
+use crate::attachments::resolve_attachments;
 use crate::blob_transfer::run_blob_streams;
 use crate::blobs::BlobStore;
 use crate::channels::{ChannelDirectory, ChannelError, ChannelUpdate};
@@ -851,16 +852,23 @@ async fn control_loop(
             }
 
             Some(client_envelope::Payload::SendMessage(req)) => {
-                match state
-                    .db
-                    .create_message(
-                        &req.channel_id,
-                        &user.id,
-                        &req.content,
-                        req.reply_to_id.as_deref(),
-                    )
-                    .await
-                {
+                let created =
+                    match resolve_attachments(&state.blobs, &state.db, &req.attachments).await {
+                        Ok(attachments) => {
+                            state
+                                .db
+                                .create_message(
+                                    &req.channel_id,
+                                    &user.id,
+                                    &req.content,
+                                    req.reply_to_id.as_deref(),
+                                    &attachments,
+                                )
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                match created {
                     Ok(msg) => {
                         let _ = state.chat_tx.send(ChatEvent {
                             event: Some(chat_event::Event::MessageCreated(msg.clone())),
@@ -1134,6 +1142,10 @@ fn chat_db_err_payload(user_id: &str, err: ChatDbError) -> server_envelope::Payl
         ChatDbError::Sqlx(e) => {
             warn!(%user_id, error = %e, "SQLite chat query error");
             error_payload("INTERNAL", "internal database error")
+        }
+        ChatDbError::Internal(e) => {
+            warn!(%user_id, error = %e, "chat storage error");
+            error_payload("INTERNAL", "internal storage error")
         }
     }
 }

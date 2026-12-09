@@ -23,6 +23,34 @@ pub const MAX_EMOJI_CHARS: usize = 32;
 /// Maximum messages returned in one `ListMessages` page.
 pub const MAX_LIST_MESSAGES_LIMIT: u32 = 100;
 
+/// What an uploaded image blob is (see `images::inspect_image`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobImageRow {
+    /// The image's MIME type.
+    pub mime_type: String,
+    /// Displayed width.
+    pub width: u32,
+    /// Displayed height.
+    pub height: u32,
+    /// Hash of its WebP thumbnail blob, if one could be made.
+    pub thumb_hash: Option<String>,
+}
+
+/// An uploaded file to attach to a new message, already checked against the blob store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentDraft {
+    /// The file's blob.
+    pub blob_hash: String,
+    /// Display name, without any directories.
+    pub filename: String,
+    /// MIME type.
+    pub mime_type: String,
+    /// Size in bytes.
+    pub size_bytes: u64,
+    /// Image size and thumbnail, for images.
+    pub image: Option<BlobImageRow>,
+}
+
 /// Domain errors returned by chat database operations, mapped directly to wire error codes.
 #[derive(Debug)]
 pub enum ChatDbError {
@@ -34,6 +62,8 @@ pub enum ChatDbError {
     InvalidArgument(String),
     /// Underlying SQLite failure.
     Sqlx(sqlx::Error),
+    /// Storage outside SQLite (the blob store) failed.
+    Internal(String),
 }
 
 impl From<sqlx::Error> for ChatDbError {
@@ -459,14 +489,17 @@ impl Database {
     }
 
     /// Inserts a persistent text message using a monotonic ULID, validating text channel & reply.
+    ///
+    /// `content` may be empty when the message has attachments.
     pub async fn create_message(
         &self,
         channel_id: &str,
         author_id: &str,
         content: &str,
         reply_to_id: Option<&str>,
+        attachments: &[AttachmentDraft],
     ) -> Result<ChatMessage, ChatDbError> {
-        let content = validate_message_content(content)?;
+        let content = validate_message_content(content, !attachments.is_empty())?;
 
         let channel_row = sqlx::query("SELECT kind FROM channels WHERE id = ?1")
             .bind(channel_id)
@@ -499,6 +532,7 @@ impl Database {
 
         let id = self.next_monotonic_ulid();
         let now_ms = unix_now_ms();
+        let mut tx = self.pool.begin().await?;
         sqlx::query(
             "INSERT INTO messages (id, channel_id, author_id, content, reply_to_id, created_at_ms) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -509,8 +543,28 @@ impl Database {
         .bind(content)
         .bind(clean_reply)
         .bind(now_ms)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        for attachment in attachments {
+            let image = attachment.image.as_ref();
+            sqlx::query(
+                "INSERT INTO attachments \
+                 (id, message_id, blob_hash, filename, mime_type, size_bytes, width, height, thumb_hash) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )
+            .bind(self.next_monotonic_ulid())
+            .bind(&id)
+            .bind(&attachment.blob_hash)
+            .bind(&attachment.filename)
+            .bind(&attachment.mime_type)
+            .bind(attachment.size_bytes as i64)
+            .bind(image.map(|i| i64::from(i.width)))
+            .bind(image.map(|i| i64::from(i.height)))
+            .bind(image.and_then(|i| i.thumb_hash.as_deref()))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
 
         self.load_message_by_id(&id)
             .await?
@@ -587,7 +641,12 @@ impl Database {
         actor_user_id: &str,
         new_content: &str,
     ) -> Result<ChatMessage, ChatDbError> {
-        let content = validate_message_content(new_content)?;
+        let has_attachments: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM attachments WHERE message_id = ?1)")
+                .bind(message_id)
+                .fetch_one(&self.pool)
+                .await?;
+        let content = validate_message_content(new_content, has_attachments)?;
         let row =
             sqlx::query("SELECT author_id FROM messages WHERE id = ?1 AND deleted_at_ms IS NULL")
                 .bind(message_id)
@@ -752,6 +811,47 @@ impl Database {
             .collect())
     }
 
+    /// What the image blob `blob_hash` is, or `None` if it is not an image or was never
+    /// inspected.
+    pub async fn blob_image(&self, blob_hash: &str) -> Result<Option<BlobImageRow>, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT mime_type, width, height, thumb_hash FROM blob_images WHERE blob_hash = ?1",
+        )
+        .bind(blob_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| {
+            let width: i64 = r.get("width");
+            let height: i64 = r.get("height");
+            BlobImageRow {
+                mime_type: r.get("mime_type"),
+                width: width.clamp(0, i64::from(u32::MAX)) as u32,
+                height: height.clamp(0, i64::from(u32::MAX)) as u32,
+                thumb_hash: r.get("thumb_hash"),
+            }
+        }))
+    }
+
+    /// Records what the image blob `blob_hash` is; a record made meanwhile is kept.
+    pub async fn insert_blob_image(
+        &self,
+        blob_hash: &str,
+        image: &BlobImageRow,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT OR IGNORE INTO blob_images (blob_hash, mime_type, width, height, thumb_hash) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(blob_hash)
+        .bind(&image.mime_type)
+        .bind(i64::from(image.width))
+        .bind(i64::from(image.height))
+        .bind(&image.thumb_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn load_message_by_id(
         &self,
         message_id: &str,
@@ -827,10 +927,11 @@ impl Database {
     }
 }
 
-fn validate_message_content(raw: &str) -> Result<&str, ChatDbError> {
+/// Trims a message's text and checks its length. It may be empty if the message has attachments.
+fn validate_message_content(raw: &str, has_attachments: bool) -> Result<&str, ChatDbError> {
     let trimmed = raw.trim();
     let len = trimmed.chars().count();
-    if len == 0 {
+    if len == 0 && !has_attachments {
         return Err(ChatDbError::InvalidArgument(
             "message content cannot be empty".into(),
         ));
@@ -1044,7 +1145,7 @@ mod tests {
 
         // Deleting a channel takes its messages and read markers with it.
         let msg = db
-            .create_message(&general.id, &owner.id, "hello", None)
+            .create_message(&general.id, &owner.id, "hello", None, &[])
             .await
             .unwrap();
         db.mark_read(&owner.id, &general.id, &msg.id).await.unwrap();

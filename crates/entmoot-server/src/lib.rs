@@ -1,8 +1,10 @@
+pub mod attachments;
 mod blob_transfer;
 pub mod blobs;
 pub mod channels;
 pub mod config;
 pub mod db;
+pub mod images;
 pub mod presence;
 pub mod session;
 mod video_relay;

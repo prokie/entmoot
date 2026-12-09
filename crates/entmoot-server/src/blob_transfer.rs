@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
+use crate::attachments::inspect_upload;
 use crate::blobs::BlobRefusal;
 use crate::session::ServerState;
 
@@ -153,6 +154,8 @@ async fn receive_upload(
 
     if let Some(size) = state.blobs.size_of(&hash).await.map_err(internal)? {
         debug!(%user_id, %hash, size, "upload skipped; blob already stored");
+        // Blobs stored before images were inspected get their thumbnail now.
+        inspect_upload(&state.blobs, &state.db, &hash).await;
         return respond(send, stored(size, true)).await;
     }
 
@@ -203,6 +206,9 @@ async fn receive_upload(
     } else {
         info!(%user_id, %hash, size, "stored blob");
     }
+    // Images get their size and thumbnail recorded before the uploader is told the blob is
+    // stored, so a message attaching it right after finds them.
+    inspect_upload(&state.blobs, &state.db, &hash).await;
     respond(send, stored(size, already_stored)).await
 }
 

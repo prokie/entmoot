@@ -18,11 +18,11 @@ use entmoot_proto::wire::{
     ClientCapabilities, ClientEnvelope, ClientHello, CreateChannelRequest, CreateInviteRequest,
     CreateInviteResponse, DeleteChannelRequest, DeleteMessageRequest, EditMessageRequest,
     JoinVoiceRequest, JoinVoiceResponse, LeaveVoiceRequest, ListChannelsRequest,
-    ListMessagesRequest, ListUsersRequest, MarkReadRequest, Ping, ReactionSummary, ReadStateInfo,
-    RequestKeyframe, Role, SendMessageRequest, ServerAuthResponse, ServerChallenge, ServerEnvelope,
-    SetVoiceStateRequest, StartVideoStreamRequest, StopVideoStreamRequest, SubscribeVideoRequest,
-    ToggleReactionRequest, UnsubscribeVideoRequest, UpdateChannelRequest, UserInfo,
-    VideoStreamInfo, VoiceChannelParticipants, VoiceRoomEvent, client_envelope,
+    ListMessagesRequest, ListUsersRequest, MarkReadRequest, NewAttachment, Ping, ReactionSummary,
+    ReadStateInfo, RequestKeyframe, Role, SendMessageRequest, ServerAuthResponse, ServerChallenge,
+    ServerEnvelope, SetVoiceStateRequest, StartVideoStreamRequest, StopVideoStreamRequest,
+    SubscribeVideoRequest, ToggleReactionRequest, UnsubscribeVideoRequest, UpdateChannelRequest,
+    UserInfo, VideoStreamInfo, VoiceChannelParticipants, VoiceRoomEvent, client_envelope,
     server_auth_response, server_envelope,
 };
 use thiserror::Error;
@@ -782,11 +782,25 @@ impl ClientSession {
         content: impl Into<String>,
         reply_to_id: Option<String>,
     ) -> Result<ChatMessage, ClientError> {
+        self.send_message_with_attachments(channel_id, content, reply_to_id, Vec::new())
+            .await
+    }
+
+    /// Sends a new message with files uploaded beforehand through [`Self::blob_transport`].
+    /// `content` may be empty when there are attachments.
+    pub async fn send_message_with_attachments(
+        &mut self,
+        channel_id: impl Into<String>,
+        content: impl Into<String>,
+        reply_to_id: Option<String>,
+        attachments: Vec<NewAttachment>,
+    ) -> Result<ChatMessage, ClientError> {
         match self
             .request(client_envelope::Payload::SendMessage(SendMessageRequest {
                 channel_id: channel_id.into(),
                 content: content.into(),
                 reply_to_id,
+                attachments,
             }))
             .await?
         {
