@@ -30,6 +30,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::blobs::BlobTransport;
 use crate::identity::ClientIdentity;
 
 /// Asynchronous server-pushed events delivered over the control stream (`reply_to == 0`).
@@ -119,6 +120,23 @@ pub enum ClientError {
     /// Server closed the control stream before replying to an in-flight RPC.
     #[error("control stream closed while awaiting server reply")]
     Disconnected,
+    /// A QUIC stream was used after it was finished or reset.
+    #[error("QUIC stream already closed: {0}")]
+    StreamClosed(#[from] quinn::ClosedStream),
+    /// The server did not answer or make progress in time.
+    #[error("timed out waiting for {0}")]
+    Timeout(&'static str),
+    /// A downloaded blob's bytes do not hash to the requested hash.
+    #[error("downloaded blob does not match its hash")]
+    BlobHashMismatch,
+    /// A blob download ended with a different number of bytes than announced.
+    #[error("blob download announced {expected} bytes but delivered {received}")]
+    BlobSizeMismatch {
+        /// Bytes the server announced.
+        expected: u64,
+        /// Bytes received.
+        received: u64,
+    },
     /// Server sent a reply that did not match the pending request.
     #[error("unexpected response from server: {0}")]
     UnexpectedResponse(String),
@@ -997,6 +1015,12 @@ impl ClientSession {
             tx_bytes: stats.udp_tx.bytes,
             rx_bytes: stats.udp_rx.bytes,
         }
+    }
+
+    /// Returns a cloneable [`BlobTransport`] for uploads and downloads on this session's QUIC
+    /// connection.
+    pub fn blob_transport(&self) -> BlobTransport {
+        BlobTransport::new(self.connection.clone())
     }
 
     /// Returns a cloneable [`VideoStreamTransport`] sharing this session's QUIC connection.

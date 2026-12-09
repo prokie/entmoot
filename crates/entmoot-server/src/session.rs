@@ -33,6 +33,8 @@ use rand::Rng;
 use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
+use crate::blob_transfer::run_blob_streams;
+use crate::blobs::BlobStore;
 use crate::channels::{ChannelDirectory, ChannelError, ChannelUpdate};
 use crate::db::{ChatDbError, Database, UserRow, unix_now_us};
 use crate::presence::OnlineRoster;
@@ -48,6 +50,8 @@ pub struct ServerState {
     pub db: Database,
     /// Channel changes and their push to connected clients.
     pub channels: ChannelDirectory,
+    /// Uploaded files, by BLAKE3 hash.
+    pub blobs: BlobStore,
     /// Live online presence tracker.
     pub roster: OnlineRoster,
     /// Zero-decode passthrough SFU router.
@@ -302,6 +306,13 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
         connection_id,
     ));
 
+    // Blob uploads and downloads, each on its own bidirectional stream.
+    let blob_streams_task = tokio::spawn(run_blob_streams(
+        conn.clone(),
+        Arc::clone(&state),
+        user.id.clone(),
+    ));
+
     // Datagram ingress loop: parses only the 18-byte header and fans out zero-copy Bytes.
     let dgram_conn = conn.clone();
     let dgram_sfu = Arc::clone(&state.sfu);
@@ -330,6 +341,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
     // Cleanup order: stop media ingress, leave voice/video room, close push channels, mark offline.
     datagram_task.abort();
     video_ingress_task.abort();
+    blob_streams_task.abort();
     state.sfu.leave_voice(&user.id, connection_id).await;
     drop(video_tx);
     drop(voice_ev_tx);

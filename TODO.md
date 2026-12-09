@@ -19,9 +19,10 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [x] Channel creation and management dialogs in `entmoot-app`: Admins and Owners create, rename, reorder and delete channels (`UpdateChannel` / `DeleteChannel`), and the server pushes the channel list to every client after each change. Deleting a voice channel removes everyone in it.
 - [x] Voice channel bitrate caps: clients send voice at their preferred bitrate lowered to the channel's `bitrate_cap_kbps`, and follow cap changes live. The voice bar and audio settings show when the cap applies. Clients apply the cap themselves; the SFU does not check it.
 - [x] Syntax highlighting in Markdown code blocks (`iced` `"highlighter"` feature, with bat's extended syntax set). Messages with code blocks are parsed off the UI thread, since highlighting one can take tens of milliseconds.
-- [ ] Chunked file uploads and downloads on dedicated QUIC bi-di streams, at the lowest priority so large uploads never cause voice jitter.
-- [ ] `blake3` content-addressed blob store (`./data/blobs/<xx>/<blake3>`) with deduplication, a per-file size limit and a total disk quota.
+- [x] Chunked file uploads and downloads (`BlobTransport` in `entmoot-client-core`), each on its own QUIC bi-di stream at the lowest send priority: quinn packs voice datagrams first, then streams by priority, so file bytes never go ahead of voice, control or video on the connection. A full uplink's router queue can still delay voice; that is shared with the video item in Phase 4.
+- [x] `blake3` content-addressed blob store (`./data/blobs/<xx>/<blake3>`) with deduplication (re-uploads send nothing), a per-file size limit and a total disk quota (`max_file_size_mb`, `blob_quota_gb`). Any member can download a blob whose hash they know, which is fine until per-channel permissions exist.
 - [ ] Server-side WebP thumbnails for uploaded images, and attachment linking on `SendMessage` (`attachments` table).
+- [ ] Delete blobs that no message or avatar references (uploads abandoned before sending a message, deleted messages).
 - [ ] Inline image viewer, attachment cards, file picker, drag-and-drop and clipboard image paste in `entmoot-app`.
 - [ ] User avatars (set on join, stored as a blob; `users.avatar_blob_hash` is unused today).
 

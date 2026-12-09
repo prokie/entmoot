@@ -11,8 +11,8 @@ bind_addr = "0.0.0.0:4433"
 # reachable from the internet (forward UDP port 4433 to this machine if it is behind a router).
 public_host = "CHANGE-ME.example.com"
 
-# Database, TLS certificate and key. Back this directory up: losing `tls/` changes the
-# server's fingerprint, and everyone has to be invited again.
+# Database, TLS certificate and key, and uploaded files. Back this directory up: losing `tls/`
+# changes the server's fingerprint, and everyone has to be invited again.
 data_dir = "/var/lib/entmoot"
 
 # Optional: use your own certificate and key instead of the generated self-signed pair.
@@ -27,3 +27,9 @@ max_egress_mbps = 900
 
 # How long a new connection gets to authenticate, in milliseconds.
 auth_timeout_ms = 10000
+
+# Largest file members can upload, in MiB.
+max_file_size_mb = 1024
+
+# Disk space all uploaded files together may use, in GiB. Uploads are refused once it is full.
+blob_quota_gb = 20

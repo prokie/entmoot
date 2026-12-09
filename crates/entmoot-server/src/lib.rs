@@ -1,3 +1,5 @@
+mod blob_transfer;
+pub mod blobs;
 pub mod channels;
 pub mod config;
 pub mod db;
@@ -18,6 +20,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+use crate::blobs::BlobStore;
 use crate::channels::ChannelDirectory;
 use crate::config::ServerConfig;
 use crate::db::Database;
@@ -64,7 +67,7 @@ impl RunningServer {
 
 /// Initializes storage, TLS material, default channels, and starts accepting QUIC connections.
 pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
-    std::fs::create_dir_all(config.blobs_dir())?;
+    let blobs = BlobStore::open(&config.blobs_dir(), config.blob_limits())?;
 
     let mut sans = config.extra_tls_sans.clone();
     if !sans.contains(&config.public_host) {
@@ -114,6 +117,7 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         fingerprint,
         db: db.clone(),
         channels: ChannelDirectory::new(db.clone()),
+        blobs,
         roster: OnlineRoster::default(),
         sfu,
         chat_tx,

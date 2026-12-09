@@ -89,6 +89,7 @@ Database migrations run automatically on start.
 Everything is in the data directory:
 - `entmoot.db` holds users, channels and messages.
 - `tls/` holds the server's certificate and key.
+- `blobs/` holds uploaded files. `max_file_size_mb` and `blob_quota_gb` in the config limit how big they get.
 
 To back up, stop the server, copy the directory, and start it again.
 

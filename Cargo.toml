@@ -34,6 +34,8 @@ ashpd = { version = "0.14", default-features = false, features = [
     "screencast",
 ] }
 base64 = "0.23.1"
+# BLAKE3 content hashes of uploaded blobs.
+blake3 = "1.8.9"
 bindgen = { version = "0.73.2", default-features = false, features = [
     "runtime",
 ] }

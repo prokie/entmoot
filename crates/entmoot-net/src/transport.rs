@@ -11,6 +11,18 @@ use crate::tls::{
     ServerTlsMaterial, TlsTrustMode, TofuCertVerifier, crypto_provider, ensure_crypto_provider,
 };
 
+/// Blob uploads and downloads a client may run at once on one connection. Further transfers
+/// wait in `open_bi()` until one finishes.
+pub const MAX_CONCURRENT_BLOB_STREAMS: u32 = 8;
+
+/// Send priority of blob transfer streams: below the control stream (`0`) and video GOP streams
+/// (positive), so file bytes only fill room voice, control and video leave. Voice datagrams
+/// always go before any stream data.
+pub const BLOB_STREAM_PRIORITY: i32 = i32::MIN;
+
+/// Size of each read and write while moving blob bytes.
+pub const BLOB_CHUNK_BYTES: usize = 64 * 1024;
+
 /// Builds the shared client QUIC `TransportConfig` tuned for low-latency voice and high-bitrate
 /// gigabit video:
 /// - BBR congestion control (avoids CUBIC collapse under application-limited video)
@@ -25,8 +37,13 @@ pub fn build_transport_config() -> TransportConfig {
 
 /// Builds the server QUIC `TransportConfig`: identical media/BBR tuning without server-initiated
 /// keepalives so idle or unauthenticated peers reliably hit the 30s idle timeout.
+///
+/// Clients may open the control stream plus [`MAX_CONCURRENT_BLOB_STREAMS`] bidirectional
+/// streams.
 pub fn build_server_transport_config() -> TransportConfig {
-    build_base_transport_config()
+    let mut cfg = build_base_transport_config();
+    cfg.max_concurrent_bidi_streams(VarInt::from_u32(1 + MAX_CONCURRENT_BLOB_STREAMS));
+    cfg
 }
 
 fn build_base_transport_config() -> TransportConfig {

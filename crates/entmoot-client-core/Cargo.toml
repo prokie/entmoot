@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+blake3.workspace = true
 bytes.workspace = true
 directories.workspace = true
 ed25519-dalek.workspace = true

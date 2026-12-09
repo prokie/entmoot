@@ -418,6 +418,54 @@ message ChatEvent {
   }
 }
 
+// --- Blob transfer streams ---
+//
+// After auth, every upload or download opens its own bidirectional stream. The client sends one
+// `BlobStreamRequest` frame and the server answers with `BlobStreamResponse` frames; raw blob
+// bytes follow where noted. Hashes are BLAKE3, as 64 lowercase hex characters.
+
+message UploadBlobRequest {
+  string blake3_hash = 1;
+  uint64 size_bytes = 2;
+}
+
+message DownloadBlobRequest {
+  string blake3_hash = 1;
+}
+
+message BlobStreamRequest {
+  oneof request {
+    UploadBlobRequest upload = 1;
+    DownloadBlobRequest download = 2;
+  }
+}
+
+// Upload: the server does not have the blob yet. Send exactly `size_bytes` raw bytes, then finish
+// the stream; a `BlobStreamResponse` with the outcome follows.
+message BlobUploadReady {}
+
+// Upload: the blob is stored; nothing more follows.
+message BlobStored {
+  string blake3_hash = 1;
+  uint64 size_bytes = 2;
+  // The server already had the blob, so no bytes were sent.
+  bool already_stored = 3;
+}
+
+// Download: `size_bytes` raw bytes follow, then the stream ends.
+message BlobDownloadStart {
+  uint64 size_bytes = 1;
+}
+
+message BlobStreamResponse {
+  oneof result {
+    BlobUploadReady upload_ready = 1;
+    BlobStored stored = 2;
+    BlobDownloadStart download_start = 3;
+    ErrorResponse error = 4;
+  }
+}
+
 message ClientEnvelope {
   uint64 request_id = 1;
   oneof payload {
