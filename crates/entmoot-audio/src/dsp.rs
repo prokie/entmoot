@@ -477,6 +477,23 @@ fn log_sonora_error(error_logged: &mut bool, error: &sonora::Error) {
 /// and shares the model's weights.
 static DEEP_FILTER_MODELS: [OnceLock<Mutex<DfTract>>; 2] = [OnceLock::new(), OnceLock::new()];
 
+/// Held while a [`DeepFilter`] of the matching channel count runs its model. The clones also
+/// share the buffers that `deep-filter-rt` writes the encoder's input features into, through a
+/// raw pointer: two filters running at once would mix up each other's features. Each run
+/// writes all of them before reading any, so taking turns is enough.
+static DEEP_FILTER_RUNS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
+
+/// DeepFilterNet3's output lags its input by this many 10 ms subframes (1440 samples).
+const DEEP_FILTER_DELAY_SUBFRAMES: usize = 3;
+
+/// Average speech level, in dBFS, that [`DeepFilter`] raises a quieter voice to. DeepFilterNet3
+/// removes more of a voice the quieter it is, and below about -50 dBFS all of it, whatever the
+/// noise. Voices at this level or louder pass unchanged.
+const DEEP_FILTER_TARGET_DBFS: f32 = -35.0;
+
+/// Most [`DeepFilter`] raises its input by, in dB.
+const DEEP_FILTER_MAX_GAIN_DB: f32 = 40.0;
+
 /// DeepFilterNet3 noise suppression in a [`VoiceDspChain`].
 enum DeepFilterState {
     /// Another mode is selected, or DeepFilterNet3 failed to load.
@@ -505,11 +522,83 @@ impl DeepFilterState {
     }
 }
 
+/// The average level of speech in a microphone signal, leaving out pauses and background noise.
+///
+/// It moves slowly: DeepFilterNet3 normalizes its input over about a second and keeps recurrent
+/// state, so a gain that follows syllables or pauses changes what it removes.
+struct SpeechLevel {
+    /// Background noise level in dBFS: drops to any quieter subframe and rises 5 dB a second.
+    noise_floor_db: f32,
+    /// Average level of the speech subframes in dBFS.
+    speech_db: f32,
+    /// Speech subframes averaged so far, up to [`Self::AVERAGED_SUBFRAMES`].
+    speech_subframes: u32,
+}
+
+impl SpeechLevel {
+    /// The average weighs the last 2 s of speech; until then, all of it evenly, so it settles
+    /// within the first words.
+    const AVERAGED_SUBFRAMES: u32 = 200;
+    /// No gain until this much speech (200 ms) is averaged: the first subframes are mostly soft
+    /// word onsets, which would briefly raise a voice that needs no gain.
+    const MIN_SPEECH_SUBFRAMES: u32 = 20;
+    /// A subframe this much louder than the noise floor is speech.
+    const SPEECH_ABOVE_NOISE_DB: f32 = 10.0;
+    /// Most one subframe counts as away from the average, so a cough barely moves it.
+    const MAX_STEP_DB: f32 = 10.0;
+    /// Quieter subframes are digital silence, such as a muted device: neither noise nor speech.
+    const SILENCE_DBFS: f32 = -100.0;
+
+    const fn new() -> Self {
+        Self {
+            noise_floor_db: 0.0,
+            speech_db: DEEP_FILTER_TARGET_DBFS,
+            speech_subframes: 0,
+        }
+    }
+
+    /// Takes the next 10 ms subframe's level in dBFS.
+    fn update(&mut self, subframe_db: f32) {
+        if subframe_db < Self::SILENCE_DBFS {
+            return;
+        }
+        self.noise_floor_db = subframe_db.min(self.noise_floor_db + 0.05);
+        if subframe_db > self.noise_floor_db + Self::SPEECH_ABOVE_NOISE_DB {
+            self.speech_subframes = (self.speech_subframes + 1).min(Self::AVERAGED_SUBFRAMES);
+            if self.speech_subframes == 1 {
+                // Only steps are limited, so the gain follows the level exactly: a voice 6 dB
+                // quieter gets 6 dB more.
+                self.speech_db = subframe_db;
+            } else {
+                let step =
+                    (subframe_db - self.speech_db).clamp(-Self::MAX_STEP_DB, Self::MAX_STEP_DB);
+                self.speech_db += step / self.speech_subframes as f32;
+            }
+        }
+    }
+
+    /// Gain in dB that raises the speech to [`DEEP_FILTER_TARGET_DBFS`], or 0 if it is that loud
+    /// or there has not been enough speech yet.
+    fn gain_db(&self) -> f32 {
+        if self.speech_subframes < Self::MIN_SPEECH_SUBFRAMES {
+            return 0.0;
+        }
+        (DEEP_FILTER_TARGET_DBFS - self.speech_db).clamp(0.0, DEEP_FILTER_MAX_GAIN_DB)
+    }
+}
+
 /// DeepFilterNet3 noise suppression for all capture channels, with a fresh state.
+///
+/// A quiet voice is raised to [`DEEP_FILTER_TARGET_DBFS`] going into the model and lowered by
+/// the same gain coming out, so the model keeps quiet speech and the level stays the same.
 struct DeepFilter {
     model: DfTract,
     /// Enhanced output of the current 10 ms subframe, planar.
     output: [[f32; DSP_SUBFRAME_SAMPLES]; 2],
+    speech_level: SpeechLevel,
+    /// Linear gains applied to the last subframes going in, newest last: the first one is
+    /// undone on the subframe coming out now.
+    gains: [f32; DEEP_FILTER_DELAY_SUBFRAMES + 1],
     /// Whether a processing error was logged, so a persistent one is logged only once.
     error_logged: bool,
 }
@@ -540,6 +629,8 @@ impl DeepFilter {
         Ok(Self {
             model,
             output: [[0.0; DSP_SUBFRAME_SAMPLES]; 2],
+            speech_level: SpeechLevel::new(),
+            gains: [1.0; DEEP_FILTER_DELAY_SUBFRAMES + 1],
             error_logged: false,
         })
     }
@@ -547,6 +638,47 @@ impl DeepFilter {
     /// Denoises one planar 10 ms subframe of every channel in place. The output lags the input
     /// by 30 ms. On an error the subframe passes through unchanged.
     fn process_in_place(&mut self, planar: &mut [[f32; DSP_SUBFRAME_SAMPLES]]) {
+        let gain = self.input_gain(planar);
+        self.gains.rotate_left(1);
+        self.gains[DEEP_FILTER_DELAY_SUBFRAMES] = gain;
+        for sample in planar.as_flattened_mut() {
+            *sample *= gain;
+        }
+
+        // The model's output is the subframe that went in 30 ms ago; on an error, this one.
+        let applied = if self.denoise(planar) {
+            self.gains[0]
+        } else {
+            gain
+        };
+        let undo = 1.0 / applied;
+        for sample in planar.as_flattened_mut() {
+            *sample *= undo;
+        }
+    }
+
+    /// Measures `planar` and returns the gain that raises the speech to
+    /// [`DEEP_FILTER_TARGET_DBFS`]: at least 1, so voices that loud pass unchanged, and never
+    /// more than takes the subframe to full scale, where the model's training audio ended.
+    fn input_gain(&mut self, planar: &[[f32; DSP_SUBFRAME_SAMPLES]]) -> f32 {
+        let samples = planar.as_flattened();
+        let (sum_squares, peak) = samples.iter().fold((0.0f32, 0.0f32), |(sum, peak), s| {
+            (sum + s * s, peak.max(s.abs()))
+        });
+        let mean_square = sum_squares / samples.len() as f32;
+        self.speech_level
+            .update(10.0 * mean_square.max(1e-12).log10());
+        let gain = 10f32.powf(self.speech_level.gain_db() / 20.0);
+        if peak > 0.0 {
+            gain.min(1.0 / peak).max(1.0)
+        } else {
+            gain
+        }
+    }
+
+    /// Runs one planar subframe through the model in place. Returns false, leaving `planar`
+    /// unchanged, on an error.
+    fn denoise(&mut self, planar: &mut [[f32; DSP_SUBFRAME_SAMPLES]]) -> bool {
         let ch = planar.len();
         let input = ArrayView2::from_shape((ch, DSP_SUBFRAME_SAMPLES), planar.as_flattened());
         let output = ArrayViewMut2::from_shape(
@@ -554,17 +686,26 @@ impl DeepFilter {
             &mut self.output.as_flattened_mut()[..ch * DSP_SUBFRAME_SAMPLES],
         );
         let result = match (input, output) {
-            (Ok(input), Ok(output)) => self.model.process(input, output).map_err(|e| e.to_string()),
+            (Ok(input), Ok(output)) => {
+                let _turn = DEEP_FILTER_RUNS[ch - 1]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                self.model.process(input, output).map_err(|e| e.to_string())
+            }
             (Err(e), _) | (_, Err(e)) => Err(e.to_string()),
         };
         match result {
-            Ok(_local_snr_db) => planar.copy_from_slice(&self.output[..ch]),
+            Ok(_local_snr_db) => {
+                planar.copy_from_slice(&self.output[..ch]);
+                return true;
+            }
             Err(e) if !self.error_logged => {
                 self.error_logged = true;
                 error!(error = %e, "DeepFilterNet3 failed; passing the microphone through");
             }
             Err(_) => {}
         }
+        false
     }
 }
 
@@ -721,6 +862,129 @@ mod tests {
                 "DeepFilterNet3 must remove broadband noise ({channels} ch: raw={raw:.4}, clean={clean:.4})"
             );
         }
+    }
+
+    #[test]
+    fn deep_filter_treats_a_quiet_voice_like_a_louder_one() {
+        // Without its input gain, DeepFilterNet3 deletes speech below about -50 dBFS outright.
+        let denoise = |level| {
+            let mut seed = 0x5EED_5EED_5EED_5EEDu64;
+            let noise = lcg_noise(&mut seed, 6 * SAMPLE_RATE as usize, level * 0.05);
+            let mut signal: Vec<f32> = voice(6.0, level)
+                .iter()
+                .zip(&noise)
+                .map(|(v, n)| v + n)
+                .collect();
+            let mut dsp = VoiceDspChain::new(1, deep_filter_only()).unwrap();
+            for frame in signal.as_chunks_mut::<DSP_SUBFRAME_SAMPLES>().0 {
+                dsp.process_capture_in_place(frame).unwrap();
+            }
+            rms(&signal[3 * SAMPLE_RATE as usize..])
+        };
+        let (louder, quiet) = (denoise(0.01), denoise(0.001));
+        assert!(
+            louder > 1e-4,
+            "DeepFilterNet3 deleted the louder voice ({louder:.6})"
+        );
+        let difference_db = 20.0 * (louder / quiet).log10();
+        assert!(
+            (difference_db - 20.0).abs() < 1.0,
+            "a voice 20 dB quieter came out {difference_db:.1} dB quieter"
+        );
+    }
+
+    #[test]
+    fn deep_filter_leaves_a_normal_voice_alone() {
+        let mut seed = 0x0A0A_0A0A_0A0A_0A0Au64;
+        let noise = lcg_noise(&mut seed, 4 * SAMPLE_RATE as usize, 0.005);
+        let signal: Vec<f32> = voice(4.0, 0.1)
+            .iter()
+            .zip(&noise)
+            .map(|(v, n)| v + n)
+            .collect();
+        let (mut raised, mut plain) = (signal.clone(), signal);
+        let mut filter = DeepFilter::new(1).unwrap();
+        for frame in raised.as_chunks_mut::<DSP_SUBFRAME_SAMPLES>().0 {
+            filter.process_in_place(std::slice::from_mut(frame));
+        }
+        let mut model = DeepFilter::new(1).unwrap();
+        for frame in plain.as_chunks_mut::<DSP_SUBFRAME_SAMPLES>().0 {
+            assert!(model.denoise(std::slice::from_mut(frame)));
+        }
+        assert_eq!(raised, plain);
+    }
+
+    #[test]
+    fn deep_filters_running_at_once_do_not_disturb_each_other() {
+        let signal = |mut seed: u64, level| -> Vec<f32> {
+            let noise = lcg_noise(&mut seed, 2 * SAMPLE_RATE as usize, level * 0.1);
+            voice(2.0, level)
+                .iter()
+                .zip(&noise)
+                .map(|(v, n)| v + n)
+                .collect()
+        };
+        let denoise = |mut signal: Vec<f32>, start: &std::sync::Barrier| {
+            let mut filter = DeepFilter::new(1).unwrap();
+            start.wait();
+            for frame in signal.as_chunks_mut::<DSP_SUBFRAME_SAMPLES>().0 {
+                assert!(filter.denoise(std::slice::from_mut(frame)));
+            }
+            signal
+        };
+        let (a, b) = (signal(1, 0.1), signal(2, 0.03));
+        let alone = std::sync::Barrier::new(1);
+        let (a_alone, b_alone) = (denoise(a.clone(), &alone), denoise(b.clone(), &alone));
+
+        let together = std::sync::Barrier::new(2);
+        let (a_together, b_together) = thread::scope(|scope| {
+            let a = scope.spawn(|| denoise(a, &together));
+            let b = scope.spawn(|| denoise(b, &together));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert!(a_together == a_alone, "the first filter's output changed");
+        assert!(b_together == b_alone, "the second filter's output changed");
+    }
+
+    /// Feeds `speech` to `level` for `seconds`, in 10 ms subframes alternating with `noise`
+    /// (both dBFS), as words with gaps between them.
+    fn talk(level: &mut SpeechLevel, speech: f32, noise: f32, seconds: f32) {
+        for i in 0..(seconds * 100.0) as usize {
+            level.update(if i % 4 == 3 { noise } else { speech });
+        }
+    }
+
+    #[test]
+    fn speech_level_raises_only_quiet_voices() {
+        let mut loud = SpeechLevel::new();
+        talk(&mut loud, -20.0, -60.0, 3.0);
+        assert_eq!(loud.gain_db(), 0.0);
+
+        let mut quiet = SpeechLevel::new();
+        talk(&mut quiet, -55.0, -80.0, 3.0);
+        assert!((quiet.gain_db() - 20.0).abs() < 0.5, "{}", quiet.gain_db());
+    }
+
+    #[test]
+    fn speech_level_holds_through_pauses_and_coughs() {
+        let mut level = SpeechLevel::new();
+        talk(&mut level, -55.0, -80.0, 3.0);
+        let settled = level.gain_db();
+
+        // 5 s of silence, then a cough or a desk bump: 300 ms 45 dB louder than the voice.
+        talk(&mut level, -80.0, -80.0, 5.0);
+        assert!((level.gain_db() - settled).abs() < 0.5, "pause moved it");
+        talk(&mut level, -10.0, -80.0, 0.3);
+        let after_cough = level.gain_db();
+        assert!(settled - after_cough < 4.0, "{after_cough} dB");
+
+        // A muted device sends digital silence, which is not quieter background noise.
+        talk(&mut level, -120.0, -120.0, 5.0);
+        talk(&mut level, -80.0, -80.0, 1.0);
+        assert!(
+            (level.gain_db() - after_cough).abs() < 0.5,
+            "noise counted as speech"
+        );
     }
 
     #[test]
