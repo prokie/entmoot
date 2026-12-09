@@ -327,9 +327,11 @@ impl EntmootApp {
                 .align_y(Alignment::Center),
             );
         } else {
-            let md_body =
-                markdown::view(&rendered.markdown, md_settings).map(Message::MarkdownLinkClicked);
-            card = card.push(md_body);
+            card = card.push(match &rendered.markdown {
+                Some(items) => markdown::view(items, md_settings).map(Message::MarkdownLinkClicked),
+                // Shown for the moment its code blocks are highlighted off the UI thread.
+                None => text(&msg.content).size(14).into(),
+            });
         }
 
         // Reaction pills

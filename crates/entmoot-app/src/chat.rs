@@ -19,21 +19,84 @@ pub const MESSAGE_PAGE_LIMIT: u32 = 50;
 pub struct RenderedMessage {
     /// Wire message metadata, author, timestamp, attachments, and reactions.
     pub msg: ChatMessage,
-    /// Cached Iced Markdown AST items parsed from `msg.content`.
-    pub markdown: Vec<markdown::Item>,
+    /// Cached Iced Markdown AST items parsed from `msg.content`, or `None` while a message with
+    /// code blocks is parsed by a [`MarkdownJob`].
+    pub markdown: Option<Vec<markdown::Item>>,
 }
 
 impl RenderedMessage {
-    /// Wraps a wire [`ChatMessage`] and parses its Markdown content once.
-    pub fn new(msg: ChatMessage) -> Self {
-        let markdown = markdown::parse(&msg.content).collect();
-        Self { msg, markdown }
+    /// Wraps a wire [`ChatMessage`] and parses its Markdown, or adds a job to `jobs` for it.
+    fn new(msg: ChatMessage, jobs: &mut Vec<MarkdownJob>) -> Self {
+        let mut rendered = Self {
+            msg,
+            markdown: None,
+        };
+        rendered.parse(jobs);
+        rendered
     }
 
-    /// Updates the message content/metadata in place and re-parses its Markdown.
-    pub fn update(&mut self, msg: ChatMessage) {
-        self.markdown = markdown::parse(&msg.content).collect();
+    /// Updates the message in place, parsing its Markdown again if the content changed.
+    fn update(&mut self, msg: ChatMessage, jobs: &mut Vec<MarkdownJob>) {
+        let content_changed = msg.content != self.msg.content;
         self.msg = msg;
+        if content_changed {
+            self.parse(jobs);
+        }
+    }
+
+    /// Parses the content right away, unless it has code blocks: highlighting them can take
+    /// tens of milliseconds, so they go to a [`MarkdownJob`] off the UI thread.
+    fn parse(&mut self, jobs: &mut Vec<MarkdownJob>) {
+        let content = &self.msg.content;
+        if content.contains("```") || content.contains("~~~") {
+            self.markdown = None;
+            jobs.push(MarkdownJob {
+                channel_id: self.msg.channel_id.clone(),
+                message_id: self.msg.id.clone(),
+                content: content.clone(),
+            });
+        } else {
+            self.markdown = Some(markdown::parse(content).collect());
+        }
+    }
+}
+
+/// A message's Markdown to parse off the UI thread, with syntax highlighting of its code blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownJob {
+    /// Channel of the message.
+    pub channel_id: String,
+    /// The message.
+    pub message_id: String,
+    /// The content to parse; the result is dropped if the message has changed since.
+    pub content: String,
+}
+
+/// The result of a [`MarkdownJob`].
+#[derive(Debug, Clone)]
+pub struct ParsedMarkdown {
+    /// The job that was run.
+    pub job: MarkdownJob,
+    /// The parsed Markdown.
+    pub items: Vec<markdown::Item>,
+}
+
+impl MarkdownJob {
+    /// Parses the content on a blocking thread. Returns `None` if parsing panicked, leaving the
+    /// message shown as plain text.
+    pub async fn run(self) -> Option<ParsedMarkdown> {
+        let content = self.content.clone();
+        match tokio::task::spawn_blocking(move || markdown::parse(&content).collect()).await {
+            Ok(items) => Some(ParsedMarkdown { job: self, items }),
+            Err(e) => {
+                tracing::error!(
+                    message_id = %self.message_id,
+                    error = %e,
+                    "Markdown parsing failed; showing the message as plain text"
+                );
+                None
+            }
+        }
     }
 }
 
@@ -80,6 +143,9 @@ pub struct ChatApplyOutcome {
     pub mark_read: Option<(String, String)>,
     /// True when the visible chat timeline should snap to the latest message at the bottom.
     pub snap_to_bottom: bool,
+    /// Messages whose Markdown the caller should parse with [`MarkdownJob::run`] and hand back
+    /// to [`ChatStore::apply_parsed_markdown`].
+    pub markdown_jobs: Vec<MarkdownJob>,
 }
 
 /// Per-server reactive chat store owning channel timelines, drafts, reply/edit state, and unread
@@ -192,11 +258,11 @@ impl ChatStore {
         state.loaded = true;
         state.has_more = has_more;
 
+        let mut outcome = ChatApplyOutcome::default();
         for msg in messages {
-            upsert_sorted_message(&mut state.messages, msg);
+            upsert_sorted_message(&mut state.messages, msg, &mut outcome.markdown_jobs);
         }
 
-        let mut outcome = ChatApplyOutcome::default();
         if is_initial && visible_channel == Some(channel_id.as_str()) {
             outcome.mark_read = self.mark_channel_visible(&channel_id);
             outcome.snap_to_bottom = true;
@@ -219,7 +285,8 @@ impl ChatStore {
                 let is_self = msg.author_id == self_user_id;
 
                 let state = self.channels.entry(channel_id.clone()).or_default();
-                let inserted_new = upsert_sorted_message(&mut state.messages, msg);
+                let inserted_new =
+                    upsert_sorted_message(&mut state.messages, msg, &mut outcome.markdown_jobs);
 
                 if visible_channel == Some(channel_id.as_str()) {
                     self.unread_counts.remove(&channel_id);
@@ -233,7 +300,7 @@ impl ChatStore {
                 if let Some(state) = self.channels.get_mut(&msg.channel_id)
                     && let Some(existing) = state.messages.iter_mut().find(|r| r.msg.id == msg.id)
                 {
-                    existing.update(msg);
+                    existing.update(msg, &mut outcome.markdown_jobs);
                 }
             }
             Some(chat_event::Event::MessageDeleted(del)) => {
@@ -271,6 +338,28 @@ impl ChatStore {
             None => {}
         }
         outcome
+    }
+
+    /// Stores Markdown parsed by a [`MarkdownJob`], unless the message was edited or deleted
+    /// since. Returns true if it is the newest message in its channel.
+    pub fn apply_parsed_markdown(&mut self, parsed: ParsedMarkdown) -> bool {
+        let ParsedMarkdown { job, items } = parsed;
+        let Some(state) = self.channels.get_mut(&job.channel_id) else {
+            return false;
+        };
+        let Some(index) = state
+            .messages
+            .iter()
+            .position(|r| r.msg.id == job.message_id)
+        else {
+            return false;
+        };
+        let rendered = &mut state.messages[index];
+        if rendered.msg.content != job.content {
+            return false;
+        }
+        rendered.markdown = Some(items);
+        index + 1 == state.messages.len()
     }
 
     /// Clears in-flight loading flags across channels (used if a `LoadMessages` RPC fails).
@@ -337,15 +426,19 @@ impl ChatStore {
 
 /// Inserts `msg` into a ULID-sorted chronological vector, updating in place if already present.
 /// Returns `true` if a new message was inserted.
-fn upsert_sorted_message(list: &mut Vec<RenderedMessage>, msg: ChatMessage) -> bool {
+fn upsert_sorted_message(
+    list: &mut Vec<RenderedMessage>,
+    msg: ChatMessage,
+    jobs: &mut Vec<MarkdownJob>,
+) -> bool {
     if let Some(existing) = list.iter_mut().find(|r| r.msg.id == msg.id) {
-        existing.update(msg);
+        existing.update(msg, jobs);
         return false;
     }
     let pos = list
         .binary_search_by(|r| r.msg.id.cmp(&msg.id))
         .unwrap_or_else(|idx| idx);
-    list.insert(pos, RenderedMessage::new(msg));
+    list.insert(pos, RenderedMessage::new(msg, jobs));
     true
 }
 
@@ -551,6 +644,114 @@ mod tests {
 
         store.retain_channels(|_| false);
         assert!(store.editing.is_none());
+    }
+
+    fn created(msg: ChatMessage) -> ChatEvent {
+        ChatEvent {
+            event: Some(chat_event::Event::MessageCreated(msg)),
+        }
+    }
+
+    fn edited(msg: ChatMessage) -> ChatEvent {
+        ChatEvent {
+            event: Some(chat_event::Event::MessageEdited(msg)),
+        }
+    }
+
+    const CODE: &str = "Look:\n```rust\nfn main() {}\n```";
+
+    #[test]
+    fn code_blocks_are_parsed_by_jobs_and_stale_results_dropped() {
+        let mut store = ChatStore::default();
+
+        // Plain Markdown is parsed right away.
+        let out =
+            store.apply_chat_event(created(sample_msg("01A", "ch", "bob", "*hi*")), "me", None);
+        assert!(out.markdown_jobs.is_empty());
+        assert!(store.channel("ch").unwrap().messages[0].markdown.is_some());
+
+        // Code blocks wait for a job.
+        let out = store.apply_chat_event(created(sample_msg("01B", "ch", "bob", CODE)), "me", None);
+        let job = MarkdownJob {
+            channel_id: "ch".into(),
+            message_id: "01B".into(),
+            content: CODE.into(),
+        };
+        assert_eq!(out.markdown_jobs, vec![job.clone()]);
+        assert!(store.channel("ch").unwrap().messages[1].markdown.is_none());
+
+        // Loading the same message again starts no second job.
+        let out = store.apply_messages_loaded(
+            "ch".into(),
+            Some("01C".into()),
+            vec![sample_msg("01B", "ch", "bob", CODE)],
+            false,
+            None,
+        );
+        assert!(out.markdown_jobs.is_empty());
+
+        // An edit made while the job ran makes its result stale.
+        let new_code = format!("{CODE}\nedited");
+        let out = store.apply_chat_event(
+            edited(sample_msg("01B", "ch", "bob", &new_code)),
+            "me",
+            None,
+        );
+        assert_eq!(out.markdown_jobs.len(), 1);
+        let parsed = |job: MarkdownJob| ParsedMarkdown {
+            items: markdown::parse(&job.content).collect(),
+            job,
+        };
+        assert!(!store.apply_parsed_markdown(parsed(job)));
+        assert!(store.channel("ch").unwrap().messages[1].markdown.is_none());
+
+        // The current result lands, on the newest message.
+        let job = out.markdown_jobs.into_iter().next().unwrap();
+        assert!(store.apply_parsed_markdown(parsed(job.clone())));
+        assert!(store.channel("ch").unwrap().messages[1].markdown.is_some());
+
+        // Results for deleted messages are dropped.
+        store.apply_chat_event(
+            ChatEvent {
+                event: Some(chat_event::Event::MessageDeleted(MessageDeleted {
+                    message_id: "01B".into(),
+                    channel_id: "ch".into(),
+                })),
+            },
+            "me",
+            None,
+        );
+        assert!(!store.apply_parsed_markdown(parsed(job)));
+    }
+
+    #[tokio::test]
+    async fn jobs_highlight_code_blocks_by_language() {
+        let job = MarkdownJob {
+            channel_id: "ch".into(),
+            message_id: "01A".into(),
+            content: CODE.into(),
+        };
+        let parsed = job.run().await.unwrap();
+        let lines = parsed
+            .items
+            .iter()
+            .find_map(|item| match item {
+                markdown::Item::CodeBlock {
+                    language, lines, ..
+                } => {
+                    assert_eq!(language.as_deref(), Some("rust"));
+                    Some(lines)
+                }
+                _ => None,
+            })
+            .expect("a code block");
+        let style = markdown::Style::from_palette(iced::Theme::Dark.palette());
+        let spans = lines[0].spans(style);
+        let colors: Vec<_> = spans.iter().map(|span| span.color).collect();
+        assert!(
+            colors.iter().any(|c| *c != colors[0]),
+            "`fn main() {{}}` should get more than one color: {colors:?}"
+        );
     }
 
     #[test]

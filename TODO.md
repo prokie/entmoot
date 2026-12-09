@@ -18,7 +18,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [x] Live presence: the server pushes online/offline changes, new members and renames to every connected client.
 - [x] Channel creation and management dialogs in `entmoot-app`: Admins and Owners create, rename, reorder and delete channels (`UpdateChannel` / `DeleteChannel`), and the server pushes the channel list to every client after each change. Deleting a voice channel removes everyone in it.
 - [x] Voice channel bitrate caps: clients send voice at their preferred bitrate lowered to the channel's `bitrate_cap_kbps`, and follow cap changes live. The voice bar and audio settings show when the cap applies. Clients apply the cap themselves; the SFU does not check it.
-- [ ] Syntax highlighting in Markdown code blocks (`iced` `"highlighter"` feature).
+- [x] Syntax highlighting in Markdown code blocks (`iced` `"highlighter"` feature, with bat's extended syntax set). Messages with code blocks are parsed off the UI thread, since highlighting one can take tens of milliseconds.
 - [ ] Chunked file uploads and downloads on dedicated QUIC bi-di streams, at the lowest priority so large uploads never cause voice jitter.
 - [ ] `blake3` content-addressed blob store (`./data/blobs/<xx>/<blake3>`) with deduplication, a per-file size limit and a total disk quota.
 - [ ] Server-side WebP thumbnails for uploaded images, and attachment linking on `SendMessage` (`attachments` table).

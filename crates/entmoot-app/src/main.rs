@@ -25,7 +25,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use channel_dialog::{ChannelDialog, ChannelDialogMsg, DialogOutcome};
-use chat::{ChatStore, EditTarget, MESSAGE_PAGE_LIMIT, ReplyTarget};
+use chat::{
+    ChatApplyOutcome, ChatStore, EditTarget, MESSAGE_PAGE_LIMIT, MarkdownJob, ParsedMarkdown,
+    ReplyTarget,
+};
 use entmoot_audio::{AudioDeviceInfo, MicTestSnapshot, NoiseSuppressionMode, VoiceDspConfig};
 use entmoot_client_core::{
     ClientCommand, ClientProfileStore, ClientUpdate, PttKey, PttStatus, SavedInputMode,
@@ -127,6 +130,8 @@ enum Message {
         emoji: String,
     },
     MarkdownLinkClicked(markdown::Uri),
+    /// A message's Markdown was parsed off the UI thread.
+    MarkdownParsed(Box<ParsedMarkdown>),
     JoinVoiceChannel(String),
     LeaveVoicePressed,
     ToggleSelfMute,
@@ -886,6 +891,18 @@ impl EntmootApp {
                 }
                 self.send_cmd(ClientCommand::ToggleReaction { message_id, emoji });
             }
+            Message::MarkdownParsed(parsed) => {
+                let visible = self.visible_text_channel_id();
+                let channel_id = parsed.job.channel_id.clone();
+                let newest = self
+                    .connected
+                    .as_mut()
+                    .is_some_and(|conn| conn.chat.apply_parsed_markdown(*parsed));
+                // The newest message's height changed after its arrival snapped to it.
+                if newest && visible.as_deref() == Some(channel_id.as_str()) {
+                    return operation::snap_to_end(CHAT_TIMELINE_ID);
+                }
+            }
             Message::MarkdownLinkClicked(uri) => {
                 self.status_toast = Some(format!("Copied link: {uri}"));
                 return clipboard::write(uri);
@@ -1155,6 +1172,29 @@ impl EntmootApp {
             }
         }
         Task::none()
+    }
+
+    /// Carries out what a [`ChatStore`] change asks for: persisting the read marker, snapping
+    /// the timeline to the bottom and parsing Markdown off the UI thread.
+    fn apply_chat_outcome(&self, outcome: ChatApplyOutcome) -> Task<Message> {
+        if let Some((channel_id, last_read_message_id)) = outcome.mark_read {
+            self.send_cmd(ClientCommand::MarkRead {
+                channel_id,
+                last_read_message_id,
+            });
+        }
+        let snap = if outcome.snap_to_bottom {
+            operation::snap_to_end(CHAT_TIMELINE_ID)
+        } else {
+            Task::none()
+        };
+        Task::batch(
+            outcome
+                .markdown_jobs
+                .into_iter()
+                .map(parse_markdown)
+                .chain([snap]),
+        )
     }
 
     fn handle_keyboard_ptt(&mut self, event: keyboard::Event) {
@@ -1569,15 +1609,7 @@ impl EntmootApp {
                     )
                 });
                 if let Some(outcome) = outcome {
-                    if let Some((ch_id, last_read_message_id)) = outcome.mark_read {
-                        self.send_cmd(ClientCommand::MarkRead {
-                            channel_id: ch_id,
-                            last_read_message_id,
-                        });
-                    }
-                    if outcome.snap_to_bottom {
-                        return operation::snap_to_end(CHAT_TIMELINE_ID);
-                    }
+                    return self.apply_chat_outcome(outcome);
                 }
             }
             ClientUpdate::ChatEvent(ev) => {
@@ -1587,15 +1619,7 @@ impl EntmootApp {
                     conn.chat.apply_chat_event(ev, &self_id, visible.as_deref())
                 });
                 if let Some(outcome) = outcome {
-                    if let Some((ch_id, last_read_message_id)) = outcome.mark_read {
-                        self.send_cmd(ClientCommand::MarkRead {
-                            channel_id: ch_id,
-                            last_read_message_id,
-                        });
-                    }
-                    if outcome.snap_to_bottom {
-                        return operation::snap_to_end(CHAT_TIMELINE_ID);
-                    }
+                    return self.apply_chat_outcome(outcome);
                 }
             }
             ClientUpdate::Error(err) => {
@@ -1672,6 +1696,11 @@ fn client_actor_stream() -> impl Stream<Item = Message> {
             }
         }
     })
+}
+
+/// Parses `job`'s Markdown off the UI thread and hands back the result.
+fn parse_markdown(job: MarkdownJob) -> Task<Message> {
+    Task::future(job.run()).and_then(|parsed| Task::done(Message::MarkdownParsed(Box::new(parsed))))
 }
 
 #[cfg(test)]

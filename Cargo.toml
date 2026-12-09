@@ -43,7 +43,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 deep-filter-rt = "0.2.0"
 directories = "6.0.0"
 ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pem"] }
-iced = { version = "0.14", features = ["tokio", "markdown"] }
+iced = { version = "0.14", features = ["tokio", "markdown", "highlighter"] }
 libc = "0.2.191"
 # Dev-only: validates `entmoot-app`'s WGSL; keep in step with the `wgpu` that `iced` uses.
 naga = { version = "27.0.3", features = ["wgsl-in"] }
@@ -113,4 +113,19 @@ opt-level = 3
 [profile.dev.package.realfft]
 opt-level = 3
 [profile.dev.package.rustfft]
+opt-level = 3
+
+# Syntax highlighting of chat code blocks runs on the UI thread; unoptimized, loading the syntax
+# set and highlighting a long block each take hundreds of milliseconds.
+[profile.dev.package.syntect]
+opt-level = 3
+[profile.dev.package.fancy-regex]
+opt-level = 3
+[profile.dev.package.regex-automata]
+opt-level = 3
+[profile.dev.package.regex-syntax]
+opt-level = 3
+[profile.dev.package.bincode]
+opt-level = 3
+[profile.dev.package.zlib-rs]
 opt-level = 3
