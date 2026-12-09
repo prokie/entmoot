@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+arboard.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 directories.workspace = true
@@ -15,6 +16,7 @@ entmoot-audio.workspace = true
 entmoot-net.workspace = true
 entmoot-proto.workspace = true
 entmoot-video.workspace = true
+image.workspace = true
 quinn.workspace = true
 rand.workspace = true
 rtrb.workspace = true

@@ -27,6 +27,12 @@ entmoot-video = { path = "crates/entmoot-video" }
 entmoot-client-core = { path = "crates/entmoot-client-core" }
 
 anyhow = "1.0.105"
+# Images pasted from the clipboard. `wayland-data-control` reads it natively on Wayland
+# compositors that support the protocol, falling back to X11 (XWayland) elsewhere.
+arboard = { version = "3.7.0", default-features = false, features = [
+    "image-data",
+    "wayland-data-control",
+] }
 ashpd = { version = "0.14", default-features = false, features = [
     "tokio",
     "camera",
@@ -45,8 +51,15 @@ clap = { version = "4.6.10", features = ["derive"] }
 deep-filter-rt = "0.2.0"
 directories = "6.0.0"
 ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pem"] }
-iced = { version = "0.14", features = ["tokio", "markdown", "highlighter"] }
-# Decodes uploaded images (for their size and thumbnails); formats chat apps commonly share.
+# `image-without-codecs`: the client core decodes images itself, off the UI thread.
+iced = { version = "0.14", features = [
+    "tokio",
+    "markdown",
+    "highlighter",
+    "image-without-codecs",
+] }
+# Decodes images (the server for sizes and thumbnails, the client for display); formats chat
+# apps commonly share.
 image = { version = "0.25.10", default-features = false, features = [
     "png",
     "jpeg",
@@ -77,6 +90,8 @@ rcgen = { version = "0.14.12", default-features = false, features = [
     "pem",
     "aws_lc_rs",
 ] }
+# Native open/save file dialogs (XDG portal on Linux).
+rfd = "0.18.0"
 rtrb = "0.4.1"
 rustls = { version = "0.23.48", default-features = false, features = [
     "aws_lc_rs",

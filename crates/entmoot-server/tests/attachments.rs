@@ -4,6 +4,7 @@ use std::time::Duration;
 use entmoot_client_core::blobs::upload_file;
 use entmoot_client_core::{
     BlobTransport, BlobUploadOutcome, ClientError, ClientIdentity, ClientSession, ServerEvent,
+    load_image, save_blob, server_cache_dir,
 };
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::InviteUri;
@@ -333,6 +334,97 @@ async fn blobs_nothing_uses_are_deleted_after_a_grace_period() {
             .deleted,
         0
     );
+
+    alice.close().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn clients_load_images_through_their_cache_and_save_files() {
+    let dir = tempdir().unwrap();
+    let cfg = ServerConfig {
+        server_name: "Viewing".to_string(),
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        public_host: "127.0.0.1".to_string(),
+        data_dir: dir.path().join("server"),
+        ..ServerConfig::default()
+    };
+    let server = entmoot_server::start(cfg).await.unwrap();
+    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
+    let mut alice = ClientSession::connect(
+        &owner_uri,
+        &ClientIdentity::generate(),
+        "Alice",
+        ClientCapabilities::default(),
+    )
+    .await
+    .unwrap();
+    let channel_id = alice
+        .initial_channels()
+        .iter()
+        .find(|c| c.kind == ChannelKind::ChannelText as i32)
+        .unwrap()
+        .id
+        .clone();
+
+    let photo = dir.path().join("photo.png");
+    ImageBuffer::from_fn(1600, 900, |x, y| Rgb([(x / 7) as u8, (y / 4) as u8, 128]))
+        .save_with_format(&photo, ImageFormat::Png)
+        .unwrap();
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "remember the milk").unwrap();
+    let blobs = alice.blob_transport();
+    let photo = upload_file(&blobs, &photo, |_| {}).await.unwrap();
+    let notes = upload_file(&blobs, &notes, |_| {}).await.unwrap();
+    let sent = alice
+        .send_message_with_attachments(
+            &channel_id,
+            "",
+            None,
+            vec![
+                attach(photo.hash, "photo.png"),
+                attach(notes.hash, "notes.txt"),
+            ],
+        )
+        .await
+        .unwrap();
+    let thumb = BlobHash::parse(sent.attachments[0].thumb_hash.as_ref().unwrap()).unwrap();
+
+    // Images are downloaded into the server's cache directory and decoded at their size.
+    let cache = server_cache_dir(&dir.path().join("client-cache"), "test-server");
+    let thumbnail = load_image(&blobs, &cache, thumb).await.unwrap();
+    assert_eq!((thumbnail.width, thumbnail.height), (512, 288));
+    assert_eq!(thumbnail.rgba.len(), 512 * 288 * 4);
+    let full = load_image(&blobs, &cache, photo.hash).await.unwrap();
+    assert_eq!((full.width, full.height), (1600, 900));
+    let cached_photo = cache.join(photo.hash.shard()).join(photo.hash.to_string());
+    assert_eq!(std::fs::metadata(&cached_photo).unwrap().len(), photo.size);
+
+    // Saving copies a cached blob, or downloads one that is not cached.
+    let saved_photo = dir.path().join("saved.png");
+    save_blob(&blobs, &cache, photo.hash, &saved_photo, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(&saved_photo).unwrap(),
+        std::fs::read(&cached_photo).unwrap()
+    );
+    let saved_notes = dir.path().join("saved.txt");
+    let mut progress = 0;
+    save_blob(&blobs, &cache, notes.hash, &saved_notes, |n| progress = n)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&saved_notes).unwrap(),
+        "remember the milk"
+    );
+    assert_eq!(progress, notes.size);
+
+    // A file that is not an image is not decoded.
+    assert!(matches!(
+        load_image(&blobs, &cache, notes.hash).await,
+        Err(ClientError::ImageDecode(_))
+    ));
 
     alice.close().await;
     server.shutdown().await;

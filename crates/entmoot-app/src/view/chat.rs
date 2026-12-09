@@ -1,13 +1,24 @@
 //! Text chat stage: message timeline, composer and members drawer.
 
-use crate::chat::{QUICK_REACTIONS, format_timestamp_ms, single_line_snippet};
-use entmoot_proto::wire::{Role, UserInfo};
+use entmoot_proto::blob::BlobHash;
+use entmoot_proto::wire::{AttachmentInfo, Role, UserInfo};
 use iced::widget::{
-    Column, Row, Space, button, column, container, markdown, row, scrollable, text, text_input,
+    Column, Row, Space, button, column, container, image, markdown, mouse_area, row, scrollable,
+    stack, text, text_input,
 };
-use iced::{Alignment, Element, Length, Theme};
+use iced::{Alignment, ContentFit, Element, Length, Theme, mouse};
 
+use crate::attachments::{
+    ImageSlot, PendingUpload, SaveState, UploadState, fit_within, format_size, inline_image,
+    percent,
+};
+use crate::chat::{QUICK_REACTIONS, format_timestamp_ms, message_snippet};
 use crate::{CHAT_TIMELINE_ID, ConnectedServerState, EntmootApp, Message, theme};
+
+/// Inline images are scaled down to fit this box.
+const INLINE_IMAGE_MAX: (f32, f32) = (400.0, 300.0);
+/// Widest a file card gets.
+const FILE_CARD_MAX_WIDTH: f32 = 420.0;
 
 impl EntmootApp {
     pub(super) fn view_text_chat_stage<'a>(
@@ -159,18 +170,38 @@ impl EntmootApp {
             );
         }
 
+        let uploads = conn.uploads.for_channel(ch_id);
+        if !uploads.is_empty() {
+            let mut chips = Row::new().spacing(6);
+            for upload in uploads {
+                chips = chips.push(view_pending_upload(upload));
+            }
+            composer_col = composer_col.push(chips.wrap().vertical_spacing(6));
+        }
+
         let draft = conn.chat.draft(ch_id);
-        let can_send = !ch_id.is_empty() && !draft.trim().is_empty();
-        let mut send_btn = button(text("Send").size(13))
+        let uploading = conn.uploads.any_in_progress(ch_id);
+        let has_files = uploads
+            .iter()
+            .any(|u| matches!(u.state, UploadState::Ready(_)));
+        let can_send = !ch_id.is_empty() && !uploading && (!draft.trim().is_empty() || has_files);
+        let mut send_btn = button(text(if uploading { "Uploading…" } else { "Send" }).size(13))
             .padding([9, 16])
             .style(theme::toggle_button(false, can_send));
         if can_send {
             send_btn = send_btn.on_press(Message::SendChat);
         }
+        let mut attach_btn = button(text("+").size(16))
+            .padding([6, 12])
+            .style(theme::toggle_button(false, false));
+        if !ch_id.is_empty() {
+            attach_btn = attach_btn.on_press(Message::PickFiles);
+        }
 
         composer_col = composer_col
             .push(
                 row![
+                    attach_btn,
                     text_input(&format!("Message #{ch_name} (Markdown supported)…"), draft)
                         .on_input(Message::ChatDraftChanged)
                         .on_submit(Message::SendChat)
@@ -183,7 +214,8 @@ impl EntmootApp {
             )
             .push(
                 text(
-                    "Enter to send  •  **bold**  *italic*  `code`  > quote  •  Click links to copy",
+                    "Enter to send  •  **bold**  *italic*  `code`  > quote  •  \
+                     Drop files or paste images to attach",
                 )
                 .size(11)
                 .color(theme::TEXT_MUTED),
@@ -207,10 +239,20 @@ impl EntmootApp {
             body_row = body_row.push(self.view_members_drawer(conn));
         }
 
-        column![header, body_row]
+        let stage = column![header, body_row]
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+        if !conn.files_hovering {
+            return stage.into();
+        }
+        let drop_hint = container(
+            text(format!("Drop files to attach them to #{ch_name}"))
+                .size(16)
+                .color(theme::TEXT_PRIMARY),
+        )
+        .center(Length::Fill)
+        .style(theme::drop_overlay_style);
+        stack![stage, container(drop_hint).padding(16)].into()
     }
 
     fn view_chat_message<'a>(
@@ -235,11 +277,9 @@ impl EntmootApp {
         // Optional reply reference line
         if let Some(parent_id) = &msg.reply_to_id {
             let reply_label = match conn.chat.find_message(channel_id, parent_id) {
-                Some(parent) => format!(
-                    "↳ {}: {}",
-                    parent.author_name,
-                    single_line_snippet(&parent.content, 80)
-                ),
+                Some(parent) => {
+                    format!("↳ {}: {}", parent.author_name, message_snippet(parent, 80))
+                }
                 None => "↳ Replying to an earlier or deleted message".to_string(),
             };
             card = card.push(text(reply_label).size(11).color(theme::TEXT_MUTED));
@@ -272,7 +312,7 @@ impl EntmootApp {
                         channel_id: channel_id.to_string(),
                         message_id: msg.id.clone(),
                         author_name: msg.author_name.clone(),
-                        snippet: single_line_snippet(&msg.content, 80),
+                        snippet: message_snippet(msg, 80),
                     }),
             )
             .push(
@@ -326,12 +366,37 @@ impl EntmootApp {
                 .spacing(6)
                 .align_y(Alignment::Center),
             );
-        } else {
+        } else if !msg.content.trim().is_empty() {
             card = card.push(match &rendered.markdown {
                 Some(items) => markdown::view(items, md_settings).map(Message::MarkdownLinkClicked),
                 // Shown for the moment its code blocks are highlighted off the UI thread.
                 None => text(&msg.content).size(14).into(),
             });
+        }
+
+        if !msg.attachments.is_empty() {
+            let mut images = Row::new().spacing(8);
+            let mut files = Column::new().spacing(6);
+            let (mut has_images, mut has_files) = (false, false);
+            for attachment in &msg.attachments {
+                match inline_image(attachment) {
+                    Some((thumb, width, height)) => {
+                        has_images = true;
+                        images =
+                            images.push(view_inline_image(conn, attachment, thumb, width, height));
+                    }
+                    None => {
+                        has_files = true;
+                        files = files.push(view_file_card(conn, attachment));
+                    }
+                }
+            }
+            if has_images {
+                card = card.push(images.wrap().vertical_spacing(8));
+            }
+            if has_files {
+                card = card.push(files);
+            }
         }
 
         // Reaction pills
@@ -434,5 +499,127 @@ impl EntmootApp {
         .height(Length::Fill)
         .style(theme::sidebar_style)
         .into()
+    }
+}
+
+/// A file uploading in the composer: its name, progress or size, and a button removing it.
+fn view_pending_upload(upload: &PendingUpload) -> Element<'_, Message> {
+    let (status, color) = match &upload.state {
+        UploadState::Uploading { sent_bytes } => (
+            format!("{}%", percent(*sent_bytes, upload.size_bytes)),
+            theme::TEXT_MUTED,
+        ),
+        UploadState::Ready(_) => (format_size(upload.size_bytes), theme::TEXT_MUTED),
+        UploadState::Failed(error) => (format!("Failed: {error}"), theme::DANGER_RED),
+    };
+    container(
+        row![
+            text(crate::chat::single_line_snippet(&upload.filename, 40))
+                .size(12)
+                .color(theme::TEXT_PRIMARY),
+            text(status).size(11).color(color),
+            button(text("✕").size(11))
+                .padding([0, 4])
+                .style(theme::subtle_action_button)
+                .on_press(Message::RemoveUpload(upload.upload_id)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([4, 8])
+    .style(theme::attachment_card_style)
+    .into()
+}
+
+/// An image attachment's thumbnail, opening the viewer when clicked.
+fn view_inline_image<'a>(
+    conn: &'a ConnectedServerState,
+    attachment: &'a AttachmentInfo,
+    thumb: BlobHash,
+    width: u32,
+    height: u32,
+) -> Element<'a, Message> {
+    let (width, height) = fit_within(width, height, INLINE_IMAGE_MAX.0, INLINE_IMAGE_MAX.1);
+    let content: Element<'a, Message> = match conn.images.get(&thumb) {
+        Some(ImageSlot::Ready(handle)) => image(handle.clone())
+            .width(width)
+            .height(height)
+            .content_fit(ContentFit::Fill)
+            .into(),
+        slot => {
+            let label = if matches!(slot, Some(ImageSlot::Failed)) {
+                "Image unavailable"
+            } else {
+                "Loading…"
+            };
+            container(text(label).size(11).color(theme::TEXT_MUTED))
+                .center_x(width.max(80.0))
+                .center_y(height.max(40.0))
+                .style(theme::image_placeholder_style)
+                .into()
+        }
+    };
+    mouse_area(content)
+        .on_press(Message::OpenImageViewer(Box::new(attachment.clone())))
+        .interaction(mouse::Interaction::Pointer)
+        .into()
+}
+
+/// A non-image attachment: its name, size and type, and a button saving it.
+fn view_file_card<'a>(
+    conn: &'a ConnectedServerState,
+    attachment: &'a AttachmentInfo,
+) -> Element<'a, Message> {
+    let save_state = conn.saves.get(&attachment.id);
+    let mut details = column![
+        text(&attachment.filename)
+            .size(13)
+            .color(theme::TEXT_PRIMARY),
+        text(format!(
+            "{} · {}",
+            format_size(attachment.size_bytes),
+            attachment.mime_type
+        ))
+        .size(11)
+        .color(theme::TEXT_MUTED),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+    if let Some((status, color)) = save_status(save_state, attachment.size_bytes) {
+        details = details.push(text(status).size(11).color(color));
+    }
+    let mut save_btn = button(text("Save").size(12))
+        .padding([4, 10])
+        .style(theme::toggle_button(false, false));
+    if !matches!(save_state, Some(SaveState::Saving { .. })) {
+        save_btn = save_btn.on_press(Message::SaveAttachment(Box::new(attachment.clone())));
+    }
+    container(
+        row![details, save_btn]
+            .spacing(10)
+            .align_y(Alignment::Center),
+    )
+    .padding([8, 12])
+    .width(Length::Fill)
+    .max_width(FILE_CARD_MAX_WIDTH)
+    .style(theme::attachment_card_style)
+    .into()
+}
+
+/// What to say about an attachment being saved, and in what color.
+pub(super) fn save_status(
+    state: Option<&SaveState>,
+    size_bytes: u64,
+) -> Option<(String, iced::Color)> {
+    match state? {
+        SaveState::Saving { received_bytes } => Some((
+            format!("Saving… {}%", percent(*received_bytes, size_bytes)),
+            theme::TEXT_MUTED,
+        )),
+        SaveState::Saved(path) => Some((
+            format!("Saved to {}", path.display()),
+            theme::SPEAKING_GREEN,
+        )),
+        SaveState::Failed(error) => Some((format!("Save failed: {error}"), theme::DANGER_RED)),
     }
 }

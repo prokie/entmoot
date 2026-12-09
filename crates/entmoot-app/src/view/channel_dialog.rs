@@ -1,30 +1,13 @@
 //! Modal dialog creating a channel, or renaming, re-capping, moving and deleting one.
 
 use entmoot_proto::wire::ChannelKind;
-use iced::widget::{
-    Column, Row, Space, button, center, column, container, mouse_area, opaque, row, rule, stack,
-    text, text_input,
-};
+use iced::widget::{Column, Row, Space, button, column, container, row, rule, text, text_input};
 use iced::{Alignment, Element, Length};
 
 use crate::channel_dialog::{
     BITRATE_CAP_PRESETS_KBPS, ChannelDialog, ChannelDialogMode, ChannelDialogMsg,
 };
 use crate::{CHANNEL_NAME_INPUT_ID, ConnectedServerState, EntmootApp, Message, theme};
-
-/// Shows `dialog` centered over `base`, which is dimmed and closes the dialog when clicked.
-pub(super) fn modal<'a>(
-    base: Element<'a, Message>,
-    dialog: Element<'a, Message>,
-) -> Element<'a, Message> {
-    let backdrop = mouse_area(
-        center(opaque(dialog))
-            .padding(24)
-            .style(theme::modal_backdrop_style),
-    )
-    .on_press(Message::ChannelDialog(ChannelDialogMsg::Close));
-    stack![base, opaque(backdrop)].into()
-}
 
 fn dialog_msg(msg: ChannelDialogMsg) -> Message {
     Message::ChannelDialog(msg)

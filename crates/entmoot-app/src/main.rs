@@ -10,6 +10,7 @@
 // Release builds on Windows open no console window; logs go to the profile's log file instead.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod attachments;
 mod channel_dialog;
 mod chat;
 mod logging;
@@ -24,6 +25,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use attachments::{ImageCache, PendingUploads, SaveState, inline_image};
 use channel_dialog::{ChannelDialog, ChannelDialogMsg, DialogOutcome};
 use chat::{
     ChatApplyOutcome, ChatStore, EditTarget, MESSAGE_PAGE_LIMIT, MarkdownJob, ParsedMarkdown,
@@ -32,18 +34,19 @@ use chat::{
 use entmoot_audio::{AudioDeviceInfo, MicTestSnapshot, NoiseSuppressionMode, VoiceDspConfig};
 use entmoot_client_core::{
     ClientCommand, ClientProfileStore, ClientUpdate, PttKey, PttStatus, SavedInputMode,
-    SavedServer, ScreenShareConfig, VideoFrameSlot, VideoTelemetrySnapshot, VoiceTelemetrySnapshot,
-    WebcamDeviceInfo, WebcamShareConfig, run_client_actor,
+    SavedServer, ScreenShareConfig, UploadId, VideoFrameSlot, VideoTelemetrySnapshot,
+    VoiceTelemetrySnapshot, WebcamDeviceInfo, WebcamShareConfig, run_client_actor,
 };
+use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::wire::{
-    ChannelInfo, ChannelKind, Role, UserInfo, VideoStreamInfo, VideoStreamKind,
+    AttachmentInfo, ChannelInfo, ChannelKind, Role, UserInfo, VideoStreamInfo, VideoStreamKind,
     VoiceChannelParticipants, VoiceParticipant,
 };
 use iced::futures::{SinkExt, Stream};
 use iced::keyboard::{self, Key, Location};
 use iced::widget::{Id, markdown, operation};
-use iced::{Size, Subscription, Task, Theme, clipboard, window};
+use iced::{Size, Subscription, Task, Theme, clipboard, event, window};
 use stats::{Counter, RateMeter};
 use tokio::sync::mpsc;
 use video_stage::{VideoLayout, VideoStageState};
@@ -130,6 +133,27 @@ enum Message {
         emoji: String,
     },
     MarkdownLinkClicked(markdown::Uri),
+    /// Opens the file picker to attach files to the next message.
+    PickFiles,
+    /// Files chosen in the file picker or dropped on the window, to attach.
+    AttachFiles(Vec<PathBuf>),
+    /// Ctrl+V (Cmd+V): attaches the clipboard's image, if it holds one.
+    PasteShortcut,
+    /// Removes an upload from the composer, cancelling it if it is still sending.
+    RemoveUpload(UploadId),
+    /// Files are dragged over a window.
+    FilesHovered(window::Id),
+    /// Dragged files left the window without being dropped.
+    FilesHoveredLeft,
+    /// A file was dropped on a window.
+    FileDropped(window::Id, PathBuf),
+    /// Opens an image attachment in the viewer.
+    OpenImageViewer(Box<AttachmentInfo>),
+    CloseImageViewer,
+    /// Asks where to save an attachment.
+    SaveAttachment(Box<AttachmentInfo>),
+    /// Where to save an attachment was chosen (`None` if the dialog was cancelled).
+    SaveTargetChosen(Box<AttachmentInfo>, Option<PathBuf>),
     /// A message's Markdown was parsed off the UI thread.
     MarkdownParsed(Box<ParsedMarkdown>),
     JoinVoiceChannel(String),
@@ -243,6 +267,16 @@ struct ConnectedServerState {
     latest_invite: Option<String>,
     /// Channel create / settings dialog, while open.
     channel_dialog: Option<ChannelDialog>,
+    /// Files uploading for each channel's next message.
+    uploads: PendingUploads,
+    /// Decoded thumbnails of the selected channel, and the full image in the viewer.
+    images: ImageCache,
+    /// Attachments being saved or saved, by attachment ID.
+    saves: HashMap<String, SaveState>,
+    /// The image attachment open in the viewer.
+    image_viewer: Option<AttachmentInfo>,
+    /// Whether files are being dragged over the main window.
+    files_hovering: bool,
 }
 
 impl ConnectedServerState {
@@ -257,9 +291,10 @@ impl ConnectedServerState {
     /// Drops what is kept for channels no longer in `channels`, closes the dialog of a deleted
     /// channel and moves the text channel selection off a deleted one. Returns the newly
     /// selected text channel if its messages need loading.
-    fn forget_deleted_channels(&mut self) -> Option<String> {
+    fn forget_deleted_channels(&mut self) -> (Option<String>, Vec<UploadId>) {
         let ids: HashSet<&str> = self.channels.iter().map(|c| c.id.as_str()).collect();
         self.chat.retain_channels(|id| ids.contains(id));
+        let cancelled = self.uploads.retain_channels(|id| ids.contains(id));
         self.voice_channel_participants
             .retain(|id, _| ids.contains(id.as_str()));
         if self
@@ -275,16 +310,46 @@ impl ConnectedServerState {
             .as_deref()
             .is_some_and(|id| ids.contains(id))
         {
-            return None;
+            return (None, cancelled);
         }
         self.selected_text_channel = self
             .channels
             .iter()
             .find(|c| c.kind == ChannelKind::ChannelText as i32)
             .map(|c| c.id.clone());
-        self.selected_text_channel
+        let load = self
+            .selected_text_channel
             .clone()
-            .filter(|id| self.chat.begin_initial_load(id))
+            .filter(|id| self.chat.begin_initial_load(id));
+        (load, cancelled)
+    }
+
+    /// Image blobs to keep decoded: the thumbnails in the selected text channel and the image
+    /// open in the viewer (with its thumbnail, shown while it loads).
+    fn needed_images(&self) -> HashSet<BlobHash> {
+        let mut needed = HashSet::new();
+        if let Some(state) = self
+            .selected_text_channel
+            .as_deref()
+            .and_then(|id| self.chat.channel(id))
+        {
+            for rendered in &state.messages {
+                for attachment in &rendered.msg.attachments {
+                    if let Some((thumb, _, _)) = inline_image(attachment) {
+                        needed.insert(thumb);
+                    }
+                }
+            }
+        }
+        if let Some(viewing) = &self.image_viewer {
+            if let Some((thumb, _, _)) = inline_image(viewing) {
+                needed.insert(thumb);
+            }
+            if let Ok(full) = BlobHash::parse(&viewing.blob_hash) {
+                needed.insert(full);
+            }
+        }
+        needed
     }
 
     /// Resets all per-voice-channel video state (on join and leave).
@@ -455,6 +520,9 @@ impl EntmootApp {
         if self.input_mode == SavedInputMode::PushToTalk || self.fullscreen.is_some() || dialog_open
         {
             subs.push(keyboard::listen().map(Message::KeyboardEvent));
+        }
+        if self.connected.is_some() {
+            subs.push(event::listen_with(attachment_event));
         }
         Subscription::batch(subs)
     }
@@ -751,6 +819,7 @@ impl EntmootApp {
                         last_read_message_id,
                     });
                 }
+                self.sync_images();
                 if should_snap {
                     return operation::snap_to_end(CHAT_TIMELINE_ID);
                 }
@@ -779,23 +848,136 @@ impl EntmootApp {
             Message::SendChat => {
                 let pending = self.connected.as_mut().and_then(|conn| {
                     let ch_id = conn.selected_text_channel.clone()?;
-                    let content = conn.chat.take_non_empty_draft(&ch_id)?;
+                    // Sending waits until every upload has finished.
+                    if conn.uploads.any_in_progress(&ch_id) {
+                        return None;
+                    }
+                    let attachments = conn.uploads.ready_attachments(&ch_id);
+                    let content = conn.chat.draft(&ch_id).trim().to_string();
+                    if content.is_empty() && attachments.is_empty() {
+                        return None;
+                    }
+                    conn.chat.set_draft(&ch_id, String::new());
+                    conn.uploads.clear(&ch_id);
                     let reply_to_id = conn
                         .chat
                         .replying_to
                         .take()
                         .filter(|r| r.channel_id == ch_id)
                         .map(|r| r.message_id);
-                    Some((ch_id, content, reply_to_id))
+                    Some((ch_id, content, reply_to_id, attachments))
                 });
-                if let Some((channel_id, content, reply_to_id)) = pending {
+                if let Some((channel_id, content, reply_to_id, attachments)) = pending {
                     self.send_cmd(ClientCommand::SendMessage {
                         channel_id,
                         content,
                         reply_to_id,
+                        attachments,
                     });
                 }
             }
+            Message::PickFiles => {
+                return Task::perform(
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Attach files")
+                        .pick_files(),
+                    |files| {
+                        Message::AttachFiles(
+                            files
+                                .unwrap_or_default()
+                                .iter()
+                                .map(|f| f.path().to_path_buf())
+                                .collect(),
+                        )
+                    },
+                );
+            }
+            Message::AttachFiles(paths) => self.attach_files(paths),
+            Message::PasteShortcut => {
+                let editing = self
+                    .connected
+                    .as_ref()
+                    .is_some_and(|c| c.chat.editing.is_some());
+                if !editing && let Some(channel_id) = self.visible_text_channel_id() {
+                    self.send_cmd(ClientCommand::AttachClipboardImage { channel_id });
+                }
+            }
+            Message::RemoveUpload(upload_id) => {
+                let removed = self
+                    .connected
+                    .as_mut()
+                    .and_then(|c| c.uploads.remove(upload_id));
+                if removed
+                    .is_some_and(|u| matches!(u.state, attachments::UploadState::Uploading { .. }))
+                {
+                    self.send_cmd(ClientCommand::CancelUpload { upload_id });
+                }
+            }
+            Message::FilesHovered(window_id) => {
+                if window_id == self.main_window
+                    && let Some(conn) = self.connected.as_mut()
+                {
+                    conn.files_hovering = true;
+                }
+            }
+            Message::FilesHoveredLeft => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.files_hovering = false;
+                }
+            }
+            Message::FileDropped(window_id, path) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.files_hovering = false;
+                }
+                if window_id == self.main_window {
+                    self.attach_files(vec![path]);
+                }
+            }
+            Message::OpenImageViewer(attachment) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.image_viewer = Some(*attachment);
+                }
+                self.sync_images();
+            }
+            Message::CloseImageViewer => {
+                if let Some(conn) = self.connected.as_mut()
+                    && conn.image_viewer.take().is_some()
+                {
+                    self.sync_images();
+                }
+            }
+            Message::SaveAttachment(attachment) => {
+                return Task::perform(
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Save file")
+                        .set_file_name(&attachment.filename)
+                        .save_file(),
+                    move |file| {
+                        Message::SaveTargetChosen(
+                            attachment.clone(),
+                            file.map(|f| f.path().to_path_buf()),
+                        )
+                    },
+                );
+            }
+            Message::SaveTargetChosen(attachment, Some(dest)) => {
+                let Ok(hash) = BlobHash::parse(&attachment.blob_hash) else {
+                    tracing::debug!(hash = %attachment.blob_hash, "attachment has a malformed hash");
+                    return Task::none();
+                };
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.saves.insert(
+                        attachment.id.clone(),
+                        SaveState::Saving { received_bytes: 0 },
+                    );
+                }
+                self.send_cmd(ClientCommand::SaveAttachment {
+                    attachment_id: attachment.id,
+                    hash,
+                    dest,
+                });
+            }
+            Message::SaveTargetChosen(_, None) => {}
             Message::LoadOlderMessages => {
                 let req = self.connected.as_mut().and_then(|conn| {
                     let ch_id = conn.selected_text_channel.clone()?;
@@ -1176,7 +1358,8 @@ impl EntmootApp {
 
     /// Carries out what a [`ChatStore`] change asks for: persisting the read marker, snapping
     /// the timeline to the bottom and parsing Markdown off the UI thread.
-    fn apply_chat_outcome(&self, outcome: ChatApplyOutcome) -> Task<Message> {
+    fn apply_chat_outcome(&mut self, outcome: ChatApplyOutcome) -> Task<Message> {
+        self.sync_images();
         if let Some((channel_id, last_read_message_id)) = outcome.mark_read {
             self.send_cmd(ClientCommand::MarkRead {
                 channel_id,
@@ -1326,6 +1509,11 @@ impl EntmootApp {
                     webcam: LocalVideoState::Idle,
                     latest_invite: None,
                     channel_dialog: None,
+                    uploads: PendingUploads::default(),
+                    images: ImageCache::default(),
+                    saves: HashMap::new(),
+                    image_viewer: None,
+                    files_hovering: false,
                 });
 
                 if let Some(channel_id) = initial_load {
@@ -1355,13 +1543,18 @@ impl EntmootApp {
                     return Task::none();
                 };
                 conn.channels = channels;
-                if let Some(channel_id) = conn.forget_deleted_channels() {
+                let (load, cancelled) = conn.forget_deleted_channels();
+                for upload_id in cancelled {
+                    self.send_cmd(ClientCommand::CancelUpload { upload_id });
+                }
+                if let Some(channel_id) = load {
                     self.send_cmd(ClientCommand::LoadMessages {
                         channel_id,
                         before_message_id: None,
                         limit: MESSAGE_PAGE_LIMIT,
                     });
                 }
+                self.sync_images();
             }
             ClientUpdate::ChannelCreated(channel) => {
                 let Some(conn) = self.connected.as_mut() else {
@@ -1622,6 +1815,76 @@ impl EntmootApp {
                     return self.apply_chat_outcome(outcome);
                 }
             }
+            ClientUpdate::UploadStarted {
+                upload_id,
+                channel_id,
+                filename,
+                size_bytes,
+            } => {
+                let Some(conn) = self.connected.as_mut() else {
+                    return Task::none();
+                };
+                if !conn
+                    .uploads
+                    .start(channel_id, upload_id, filename, size_bytes)
+                {
+                    self.send_cmd(ClientCommand::CancelUpload { upload_id });
+                    self.error_banner = Some(format!(
+                        "A message can attach at most {} files",
+                        attachments::MAX_ATTACHMENTS_PER_MESSAGE
+                    ));
+                }
+            }
+            ClientUpdate::UploadProgress {
+                upload_id,
+                sent_bytes,
+            } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.uploads.progress(upload_id, sent_bytes);
+                }
+            }
+            ClientUpdate::UploadFinished { upload_id, hash } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.uploads.finish(upload_id, Ok(hash));
+                }
+            }
+            ClientUpdate::UploadFailed { upload_id, error } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.uploads.finish(upload_id, Err(error));
+                }
+            }
+            ClientUpdate::ImageLoaded { hash, result } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.images.loaded(hash, result);
+                }
+            }
+            ClientUpdate::SaveProgress {
+                attachment_id,
+                received_bytes,
+            } => {
+                if let Some(conn) = self.connected.as_mut()
+                    && let Some(SaveState::Saving { received_bytes: r }) =
+                        conn.saves.get_mut(&attachment_id)
+                {
+                    *r = received_bytes;
+                }
+            }
+            ClientUpdate::SaveFinished {
+                attachment_id,
+                path,
+            } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.saves.insert(attachment_id, SaveState::Saved(path));
+                }
+            }
+            ClientUpdate::SaveFailed {
+                attachment_id,
+                error,
+            } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.saves.insert(attachment_id, SaveState::Failed(error));
+                }
+            }
             ClientUpdate::Error(err) => {
                 self.connecting_target = None;
                 if let Some(conn) = self.connected.as_mut() {
@@ -1638,6 +1901,30 @@ impl EntmootApp {
             }
         }
         Task::none()
+    }
+
+    /// Uploads `paths` for the visible text channel's next message.
+    fn attach_files(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        match self.visible_text_channel_id() {
+            Some(channel_id) => self.send_cmd(ClientCommand::AttachFiles { channel_id, paths }),
+            None => {
+                self.error_banner = Some("Open a text channel to attach files".to_string());
+            }
+        }
+    }
+
+    /// Asks the core for the images the view needs, and drops the others.
+    fn sync_images(&mut self) {
+        let Some(conn) = self.connected.as_mut() else {
+            return;
+        };
+        let needed = conn.needed_images();
+        for hash in conn.images.sync(&needed) {
+            self.send_cmd(ClientCommand::LoadImage { hash });
+        }
     }
 
     fn is_participant_speaking(&self, participant: &VoiceParticipant, is_self: bool) -> bool {
@@ -1672,6 +1959,34 @@ fn profile_store() -> ClientProfileStore {
         Ok(name) => ClientProfileStore::open_named(&name)
             .expect("ENTMOOT_PROFILE may only contain letters, digits, '-' and '_'"),
         Err(_) => ClientProfileStore::open_default(),
+    }
+}
+
+/// Window and keyboard events for attaching files: dragging files over a window, dropping them,
+/// and Ctrl+V (Cmd+V on macOS), even while the composer has focus.
+fn attachment_event(
+    event: iced::Event,
+    _status: event::Status,
+    window_id: window::Id,
+) -> Option<Message> {
+    match event {
+        iced::Event::Window(window::Event::FileHovered(_)) => {
+            Some(Message::FilesHovered(window_id))
+        }
+        iced::Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FilesHoveredLeft),
+        iced::Event::Window(window::Event::FileDropped(path)) => {
+            Some(Message::FileDropped(window_id, path))
+        }
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Character(c),
+            modifiers,
+            ..
+        }) if modifiers.command() && c.eq_ignore_ascii_case("v") => Some(Message::PasteShortcut),
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(keyboard::key::Named::Escape),
+            ..
+        }) => Some(Message::CloseImageViewer),
+        _ => None,
     }
 }
 
@@ -1897,6 +2212,191 @@ mod tests {
         assert_eq!(app.popout_window, None);
         assert_eq!(app.video_stage, VideoStageState::default());
         assert_eq!(app.fullscreen, None);
+    }
+
+    fn sent_commands(rx: &mut mpsc::UnboundedReceiver<ClientCommand>) -> Vec<ClientCommand> {
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn blob(n: u8) -> BlobHash {
+        BlobHash::from_bytes([n; 32])
+    }
+
+    #[test]
+    fn uploads_wait_in_the_composer_and_are_sent_with_the_message() {
+        let mut app = connected_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let general = ChannelInfo {
+            id: "general".into(),
+            name: "general".into(),
+            kind: ChannelKind::ChannelText as i32,
+            ..ChannelInfo::default()
+        };
+        let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![general])));
+        let started = |upload_id, filename: &str| {
+            core_update(ClientUpdate::UploadStarted {
+                upload_id,
+                channel_id: "general".into(),
+                filename: filename.into(),
+                size_bytes: 100,
+            })
+        };
+        let _ = app.update(started(1, "notes.txt"));
+        let _ = app.update(started(2, "huge.iso"));
+        let _ = app.update(core_update(ClientUpdate::UploadProgress {
+            upload_id: 1,
+            sent_bytes: 40,
+        }));
+        let _ = app.view(app.main_window);
+        sent_commands(&mut rx);
+
+        // Nothing is sent while an upload is running.
+        let _ = app.update(Message::SendChat);
+        assert!(sent_commands(&mut rx).is_empty());
+
+        // A failed upload is left out; a message may be only attachments.
+        let _ = app.update(core_update(ClientUpdate::UploadFinished {
+            upload_id: 1,
+            hash: blob(1),
+        }));
+        let _ = app.update(core_update(ClientUpdate::UploadFailed {
+            upload_id: 2,
+            error: "too large".into(),
+        }));
+        let _ = app.view(app.main_window);
+        let _ = app.update(Message::SendChat);
+        let sent = sent_commands(&mut rx);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ClientCommand::SendMessage { channel_id, content, attachments, .. }]
+                    if channel_id == "general"
+                        && content.is_empty()
+                        && attachments.len() == 1
+                        && attachments[0].blake3_hash == blob(1).to_string()
+                        && attachments[0].filename == "notes.txt"
+            ),
+            "{sent:?}"
+        );
+        let conn = app.connected.as_ref().unwrap();
+        assert!(conn.uploads.for_channel("general").is_empty());
+
+        // Removing an upload in progress cancels it; past ten files, more are cancelled.
+        let _ = app.update(started(3, "a.txt"));
+        let _ = app.update(Message::RemoveUpload(3));
+        assert!(matches!(
+            sent_commands(&mut rx).as_slice(),
+            [ClientCommand::CancelUpload { upload_id: 3 }]
+        ));
+        for id in 10..21 {
+            let _ = app.update(started(id, "many.txt"));
+        }
+        assert!(matches!(
+            sent_commands(&mut rx).as_slice(),
+            [ClientCommand::CancelUpload { upload_id: 20 }]
+        ));
+        assert!(app.error_banner.is_some());
+    }
+
+    #[test]
+    fn thumbnails_load_for_the_open_channel_and_full_images_for_the_viewer() {
+        let mut app = connected_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let general = ChannelInfo {
+            id: "general".into(),
+            name: "general".into(),
+            kind: ChannelKind::ChannelText as i32,
+            ..ChannelInfo::default()
+        };
+        let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![general])));
+        let photo = AttachmentInfo {
+            id: "a1".into(),
+            blob_hash: blob(1).to_string(),
+            filename: "photo.jpg".into(),
+            mime_type: "image/jpeg".into(),
+            size_bytes: 3_000_000,
+            width: Some(4000),
+            height: Some(3000),
+            thumb_hash: Some(blob(2).to_string()),
+        };
+        let notes = AttachmentInfo {
+            id: "a2".into(),
+            blob_hash: blob(3).to_string(),
+            filename: "notes.txt".into(),
+            mime_type: "text/plain".into(),
+            size_bytes: 12,
+            ..AttachmentInfo::default()
+        };
+        sent_commands(&mut rx);
+        let _ = app.update(core_update(ClientUpdate::MessagesLoaded {
+            channel_id: "general".into(),
+            before_message_id: None,
+            messages: vec![entmoot_proto::wire::ChatMessage {
+                id: "m1".into(),
+                channel_id: "general".into(),
+                attachments: vec![photo.clone(), notes.clone()],
+                ..Default::default()
+            }],
+            has_more: false,
+        }));
+        let load_requests = |sent: Vec<ClientCommand>| -> Vec<BlobHash> {
+            sent.into_iter()
+                .filter_map(|cmd| match cmd {
+                    ClientCommand::LoadImage { hash } => Some(hash),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Only the image's thumbnail is fetched, once.
+        assert_eq!(load_requests(sent_commands(&mut rx)), vec![blob(2)]);
+        let _ = app.view(app.main_window);
+        let pixel = entmoot_client_core::DecodedImage {
+            width: 1,
+            height: 1,
+            rgba: vec![0u8; 4].into(),
+        };
+        let _ = app.update(core_update(ClientUpdate::ImageLoaded {
+            hash: blob(2),
+            result: Ok(pixel.clone()),
+        }));
+        let _ = app.view(app.main_window);
+
+        let _ = app.update(Message::OpenImageViewer(Box::new(photo)));
+        assert_eq!(load_requests(sent_commands(&mut rx)), vec![blob(1)]);
+        let _ = app.view(app.main_window);
+        let _ = app.update(core_update(ClientUpdate::ImageLoaded {
+            hash: blob(1),
+            result: Ok(pixel),
+        }));
+        let _ = app.view(app.main_window);
+
+        // Closing the viewer frees the full image but keeps the thumbnail.
+        let _ = app.update(Message::CloseImageViewer);
+        let conn = app.connected.as_ref().unwrap();
+        assert!(conn.image_viewer.is_none());
+        assert!(conn.images.get(&blob(1)).is_none());
+        assert!(conn.images.get(&blob(2)).is_some());
+
+        // Saving reports progress and where the file went.
+        let _ = app.update(Message::SaveTargetChosen(
+            Box::new(notes),
+            Some(PathBuf::from("/tmp/notes.txt")),
+        ));
+        assert!(matches!(
+            sent_commands(&mut rx).as_slice(),
+            [ClientCommand::SaveAttachment { attachment_id, .. }] if attachment_id == "a2"
+        ));
+        let _ = app.update(core_update(ClientUpdate::SaveFinished {
+            attachment_id: "a2".into(),
+            path: PathBuf::from("/tmp/notes.txt"),
+        }));
+        let _ = app.view(app.main_window);
+        assert_eq!(
+            app.connected.as_ref().unwrap().saves.get("a2"),
+            Some(&SaveState::Saved(PathBuf::from("/tmp/notes.txt")))
+        );
     }
 
     #[test]

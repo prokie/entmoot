@@ -1,0 +1,374 @@
+//! Files attached to messages, as the app keeps them: uploads waiting in each channel's
+//! composer, images decoded for display, and attachments being saved.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use entmoot_client_core::{DecodedImage, UploadId};
+use entmoot_proto::blob::BlobHash;
+use entmoot_proto::wire::{AttachmentInfo, NewAttachment};
+use iced::widget::image;
+
+/// Most files one message can attach (the server's limit).
+pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
+
+/// A file uploading to attach to the next message in a channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingUpload {
+    /// Names the upload in core updates.
+    pub upload_id: UploadId,
+    /// The file's name.
+    pub filename: String,
+    /// The file's size.
+    pub size_bytes: u64,
+    /// How far it got.
+    pub state: UploadState,
+}
+
+/// How far a [`PendingUpload`] got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadState {
+    /// Bytes are being sent.
+    Uploading {
+        /// Bytes sent so far.
+        sent_bytes: u64,
+    },
+    /// Stored on the server, ready to attach.
+    Ready(BlobHash),
+    /// The upload failed; the file is left out of the message.
+    Failed(String),
+}
+
+/// Uploads waiting in each channel's composer, in the order they started.
+#[derive(Debug, Default)]
+pub struct PendingUploads {
+    by_channel: HashMap<String, Vec<PendingUpload>>,
+}
+
+impl PendingUploads {
+    /// The uploads waiting in `channel_id`'s composer.
+    pub fn for_channel(&self, channel_id: &str) -> &[PendingUpload] {
+        self.by_channel.get(channel_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Adds an upload that started for `channel_id`. Returns `false`, adding nothing, if the
+    /// channel already has as many files as a message can attach.
+    pub fn start(
+        &mut self,
+        channel_id: String,
+        upload_id: UploadId,
+        filename: String,
+        size_bytes: u64,
+    ) -> bool {
+        let uploads = self.by_channel.entry(channel_id).or_default();
+        if uploads.len() >= MAX_ATTACHMENTS_PER_MESSAGE {
+            return false;
+        }
+        uploads.push(PendingUpload {
+            upload_id,
+            filename,
+            size_bytes,
+            state: UploadState::Uploading { sent_bytes: 0 },
+        });
+        true
+    }
+
+    fn find_mut(&mut self, upload_id: UploadId) -> Option<&mut PendingUpload> {
+        self.by_channel
+            .values_mut()
+            .flatten()
+            .find(|u| u.upload_id == upload_id)
+    }
+
+    /// Records the bytes sent of an upload still in progress.
+    pub fn progress(&mut self, upload_id: UploadId, sent_bytes: u64) {
+        if let Some(upload) = self.find_mut(upload_id)
+            && let UploadState::Uploading { sent_bytes: sent } = &mut upload.state
+        {
+            *sent = sent_bytes;
+        }
+    }
+
+    /// Records how an upload ended.
+    pub fn finish(&mut self, upload_id: UploadId, result: Result<BlobHash, String>) {
+        if let Some(upload) = self.find_mut(upload_id) {
+            upload.state = match result {
+                Ok(hash) => UploadState::Ready(hash),
+                Err(error) => UploadState::Failed(error),
+            };
+        }
+    }
+
+    /// Removes an upload, returning it.
+    pub fn remove(&mut self, upload_id: UploadId) -> Option<PendingUpload> {
+        for uploads in self.by_channel.values_mut() {
+            if let Some(index) = uploads.iter().position(|u| u.upload_id == upload_id) {
+                return Some(uploads.remove(index));
+            }
+        }
+        None
+    }
+
+    /// Whether any of `channel_id`'s uploads is still sending.
+    pub fn any_in_progress(&self, channel_id: &str) -> bool {
+        self.for_channel(channel_id)
+            .iter()
+            .any(|u| matches!(u.state, UploadState::Uploading { .. }))
+    }
+
+    /// The finished uploads of `channel_id`, to attach to a message.
+    pub fn ready_attachments(&self, channel_id: &str) -> Vec<NewAttachment> {
+        self.for_channel(channel_id)
+            .iter()
+            .filter_map(|u| match &u.state {
+                UploadState::Ready(hash) => Some(NewAttachment {
+                    blake3_hash: hash.to_string(),
+                    filename: u.filename.clone(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Clears `channel_id`'s composer once its message is sent.
+    pub fn clear(&mut self, channel_id: &str) {
+        self.by_channel.remove(channel_id);
+    }
+
+    /// Drops the uploads of channels `keep` rejects (deleted channels), returning those still
+    /// sending so they can be cancelled.
+    pub fn retain_channels(&mut self, keep: impl Fn(&str) -> bool) -> Vec<UploadId> {
+        let mut dropped = Vec::new();
+        self.by_channel.retain(|id, uploads| {
+            if keep(id) {
+                return true;
+            }
+            dropped.extend(
+                uploads
+                    .iter()
+                    .filter(|u| matches!(u.state, UploadState::Uploading { .. }))
+                    .map(|u| u.upload_id),
+            );
+            false
+        });
+        dropped
+    }
+}
+
+/// A decoded image, or why there is none yet.
+#[derive(Debug, Clone)]
+pub enum ImageSlot {
+    /// Asked the core for it.
+    Loading,
+    /// Ready to draw.
+    Ready(image::Handle),
+    /// Could not be fetched or decoded.
+    Failed,
+}
+
+/// Decoded images by blob: the thumbnails in the visible channel and the full image open in the
+/// viewer. Others are dropped to keep memory bounded.
+#[derive(Debug, Default)]
+pub struct ImageCache {
+    slots: HashMap<BlobHash, ImageSlot>,
+}
+
+impl ImageCache {
+    /// The image `hash`, if it was asked for.
+    pub fn get(&self, hash: &BlobHash) -> Option<&ImageSlot> {
+        self.slots.get(hash)
+    }
+
+    /// Keeps only the images in `needed`, and returns those of them not asked for yet, now
+    /// marked as loading.
+    pub fn sync(&mut self, needed: &HashSet<BlobHash>) -> Vec<BlobHash> {
+        self.slots.retain(|hash, _| needed.contains(hash));
+        let mut missing: Vec<BlobHash> = needed
+            .iter()
+            .filter(|hash| !self.slots.contains_key(*hash))
+            .copied()
+            .collect();
+        missing.sort();
+        for hash in &missing {
+            self.slots.insert(*hash, ImageSlot::Loading);
+        }
+        missing
+    }
+
+    /// Stores a loaded image, unless it is no longer needed.
+    pub fn loaded(&mut self, hash: BlobHash, result: Result<DecodedImage, String>) {
+        if let Some(slot) = self.slots.get_mut(&hash) {
+            *slot = match result {
+                Ok(image) => ImageSlot::Ready(image::Handle::from_rgba(
+                    image.width,
+                    image.height,
+                    image.rgba,
+                )),
+                Err(_) => ImageSlot::Failed,
+            };
+        }
+    }
+}
+
+/// An attachment being saved, or saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveState {
+    /// Downloading.
+    Saving {
+        /// Bytes received so far.
+        received_bytes: u64,
+    },
+    /// Saved to this path.
+    Saved(PathBuf),
+    /// Saving failed.
+    Failed(String),
+}
+
+/// An attachment shown inline as an image: its thumbnail blob and displayed size.
+pub fn inline_image(attachment: &AttachmentInfo) -> Option<(BlobHash, u32, u32)> {
+    if !attachment.mime_type.starts_with("image/") {
+        return None;
+    }
+    let thumb = BlobHash::parse(attachment.thumb_hash.as_deref()?).ok()?;
+    Some((thumb, attachment.width?, attachment.height?))
+}
+
+/// `width` × `height` scaled down to fit `max_width` × `max_height`, keeping its shape.
+pub fn fit_within(width: u32, height: u32, max_width: f32, max_height: f32) -> (f32, f32) {
+    let (width, height) = (width.max(1) as f32, height.max(1) as f32);
+    let scale = (max_width / width).min(max_height / height).min(1.0);
+    (width * scale, height * scale)
+}
+
+/// A byte count for people: `512 B`, `1.5 KB`, `20.0 MB`, `3.2 GB`.
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+/// `done` of `total` as a whole percentage.
+pub fn percent(done: u64, total: u64) -> u64 {
+    if total == 0 {
+        return 100;
+    }
+    (done.min(total) * 100) / total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash(n: u8) -> BlobHash {
+        BlobHash::from_bytes([n; 32])
+    }
+
+    #[test]
+    fn uploads_are_kept_per_channel_until_sent() {
+        let mut uploads = PendingUploads::default();
+        assert!(uploads.start("general".into(), 1, "a.txt".into(), 10));
+        assert!(uploads.start("general".into(), 2, "b.png".into(), 20));
+        assert!(uploads.start("memes".into(), 3, "c.gif".into(), 30));
+        assert!(uploads.any_in_progress("general"));
+
+        uploads.progress(1, 5);
+        assert_eq!(
+            uploads.for_channel("general")[0].state,
+            UploadState::Uploading { sent_bytes: 5 }
+        );
+        uploads.finish(1, Ok(hash(1)));
+        uploads.finish(2, Err("too large".into()));
+        // A late progress report does not undo the result.
+        uploads.progress(1, 7);
+        assert!(!uploads.any_in_progress("general"));
+        assert_eq!(
+            uploads.ready_attachments("general"),
+            vec![NewAttachment {
+                blake3_hash: hash(1).to_string(),
+                filename: "a.txt".into(),
+            }]
+        );
+
+        assert_eq!(uploads.remove(2).unwrap().filename, "b.png");
+        assert!(uploads.remove(2).is_none());
+        uploads.clear("general");
+        assert!(uploads.for_channel("general").is_empty());
+
+        assert_eq!(uploads.retain_channels(|id| id != "memes"), vec![3]);
+        assert!(uploads.for_channel("memes").is_empty());
+    }
+
+    #[test]
+    fn a_channel_takes_at_most_ten_files() {
+        let mut uploads = PendingUploads::default();
+        for id in 0..MAX_ATTACHMENTS_PER_MESSAGE as u64 {
+            assert!(uploads.start("general".into(), id, format!("{id}"), 1));
+        }
+        assert!(!uploads.start("general".into(), 99, "extra".into(), 1));
+        assert_eq!(
+            uploads.for_channel("general").len(),
+            MAX_ATTACHMENTS_PER_MESSAGE
+        );
+    }
+
+    #[test]
+    fn only_needed_images_are_kept_and_each_is_asked_for_once() {
+        let mut cache = ImageCache::default();
+        let needed = HashSet::from([hash(1), hash(2)]);
+        assert_eq!(cache.sync(&needed), vec![hash(1), hash(2)]);
+        assert!(cache.sync(&needed).is_empty());
+
+        let image = DecodedImage {
+            width: 1,
+            height: 1,
+            rgba: vec![0u8; 4].into(),
+        };
+        cache.loaded(hash(1), Ok(image.clone()));
+        cache.loaded(hash(2), Err("gone".into()));
+        assert!(matches!(cache.get(&hash(1)), Some(ImageSlot::Ready(_))));
+        assert!(matches!(cache.get(&hash(2)), Some(ImageSlot::Failed)));
+
+        // Switching channels drops the others; an image arriving after that is not kept.
+        assert_eq!(cache.sync(&HashSet::from([hash(3)])), vec![hash(3)]);
+        assert!(cache.get(&hash(1)).is_none());
+        cache.loaded(hash(1), Ok(image));
+        assert!(cache.get(&hash(1)).is_none());
+    }
+
+    #[test]
+    fn images_with_a_thumbnail_and_size_are_shown_inline() {
+        let mut attachment = AttachmentInfo {
+            mime_type: "image/png".into(),
+            width: Some(1600),
+            height: Some(900),
+            thumb_hash: Some(hash(4).to_string()),
+            ..AttachmentInfo::default()
+        };
+        assert_eq!(inline_image(&attachment), Some((hash(4), 1600, 900)));
+        attachment.thumb_hash = None;
+        assert_eq!(inline_image(&attachment), None);
+        attachment.thumb_hash = Some(hash(4).to_string());
+        attachment.mime_type = "application/pdf".into();
+        assert_eq!(inline_image(&attachment), None);
+    }
+
+    #[test]
+    fn sizes_fit_and_format_for_people() {
+        assert_eq!(fit_within(1600, 900, 400.0, 300.0), (400.0, 225.0));
+        assert_eq!(fit_within(300, 1200, 400.0, 300.0), (75.0, 300.0));
+        assert_eq!(fit_within(40, 30, 400.0, 300.0), (40.0, 30.0));
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1536), "1.5 KB");
+        assert_eq!(format_size(20 * 1024 * 1024), "20.0 MB");
+        assert_eq!(percent(50, 200), 25);
+        assert_eq!(percent(0, 0), 100);
+    }
+}

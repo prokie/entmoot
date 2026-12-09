@@ -4,6 +4,7 @@
 //! connections, authenticated control-stream RPCs, global Push-to-Talk hotkeys, and the
 //! full-duplex voice-call engine, completely decoupled from any UI framework.
 
+pub mod attachments;
 pub mod blobs;
 pub mod client;
 pub mod identity;
@@ -13,6 +14,7 @@ pub mod storage;
 pub mod video;
 pub mod voice;
 
+pub use attachments::{DecodedImage, UploadId, load_image, save_blob, server_cache_dir};
 pub use blobs::{BlobTransport, BlobUploadOutcome, UploadedBlob};
 pub use client::{
     ChannelChanges, ClientError, ClientSession, PathTelemetry, PendingGopStream, ServerEvent,

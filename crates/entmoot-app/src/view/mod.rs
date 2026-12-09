@@ -3,6 +3,7 @@
 
 mod channel_dialog;
 mod chat;
+mod image_viewer;
 mod settings;
 mod video;
 mod voice;
@@ -10,11 +11,28 @@ mod voice;
 use entmoot_proto::wire::{ChannelKind, VoiceParticipant};
 use iced::widget::button::Button;
 use iced::widget::{
-    Column, Row, Space, button, column, container, progress_bar, row, scrollable, text, text_input,
+    Column, Row, Space, button, center, column, container, mouse_area, opaque, progress_bar, row,
+    scrollable, stack, text, text_input,
 };
 use iced::{Alignment, Element, Length, window};
 
+use crate::channel_dialog::ChannelDialogMsg;
 use crate::{ActiveStage, EntmootApp, Message, theme};
+
+/// Shows `dialog` centered over `base`, which is dimmed and sends `on_close` when clicked.
+fn modal<'a>(
+    base: Element<'a, Message>,
+    dialog: Element<'a, Message>,
+    on_close: Message,
+) -> Element<'a, Message> {
+    let backdrop = mouse_area(
+        center(opaque(dialog))
+            .padding(24)
+            .style(theme::modal_backdrop_style),
+    )
+    .on_press(on_close);
+    stack![base, opaque(backdrop)].into()
+}
 
 impl EntmootApp {
     pub(super) fn view(&self, window_id: window::Id) -> Element<'_, Message> {
@@ -33,9 +51,16 @@ impl EntmootApp {
             .height(Length::Fill)
             .into();
         match &self.connected {
-            Some(conn) if let Some(dialog) = &conn.channel_dialog => {
-                channel_dialog::modal(shell, self.view_channel_dialog(conn, dialog))
-            }
+            Some(conn) if let Some(dialog) = &conn.channel_dialog => modal(
+                shell,
+                self.view_channel_dialog(conn, dialog),
+                Message::ChannelDialog(ChannelDialogMsg::Close),
+            ),
+            Some(conn) if let Some(attachment) = &conn.image_viewer => modal(
+                shell,
+                self.view_image_viewer(conn, attachment),
+                Message::CloseImageViewer,
+            ),
             _ => shell,
         }
     }

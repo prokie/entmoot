@@ -199,16 +199,6 @@ impl ChatStore {
         self.drafts.insert(channel_id.to_string(), value);
     }
 
-    /// Clears and returns the trimmed draft for `channel_id` if non-empty.
-    pub fn take_non_empty_draft(&mut self, channel_id: &str) -> Option<String> {
-        let current = self.drafts.get(channel_id)?.trim().to_string();
-        if current.is_empty() {
-            return None;
-        }
-        self.drafts.insert(channel_id.to_string(), String::new());
-        Some(current)
-    }
-
     /// Marks `channel_id` as loading and returns `true` if a fresh `LoadMessages` should be issued.
     pub fn begin_initial_load(&mut self, channel_id: &str) -> bool {
         let state = self.channels.entry(channel_id.to_string()).or_default();
@@ -440,6 +430,18 @@ fn upsert_sorted_message(
         .unwrap_or_else(|idx| idx);
     list.insert(pos, RenderedMessage::new(msg, jobs));
     true
+}
+
+/// A one-line preview of `msg` for replies: its text, or else what it attaches.
+pub fn message_snippet(msg: &ChatMessage, max_chars: usize) -> String {
+    if !msg.content.trim().is_empty() {
+        return single_line_snippet(&msg.content, max_chars);
+    }
+    match msg.attachments.as_slice() {
+        [] => String::new(),
+        [only] => single_line_snippet(&format!("[{}]", only.filename), max_chars),
+        many => format!("[{} files]", many.len()),
+    }
 }
 
 /// Collapses newlines and truncates text to at most `max_chars` characters for reply previews.

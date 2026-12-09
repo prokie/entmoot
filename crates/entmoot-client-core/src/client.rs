@@ -129,6 +129,9 @@ pub enum ClientError {
     /// A downloaded blob's bytes do not hash to the requested hash.
     #[error("downloaded blob does not match its hash")]
     BlobHashMismatch,
+
+    #[error("image could not be decoded: {0}")]
+    ImageDecode(#[from] image::ImageError),
     /// A blob download ended with a different number of bytes than announced.
     #[error("blob download announced {expected} bytes but delivered {received}")]
     BlobSizeMismatch {

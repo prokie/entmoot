@@ -5,6 +5,7 @@
 //! [`ClientCommand`] and [`ClientUpdate`] channels without owning networking or audio internals.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,12 +13,13 @@ use entmoot_audio::{
     AudioAppSource, AudioBackend, AudioDeviceInfo, AudioProfile, FrameDurationMode, InputMode,
     LocalMicTest, MicTestSnapshot, StreamConfig, VoiceDspConfig, default_backend,
 };
+use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::media::VideoCodecId;
 use entmoot_proto::wire::{
-    ChannelInfo, ChannelKind, ChatEvent, ChatMessage, ReadStateInfo, Role, StartVideoStreamRequest,
-    UserInfo, VideoStreamInfo, VideoStreamKind, VoiceChannelParticipants, VoiceParticipant,
-    voice_room_event,
+    ChannelInfo, ChannelKind, ChatEvent, ChatMessage, NewAttachment, ReadStateInfo, Role,
+    StartVideoStreamRequest, UserInfo, VideoStreamInfo, VideoStreamKind, VoiceChannelParticipants,
+    VoiceParticipant, voice_room_event,
 };
 use entmoot_video::{
     CaptureConfig, CaptureError, CaptureTargetInfo, FfmpegVideoEncoder, VideoCapabilities,
@@ -28,6 +30,9 @@ use entmoot_video::{
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
+use crate::attachments::{
+    Attachments, DecodedImage, IMAGE_CACHE_MAX_BYTES, UploadId, server_cache_dir, trim_image_cache,
+};
 use crate::client::{ChannelChanges, ClientSession, ServerEvent};
 use crate::identity::ClientIdentity;
 use crate::ptt::{GlobalPttListener, PttKey, PttStatus};
@@ -144,10 +149,46 @@ pub enum ClientCommand {
     SendMessage {
         /// Target text channel ID.
         channel_id: String,
-        /// Message text body.
+        /// Message text body (may be empty if the message attaches files).
         content: String,
         /// Optional parent message ID being replied to.
         reply_to_id: Option<String>,
+        /// Uploaded files to attach (see [`ClientUpdate::UploadFinished`]).
+        attachments: Vec<NewAttachment>,
+    },
+    /// Upload files to attach to the next message in a text channel. Each is reported with
+    /// [`ClientUpdate::UploadStarted`] and then finished or failed.
+    AttachFiles {
+        /// Text channel the files are for.
+        channel_id: String,
+        /// Files to upload.
+        paths: Vec<PathBuf>,
+    },
+    /// Upload the image on the clipboard as a PNG file, like [`Self::AttachFiles`]. Does nothing
+    /// if the clipboard holds no image.
+    AttachClipboardImage {
+        /// Text channel the image is for.
+        channel_id: String,
+    },
+    /// Stop an upload that is still running.
+    CancelUpload {
+        /// The upload, from [`ClientUpdate::UploadStarted`].
+        upload_id: UploadId,
+    },
+    /// Fetch an image blob (an attachment or its thumbnail) and decode it for display; answered
+    /// with [`ClientUpdate::ImageLoaded`].
+    LoadImage {
+        /// The image's blob.
+        hash: BlobHash,
+    },
+    /// Save an attachment's file to disk.
+    SaveAttachment {
+        /// The attachment, to name it in progress updates.
+        attachment_id: String,
+        /// Its blob.
+        hash: BlobHash,
+        /// Where to save it; a file already there is replaced.
+        dest: PathBuf,
     },
     /// Edit one of the local user's existing messages.
     EditMessage {
@@ -376,6 +417,66 @@ pub enum ClientUpdate {
     },
     /// Real-time text chat event broadcast by the server.
     ChatEvent(ChatEvent),
+    /// A file to attach to the next message in a channel started uploading.
+    UploadStarted {
+        /// Names the upload in later updates.
+        upload_id: UploadId,
+        /// Text channel the file is for.
+        channel_id: String,
+        /// The file's name.
+        filename: String,
+        /// The file's size.
+        size_bytes: u64,
+    },
+    /// Bytes of an upload sent so far, reported now and then.
+    UploadProgress {
+        /// The upload.
+        upload_id: UploadId,
+        /// Bytes sent.
+        sent_bytes: u64,
+    },
+    /// An upload is stored on the server and can be attached as `hash`.
+    UploadFinished {
+        /// The upload.
+        upload_id: UploadId,
+        /// The file's blob.
+        hash: BlobHash,
+    },
+    /// An upload failed.
+    UploadFailed {
+        /// The upload.
+        upload_id: UploadId,
+        /// Why.
+        error: String,
+    },
+    /// An image asked for with [`ClientCommand::LoadImage`] was decoded, or could not be.
+    ImageLoaded {
+        /// The image's blob.
+        hash: BlobHash,
+        /// The decoded image, or why it is unavailable.
+        result: Result<DecodedImage, String>,
+    },
+    /// Bytes of an attachment being saved received so far, reported now and then.
+    SaveProgress {
+        /// The attachment.
+        attachment_id: String,
+        /// Bytes received.
+        received_bytes: u64,
+    },
+    /// An attachment was saved.
+    SaveFinished {
+        /// The attachment.
+        attachment_id: String,
+        /// Where it was saved.
+        path: PathBuf,
+    },
+    /// Saving an attachment failed.
+    SaveFailed {
+        /// The attachment.
+        attachment_id: String,
+        /// Why.
+        error: String,
+    },
     /// Recoverable error message for inline UI notification.
     Error(String),
 }
@@ -389,6 +490,8 @@ struct ActiveConnection {
     /// The server's channels, kept current from its pushes (for voice bitrate caps).
     channels: Vec<ChannelInfo>,
     voice: Option<ActiveVoice>,
+    /// Uploads, image loads and saves on this connection.
+    attachments: Attachments,
 }
 
 struct ActiveVoice {
@@ -655,6 +758,12 @@ pub async fn run_client_actor(
         update_tx,
     };
 
+    let image_cache = actor.store.image_cache_dir();
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = trim_image_cache(&image_cache, IMAGE_CACHE_MAX_BYTES) {
+            warn!(error = %e, "failed to trim the image cache");
+        }
+    });
     actor.emit_device_list().await;
     actor.emit_video_sources().await;
     if actor.config.input_mode == SavedInputMode::PushToTalk {
@@ -800,17 +909,18 @@ pub async fn run_client_actor(
 ///
 /// Send errors are ignored: the receiver only closes when the UI is shutting down, and the
 /// actor ends soon after because its command channel closes too.
-struct UpdateSender(mpsc::Sender<ClientUpdate>);
+#[derive(Clone)]
+pub(crate) struct UpdateSender(mpsc::Sender<ClientUpdate>);
 
 impl UpdateSender {
     /// Sends `update`, waiting for space in the channel.
-    async fn emit(&self, update: ClientUpdate) {
+    pub(crate) async fn emit(&self, update: ClientUpdate) {
         let _ = self.0.send(update).await;
     }
 
     /// Sends `update` only if the channel has space, for periodic telemetry that is fine to
     /// drop when the UI falls behind.
-    fn try_emit(&self, update: ClientUpdate) {
+    pub(crate) fn try_emit(&self, update: ClientUpdate) {
         let _ = self.0.try_send(update);
     }
 }
@@ -1164,6 +1274,15 @@ impl ActorState {
 
                         let host = uri.host;
                         let port = uri.port;
+                        let fingerprint_hex = server_fingerprint.to_colon_hex().replace(':', "");
+                        let attachments = Attachments::new(
+                            session.blob_transport(),
+                            server_cache_dir(
+                                &self.store.image_cache_dir(),
+                                &fingerprint_hex[..fingerprint_hex.len().min(32)],
+                            ),
+                            self.update_tx.clone(),
+                        );
                         self.active = Some(ActiveConnection {
                             session,
                             host: host.clone(),
@@ -1171,6 +1290,7 @@ impl ActorState {
                             pinned_fingerprint,
                             channels: channels.clone(),
                             voice: None,
+                            attachments,
                         });
 
                         self.update_tx
@@ -1574,18 +1694,53 @@ impl ActorState {
                 channel_id,
                 content,
                 reply_to_id,
+                attachments,
             } => {
                 let Some(conn) = self.active.as_mut() else {
                     return;
                 };
                 if let Err(e) = conn
                     .session
-                    .send_message(channel_id, content, reply_to_id)
+                    .send_message_with_attachments(channel_id, content, reply_to_id, attachments)
                     .await
                 {
                     self.update_tx
                         .emit(ClientUpdate::Error(format!("Send message failed: {e}")))
                         .await;
+                }
+            }
+
+            ClientCommand::AttachFiles { channel_id, paths } => {
+                if let Some(conn) = self.active.as_mut() {
+                    conn.attachments.upload_files(&channel_id, paths);
+                }
+            }
+
+            ClientCommand::AttachClipboardImage { channel_id } => {
+                if let Some(conn) = self.active.as_mut() {
+                    conn.attachments.upload_clipboard_image(&channel_id);
+                }
+            }
+
+            ClientCommand::CancelUpload { upload_id } => {
+                if let Some(conn) = self.active.as_mut() {
+                    conn.attachments.cancel_upload(upload_id);
+                }
+            }
+
+            ClientCommand::LoadImage { hash } => {
+                if let Some(conn) = self.active.as_mut() {
+                    conn.attachments.load_image(hash);
+                }
+            }
+
+            ClientCommand::SaveAttachment {
+                attachment_id,
+                hash,
+                dest,
+            } => {
+                if let Some(conn) = self.active.as_mut() {
+                    conn.attachments.save(attachment_id, hash, dest);
                 }
             }
 

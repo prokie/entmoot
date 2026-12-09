@@ -152,21 +152,25 @@ impl ClientConfig {
 pub struct ClientProfileStore {
     config_dir: PathBuf,
     data_dir: PathBuf,
+    cache_dir: PathBuf,
 }
 
 impl ClientProfileStore {
-    /// Opens the standard OS profile directories (`~/.config/entmoot` & `~/.local/share/entmoot`
-    /// on Linux, `%APPDATA%/entmoot` on Windows), falling back to `./.entmoot` if unavailable.
+    /// Opens the standard OS profile directories (`~/.config/entmoot`, `~/.local/share/entmoot`
+    /// and `~/.cache/entmoot` on Linux, `%APPDATA%/entmoot` and `%LOCALAPPDATA%/entmoot` on
+    /// Windows), falling back to `./.entmoot` if unavailable.
     pub fn open_default() -> Self {
         if let Some(dirs) = ProjectDirs::from("dev", "entmoot", "entmoot") {
             Self {
                 config_dir: dirs.config_dir().to_path_buf(),
                 data_dir: dirs.data_dir().to_path_buf(),
+                cache_dir: dirs.cache_dir().to_path_buf(),
             }
         } else {
             let fallback = PathBuf::from(".entmoot");
             Self {
                 config_dir: fallback.clone(),
+                cache_dir: fallback.join("cache"),
                 data_dir: fallback,
             }
         }
@@ -190,13 +194,16 @@ impl ClientProfileStore {
         Some(Self {
             config_dir: base.config_dir.join("profiles").join(name),
             data_dir: base.data_dir.join("profiles").join(name),
+            cache_dir: base.cache_dir.join("profiles").join(name),
         })
     }
 
-    /// Creates a store rooted at explicit directories (used for testing and portable installs).
+    /// Creates a store rooted at explicit directories (used for testing and portable installs),
+    /// with its cache in `data_dir/cache`.
     pub fn open_at(config_dir: PathBuf, data_dir: PathBuf) -> Self {
         Self {
             config_dir,
+            cache_dir: data_dir.join("cache"),
             data_dir,
         }
     }
@@ -209,6 +216,11 @@ impl ClientProfileStore {
     /// Directory for the app's log files.
     pub fn log_dir(&self) -> PathBuf {
         self.data_dir.join("logs")
+    }
+
+    /// Directory for downloaded images, which can be deleted at any time.
+    pub fn image_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("images")
     }
 
     /// Path to the persisted PKCS#8 PEM Ed25519 private key file.

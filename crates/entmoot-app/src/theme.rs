@@ -355,3 +355,58 @@ pub fn filmstrip_tile_style(speaking: bool) -> impl Fn(&Theme) -> container::Sty
         ..container::Style::default()
     }
 }
+
+/// A file attached to a message, or uploading in the composer.
+pub fn attachment_card_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_CARD)),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Stands in for an image while it loads, or if it can't be shown.
+pub fn image_placeholder_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_RAIL)),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Covers the chat while files are dragged over the window.
+pub fn drop_overlay_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color {
+            a: 0.85,
+            ..BG_STAGE
+        })),
+        border: Border {
+            color: ACCENT,
+            width: 2.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// The image viewer's panel over the dimmed window.
+pub fn image_viewer_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_RAIL)),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}

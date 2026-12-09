@@ -11,6 +11,7 @@ entmoot-audio.workspace = true
 entmoot-client-core.workspace = true
 entmoot-proto.workspace = true
 iced.workspace = true
+rfd.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
