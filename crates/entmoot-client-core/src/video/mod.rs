@@ -18,7 +18,8 @@ use thiserror::Error;
 
 pub use config::{
     ScreenShareConfig, WebcamShareConfig, capabilities_to_proto, compute_encode_dimensions,
-    proto_codec_from_video, video_codec_from_proto,
+    negotiate_codec_for_participants, participant_decoder_codecs, proto_codec_from_video,
+    video_codec_from_proto,
 };
 pub use frame_slot::{DecodedVideoFrame, VideoFrameSlot};
 pub use publish::{

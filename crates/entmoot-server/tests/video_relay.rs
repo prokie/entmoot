@@ -1,7 +1,9 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use entmoot_client_core::{ClientError, ClientIdentity, ClientSession, ServerEvent};
+use entmoot_client_core::{
+    ClientError, ClientIdentity, ClientSession, ServerEvent, negotiate_codec_for_participants,
+};
 use entmoot_proto::invite::InviteUri;
 use entmoot_proto::media::{
     AudioCodecId, AudioPacketHeader, VideoCodecId, VideoFrameHeader, VideoGopHeader,
@@ -393,6 +395,203 @@ async fn zero_decode_quic_gop_video_opt_in_pli_screen_audio_and_stale_gop_reset(
         Some(voice_room_event::Event::StreamStoppedTrackId(tid))
             if tid == stream.video_track_id
     ));
+
+    alice.close().await;
+    bob.close().await;
+    carol.close().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn voice_participants_relay_capabilities_for_codec_negotiation() {
+    use entmoot_video::{EncoderBackendKind, ProbedEncoder, VideoCapabilities};
+
+    let dir = tempdir().unwrap();
+    let cfg = ServerConfig {
+        server_name: "CodecNegotiation".to_string(),
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        public_host: "127.0.0.1".to_string(),
+        data_dir: dir.path().to_path_buf(),
+        ..ServerConfig::default()
+    };
+
+    let server = entmoot_server::start(cfg).await.unwrap();
+    let port = server.local_addr().port();
+    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
+
+    let alice_id = ClientIdentity::generate();
+    let bob_id = ClientIdentity::generate();
+    let carol_id = ClientIdentity::generate();
+
+    let alice_wire_caps = ClientCapabilities {
+        supported_video_decoders: vec![
+            VideoCodec::Av1 as i32,
+            VideoCodec::Hevc as i32,
+            VideoCodec::H264 as i32,
+        ],
+        supported_video_encoders: vec![
+            VideoCodec::Av1 as i32,
+            VideoCodec::Hevc as i32,
+            VideoCodec::H264 as i32,
+        ],
+        max_audio_bitrate_kbps: 510,
+    };
+    let bob_wire_caps = ClientCapabilities {
+        supported_video_decoders: vec![VideoCodec::Hevc as i32, VideoCodec::H264 as i32],
+        supported_video_encoders: vec![VideoCodec::H264 as i32],
+        max_audio_bitrate_kbps: 510,
+    };
+    // Include duplicate and unknown enum values to verify server sanitization on the wire.
+    let carol_wire_caps = ClientCapabilities {
+        supported_video_decoders: vec![VideoCodec::H264 as i32, 99, VideoCodec::H264 as i32],
+        supported_video_encoders: vec![VideoCodec::H264 as i32],
+        max_audio_bitrate_kbps: 256,
+    };
+
+    let mut alice = ClientSession::connect(&owner_uri, &alice_id, "Alice", alice_wire_caps.clone())
+        .await
+        .unwrap();
+    let inv = alice.create_invite(Role::Member, 2, 0).await.unwrap();
+    let member_uri = InviteUri::new(
+        "127.0.0.1",
+        port,
+        Some(server.fingerprint()),
+        Some(inv.code),
+    );
+    let mut bob = ClientSession::connect(&member_uri, &bob_id, "Bob", bob_wire_caps.clone())
+        .await
+        .unwrap();
+    let mut carol = ClientSession::connect(&member_uri, &carol_id, "Carol", carol_wire_caps)
+        .await
+        .unwrap();
+
+    let voice_channel = alice
+        .list_channels()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
+        .unwrap();
+
+    let alice_local_caps = VideoCapabilities {
+        encoders: vec![
+            ProbedEncoder {
+                codec: VideoCodecId::Av1,
+                backend: EncoderBackendKind::Vaapi,
+                ffmpeg_name: "av1_vaapi".into(),
+            },
+            ProbedEncoder {
+                codec: VideoCodecId::Hevc,
+                backend: EncoderBackendKind::Vaapi,
+                ffmpeg_name: "hevc_vaapi".into(),
+            },
+            ProbedEncoder {
+                codec: VideoCodecId::H264,
+                backend: EncoderBackendKind::Vaapi,
+                ffmpeg_name: "h264_vaapi".into(),
+            },
+        ],
+        decoders: Vec::new(),
+    };
+
+    let alice_self_id = alice.self_user().id.clone();
+
+    // 1. Alice joins alone -> negotiates AV1.
+    let alice_join = alice
+        .join_voice(&voice_channel.id, false, false)
+        .await
+        .unwrap();
+    let mut alice_room_peers = alice_join.participants;
+    assert_eq!(
+        alice_room_peers[0].capabilities,
+        Some(alice_wire_caps.clone())
+    );
+    assert_eq!(
+        negotiate_codec_for_participants(&alice_local_caps, &alice_room_peers, &alice_self_id),
+        VideoCodecId::Av1
+    );
+
+    // 2. Bob (HEVC + H.264) joins -> Bob sees Alice's caps in JoinVoiceResponse, Alice receives
+    //    Bob's caps in VoiceRoomEvent::Joined and negotiates HEVC.
+    let bob_join = bob
+        .join_voice(&voice_channel.id, false, false)
+        .await
+        .unwrap();
+    let bob_sees_alice = bob_join
+        .participants
+        .iter()
+        .find(|p| p.user_id == alice_self_id)
+        .unwrap();
+    assert_eq!(bob_sees_alice.capabilities, Some(alice_wire_caps));
+
+    let bob_joined_ev = recv_voice_event(&mut alice).await;
+    let bob_peer = match bob_joined_ev.event {
+        Some(voice_room_event::Event::Joined(p)) => p,
+        other => panic!("expected Joined for Bob, got {other:?}"),
+    };
+    assert_eq!(bob_peer.capabilities, Some(bob_wire_caps.clone()));
+    alice_room_peers.push(bob_peer);
+    assert_eq!(
+        negotiate_codec_for_participants(&alice_local_caps, &alice_room_peers, &alice_self_id),
+        VideoCodecId::Hevc
+    );
+
+    // 3. Voice state updates must preserve Bob's capabilities.
+    bob.set_voice_state(true, false).await.unwrap();
+    let state_ev = recv_voice_event(&mut alice).await;
+    match state_ev.event {
+        Some(voice_room_event::Event::StateUpdated(p)) => {
+            assert!(p.self_muted);
+            assert_eq!(p.capabilities, Some(bob_wire_caps));
+            if let Some(slot) = alice_room_peers.iter_mut().find(|e| e.user_id == p.user_id) {
+                *slot = p;
+            }
+        }
+        other => panic!("expected StateUpdated for Bob, got {other:?}"),
+    }
+    assert_eq!(
+        negotiate_codec_for_participants(&alice_local_caps, &alice_room_peers, &alice_self_id),
+        VideoCodecId::Hevc
+    );
+
+    // 4. Carol (H.264 only, with duplicate & unknown codec values) joins -> server sanitizes
+    //    her capabilities and Alice negotiates H.264.
+    let _ = carol
+        .join_voice(&voice_channel.id, false, false)
+        .await
+        .unwrap();
+    let carol_joined_ev = recv_voice_event(&mut alice).await;
+    let carol_peer = match carol_joined_ev.event {
+        Some(voice_room_event::Event::Joined(p)) => p,
+        other => panic!("expected Joined for Carol, got {other:?}"),
+    };
+    assert_eq!(
+        carol_peer.capabilities,
+        Some(ClientCapabilities {
+            supported_video_decoders: vec![VideoCodec::H264 as i32],
+            supported_video_encoders: vec![VideoCodec::H264 as i32],
+            max_audio_bitrate_kbps: 256,
+        })
+    );
+    let carol_uid = carol_peer.user_id.clone();
+    alice_room_peers.push(carol_peer);
+    assert_eq!(
+        negotiate_codec_for_participants(&alice_local_caps, &alice_room_peers, &alice_self_id),
+        VideoCodecId::H264
+    );
+
+    // 5. Carol leaves -> Alice negotiates HEVC again with only Bob left.
+    carol.leave_voice().await.unwrap();
+    let left_ev = recv_voice_event(&mut alice).await;
+    assert!(matches!(
+        left_ev.event,
+        Some(voice_room_event::Event::LeftUserId(ref uid)) if uid == &carol_uid
+    ));
+    alice_room_peers.retain(|p| p.user_id != carol_uid);
+    assert_eq!(
+        negotiate_codec_for_participants(&alice_local_caps, &alice_room_peers, &alice_self_id),
+        VideoCodecId::Hevc
+    );
 
     alice.close().await;
     bob.close().await;

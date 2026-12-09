@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use entmoot_proto::media::{AudioPacketHeader, VideoGopHeader};
 use entmoot_proto::wire::{
-    ActiveSpeakers, VideoCodec, VideoStreamInfo, VideoStreamKind, VoiceChannelParticipants,
-    VoiceParticipant, VoiceRoomEvent, voice_room_event,
+    ActiveSpeakers, ClientCapabilities, VideoCodec, VideoStreamInfo, VideoStreamKind,
+    VoiceChannelParticipants, VoiceParticipant, VoiceRoomEvent, voice_room_event,
 };
 use thiserror::Error;
 use tokio::sync::{RwLock, broadcast, mpsc};
@@ -193,6 +193,8 @@ pub struct JoinVoicePeer {
     pub self_muted: bool,
     /// Initial self-deafen state.
     pub self_deafened: bool,
+    /// Media capabilities advertised by this peer's connection in `ClientHello`.
+    pub capabilities: Option<ClientCapabilities>,
     /// Zero-copy datagram sink for forwarding incoming audio to this peer.
     pub sink: Arc<dyn DatagramSink>,
     /// Bounded push channel for asynchronous [`VoiceRoomEvent`] notifications.
@@ -208,6 +210,7 @@ struct VoicePeer {
     voice_track_id: u32,
     self_muted: bool,
     self_deafened: bool,
+    capabilities: Option<ClientCapabilities>,
     sink: Arc<dyn DatagramSink>,
     events_tx: mpsc::Sender<VoiceRoomEvent>,
     video_tx: mpsc::Sender<ViewerVideoMessage>,
@@ -225,6 +228,7 @@ impl VoicePeer {
             voice_track_id: self.voice_track_id,
             self_muted: self.self_muted,
             self_deafened: self.self_deafened,
+            capabilities: self.capabilities.clone(),
         }
     }
 }
@@ -350,6 +354,7 @@ impl SfuRegistry {
             voice_track_id,
             self_muted: peer.self_muted,
             self_deafened: peer.self_deafened,
+            capabilities: peer.capabilities,
             sink: peer.sink,
             events_tx: peer.events_tx,
             video_tx: peer.video_tx,
@@ -1407,6 +1412,7 @@ mod tests {
                     display_name: "Alice".into(),
                     self_muted: false,
                     self_deafened: false,
+                    capabilities: None,
                     sink: alice_sink.clone(),
                     events_tx: alice_tx,
                     video_tx: alice_vtx,
@@ -1423,6 +1429,7 @@ mod tests {
                     display_name: "Bob".into(),
                     self_muted: false,
                     self_deafened: false,
+                    capabilities: None,
                     sink: bob_sink.clone(),
                     events_tx: bob_tx,
                     video_tx: bob_vtx,
@@ -1439,6 +1446,7 @@ mod tests {
                     display_name: "Carol".into(),
                     self_muted: false,
                     self_deafened: true,
+                    capabilities: None,
                     sink: carol_sink.clone(),
                     events_tx: carol_tx,
                     video_tx: carol_vtx,
@@ -1515,6 +1523,7 @@ mod tests {
             display_name: user_id.into(),
             self_muted: false,
             self_deafened: false,
+            capabilities: None,
             sink: Arc::new(MockSink::default()),
             events_tx,
             video_tx,
@@ -1704,6 +1713,7 @@ mod tests {
                     display_name: "Bob".into(),
                     self_muted: false,
                     self_deafened: false,
+                    capabilities: None,
                     sink: bob_sink.clone(),
                     events_tx: bob_tx,
                     video_tx: bob_vtx,
@@ -1720,6 +1730,7 @@ mod tests {
                     display_name: "Alice".into(),
                     self_muted: false,
                     self_deafened: false,
+                    capabilities: None,
                     sink: alice_old_sink,
                     events_tx: alice_old_tx,
                     video_tx: alice_old_vtx,
@@ -1736,6 +1747,7 @@ mod tests {
                     display_name: "Alice".into(),
                     self_muted: false,
                     self_deafened: false,
+                    capabilities: None,
                     sink: alice_new_sink,
                     events_tx: alice_new_tx,
                     video_tx: alice_new_vtx,
@@ -1800,6 +1812,7 @@ mod tests {
                     display_name: "Alice".into(),
                     self_muted: true, // Mic muted: screen audio must STILL forward!
                     self_deafened: false,
+                    capabilities: None,
                     sink: alice_sink,
                     events_tx: alice_tx,
                     video_tx: alice_vtx,
@@ -1816,6 +1829,7 @@ mod tests {
                     display_name: "Bob".into(),
                     self_muted: false,
                     self_deafened: false,
+                    capabilities: None,
                     sink: bob_sink.clone(),
                     events_tx: bob_tx,
                     video_tx: bob_vtx,
@@ -1832,6 +1846,7 @@ mod tests {
                     display_name: "Carol".into(),
                     self_muted: false,
                     self_deafened: false,
+                    capabilities: None,
                     sink: carol_sink.clone(),
                     events_tx: carol_tx,
                     video_tx: carol_vtx,
@@ -2020,5 +2035,76 @@ mod tests {
             bob_vrx.try_recv().unwrap(),
             ViewerVideoMessage::TrackEnded { track_id } if track_id == stream.video_track_id
         ));
+    }
+
+    #[tokio::test]
+    async fn join_and_state_updates_preserve_peer_capabilities() {
+        let sfu = SfuRegistry::new();
+        let alice_caps = ClientCapabilities {
+            supported_video_decoders: vec![
+                VideoCodec::Av1 as i32,
+                VideoCodec::Hevc as i32,
+                VideoCodec::H264 as i32,
+            ],
+            supported_video_encoders: vec![VideoCodec::Av1 as i32],
+            max_audio_bitrate_kbps: 510,
+        };
+        let bob_caps = ClientCapabilities {
+            supported_video_decoders: vec![VideoCodec::H264 as i32],
+            supported_video_encoders: vec![VideoCodec::H264 as i32],
+            max_audio_bitrate_kbps: 256,
+        };
+
+        let (mut alice_peer, mut alice_ev, _alice_vrx) = join_peer("alice", 1);
+        alice_peer.capabilities = Some(alice_caps.clone());
+        let alice_join = sfu.join_voice("lounge", alice_peer).await;
+        assert_eq!(
+            alice_join.participants[0].capabilities,
+            Some(alice_caps.clone())
+        );
+
+        let (mut bob_peer, _bob_ev, _bob_vrx) = join_peer("bob", 2);
+        bob_peer.capabilities = Some(bob_caps.clone());
+        let bob_join = sfu.join_voice("lounge", bob_peer).await;
+        let bob_view_of_alice = bob_join
+            .participants
+            .iter()
+            .find(|p| p.user_id == "alice")
+            .unwrap();
+        assert_eq!(bob_view_of_alice.capabilities, Some(alice_caps.clone()));
+
+        let joined_ev = alice_ev.recv().await.unwrap();
+        match joined_ev.event {
+            Some(voice_room_event::Event::Joined(p)) => {
+                assert_eq!(p.user_id, "bob");
+                assert_eq!(p.capabilities, Some(bob_caps.clone()));
+            }
+            other => panic!("expected Joined event, got {other:?}"),
+        }
+
+        // Mute/deafen updates must preserve advertised capabilities.
+        let updated = sfu.set_voice_state("bob", 2, true, false).await.unwrap();
+        assert_eq!(updated.capabilities, Some(bob_caps.clone()));
+        let state_ev = alice_ev.recv().await.unwrap();
+        match state_ev.event {
+            Some(voice_room_event::Event::StateUpdated(p)) => {
+                assert_eq!(p.user_id, "bob");
+                assert!(p.self_muted);
+                assert_eq!(p.capabilities, Some(bob_caps.clone()));
+            }
+            other => panic!("expected StateUpdated event, got {other:?}"),
+        }
+
+        let (_rx, snapshot) = sfu.subscribe_voice_channels().await;
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(
+            snapshot[0]
+                .participants
+                .iter()
+                .find(|p| p.user_id == "bob")
+                .unwrap()
+                .capabilities,
+            Some(bob_caps)
+        );
     }
 }

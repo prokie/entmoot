@@ -35,7 +35,8 @@ use crate::storage::{ClientConfig, ClientProfileStore, SavedInputMode, SavedServ
 use crate::video::{
     AttachedStreamAudio, ScreenShareConfig, VideoFrameSlot, VideoPublishEngine,
     VideoPublishStartParams, VideoTelemetrySnapshot, VideoViewerManager, WebcamShareConfig,
-    capabilities_to_proto, compute_encode_dimensions, proto_codec_from_video,
+    capabilities_to_proto, compute_encode_dimensions, negotiate_codec_for_participants,
+    participant_decoder_codecs, proto_codec_from_video,
 };
 use crate::voice::{VoiceCallEngine, VoiceEngineConfig, VoiceTelemetrySnapshot};
 
@@ -1832,12 +1833,40 @@ impl ActorState {
             settings.max_height,
         );
 
-        // Prefer a codec with a hardware encoder (AV1 -> HEVC -> H.264) before any software one.
-        // Viewers' decoders are not known yet (the server does not relay `ClientCapabilities`),
-        // so no viewer constraints are passed.
-        let chosen_codec = settings
-            .codec
-            .unwrap_or_else(|| self.video_capabilities.best_codec_for_viewers(&[]));
+        let chosen_codec = match settings.codec {
+            Some(codec) => codec,
+            None => {
+                let (participants, self_user_id) = self
+                    .active
+                    .as_ref()
+                    .and_then(|conn| {
+                        conn.voice.as_ref().map(|v| {
+                            (
+                                v.participants.as_slice(),
+                                conn.session.self_user().id.as_str(),
+                            )
+                        })
+                    })
+                    .unwrap_or((&[], ""));
+                let codec = negotiate_codec_for_participants(
+                    &self.video_capabilities,
+                    participants,
+                    self_user_id,
+                );
+                let viewers_with_caps = participants
+                    .iter()
+                    .filter(|p| p.user_id != self_user_id)
+                    .filter(|p| !participant_decoder_codecs(p.capabilities.as_ref()).is_empty())
+                    .count();
+                info!(
+                    stream = stream.noun(),
+                    ?codec,
+                    viewers_with_caps,
+                    "negotiated video codec for outgoing stream"
+                );
+                codec
+            }
+        };
 
         let enc_cfg = VideoEncoderConfig {
             codec: chosen_codec,

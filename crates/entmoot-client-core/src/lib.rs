@@ -25,8 +25,8 @@ pub use video::{
     AttachedStreamAudio, DecodedVideoFrame, ScreenShareConfig, VideoEngineError, VideoFrameSlot,
     VideoPublishControl, VideoPublishEngine, VideoPublishStartParams, VideoPublishTelemetry,
     VideoTelemetrySnapshot, VideoViewerManager, VideoViewerTelemetry, WebcamShareConfig,
-    capabilities_to_proto, compute_encode_dimensions, proto_codec_from_video,
-    video_codec_from_proto,
+    capabilities_to_proto, compute_encode_dimensions, negotiate_codec_for_participants,
+    participant_decoder_codecs, proto_codec_from_video, video_codec_from_proto,
 };
 pub use voice::{
     RemoteTrackTelemetry, VoiceCallEngine, VoiceControlHandle, VoiceEngineConfig, VoiceEngineError,

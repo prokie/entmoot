@@ -36,7 +36,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [ ] Test NVENC and QuickSync on real hardware (VA-API, AMF with D3D11VA decode, and the software encoders are verified).
 - [x] Verify Windows capture on Windows: Windows Graphics Capture of monitors and windows (with HWND → PID lookup), WASAPI process loopback and system audio, checked on Windows 11 with the `capture_probe` and `app_audio_probe` examples.
 - [ ] Linux "System Audio" without Entmoot's own playback (e.g. a virtual sink linked to every app stream except Entmoot's). It is disabled on Linux until then, because the sink monitor would echo the voice call to viewers.
-- [ ] Codec negotiation: the server should relay viewers' `ClientCapabilities` (probed and advertised, but ignored today) so the publisher can pass them to `best_codec_for_viewers` (it currently only prefers hardware encoders).
+- [x] Codec negotiation: the server relays each voice participant's sanitized `ClientCapabilities` (from `ClientHello`) on `VoiceParticipant`, and the publisher passes the other participants' advertised decoders to `best_codec_for_viewers` when starting a stream.
 - [x] Minimal stream UI in `entmoot-app`: Share Screen / Stop Sharing, the voice channel's stream list with Watch / Stop Watching, and a video tile with stats per watched stream.
 - [x] Fullscreen for a watched stream: the Fullscreen button or a double-click on the tile; Esc, a double-click or Exit Fullscreen leaves, and so does the stream ending.
 - [x] Self-preview of your own share: capture frames downscaled to at most 720p at about 30 fps on a separate worker, converted only while the preview is on screen.

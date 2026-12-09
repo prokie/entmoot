@@ -1,7 +1,7 @@
 //! Share settings and codec/capability conversions between `entmoot-video` and the wire.
 
 use entmoot_proto::media::VideoCodecId;
-use entmoot_proto::wire::{ClientCapabilities, VideoCodec};
+use entmoot_proto::wire::{ClientCapabilities, VideoCodec, VoiceParticipant};
 use entmoot_video::VideoCapabilities;
 
 /// Resolution, framerate, bitrate, and audio settings for publishing a screen/game stream.
@@ -17,7 +17,8 @@ pub struct ScreenShareConfig {
     pub bitrate_kbps: u32,
     /// Keyframe interval in seconds (default `2`).
     pub gop_secs: u32,
-    /// Optional preferred codec (`None` = auto-pick best probed hardware-backed codec).
+    /// Optional preferred codec (`None` = auto-negotiate the best codec from local hardware
+    /// encoders and the other voice participants' advertised decoders).
     pub codec: Option<VideoCodecId>,
     /// Enable 4:4:4 sharp desktop text encoding when supported by the selected encoder.
     pub chroma_444: bool,
@@ -105,7 +106,8 @@ pub struct WebcamShareConfig {
     pub bitrate_kbps: u32,
     /// Keyframe interval in seconds (default `2`).
     pub gop_secs: u32,
-    /// Optional preferred codec (`None` = auto-pick best probed hardware-backed codec).
+    /// Optional preferred codec (`None` = auto-negotiate the best codec from local hardware
+    /// encoders and the other voice participants' advertised decoders).
     pub codec: Option<VideoCodecId>,
     /// Prefer hardware GPU encoding before software fallback.
     pub prefer_hardware: bool,
@@ -220,6 +222,46 @@ pub fn capabilities_to_proto(caps: &VideoCapabilities) -> ClientCapabilities {
     }
 }
 
+/// Extracts the distinct [`VideoCodecId`]s a peer advertised as decodable.
+///
+/// Unknown wire values are ignored; returns an empty `Vec` if the peer advertised no
+/// capabilities (for example from a server that predates capability relay or a headless client
+/// that sent empty capabilities).
+pub fn participant_decoder_codecs(caps: Option<&ClientCapabilities>) -> Vec<VideoCodecId> {
+    let Some(caps) = caps else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(caps.supported_video_decoders.len());
+    for &raw in &caps.supported_video_decoders {
+        if let Some(codec) = video_codec_from_proto(raw)
+            && !out.contains(&codec)
+        {
+            out.push(codec);
+        }
+    }
+    out
+}
+
+/// Picks the best outgoing video codec for the current voice room using the publisher's probed
+/// [`VideoCapabilities`] and the other participants' relayed [`ClientCapabilities`].
+///
+/// The publisher's own participant entry is excluded. Peers without advertised decoder
+/// capabilities do not constrain the selection.
+pub fn negotiate_codec_for_participants(
+    local_caps: &VideoCapabilities,
+    participants: &[VoiceParticipant],
+    self_user_id: &str,
+) -> VideoCodecId {
+    let viewer_vecs: Vec<Vec<VideoCodecId>> = participants
+        .iter()
+        .filter(|p| p.user_id != self_user_id)
+        .map(|p| participant_decoder_codecs(p.capabilities.as_ref()))
+        .filter(|decoders| !decoders.is_empty())
+        .collect();
+    let viewer_slices: Vec<&[VideoCodecId]> = viewer_vecs.iter().map(Vec::as_slice).collect();
+    local_caps.best_codec_for_viewers(&viewer_slices)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +290,111 @@ mod tests {
         );
         // Native mode (`0 x 0`) preserves source dims
         assert_eq!(compute_encode_dimensions(2560, 1440, 0, 0), (2560, 1440));
+    }
+
+    #[test]
+    fn negotiate_codec_for_participants_uses_viewer_decoders_and_excludes_self() {
+        use entmoot_video::{EncoderBackendKind, ProbedEncoder};
+
+        let hw_caps = VideoCapabilities {
+            encoders: vec![
+                ProbedEncoder {
+                    codec: VideoCodecId::Av1,
+                    backend: EncoderBackendKind::Vaapi,
+                    ffmpeg_name: "av1_vaapi".into(),
+                },
+                ProbedEncoder {
+                    codec: VideoCodecId::Hevc,
+                    backend: EncoderBackendKind::Vaapi,
+                    ffmpeg_name: "hevc_vaapi".into(),
+                },
+                ProbedEncoder {
+                    codec: VideoCodecId::H264,
+                    backend: EncoderBackendKind::Vaapi,
+                    ffmpeg_name: "h264_vaapi".into(),
+                },
+            ],
+            decoders: Vec::new(),
+        };
+
+        let peer = |user_id: &str, decoders: Option<Vec<i32>>| VoiceParticipant {
+            user_id: user_id.to_string(),
+            capabilities: decoders.map(|supported_video_decoders| ClientCapabilities {
+                supported_video_decoders,
+                ..ClientCapabilities::default()
+            }),
+            ..VoiceParticipant::default()
+        };
+
+        // Solo publisher: own decoder list (even if restricted) must not constrain selection.
+        let solo = vec![peer("alice", Some(vec![VideoCodec::H264 as i32]))];
+        assert_eq!(
+            negotiate_codec_for_participants(&hw_caps, &solo, "alice"),
+            VideoCodecId::Av1
+        );
+
+        // Viewer supports HEVC + H.264 -> downgrades from AV1 to HEVC.
+        let with_hevc_viewer = vec![
+            peer("alice", Some(vec![VideoCodec::H264 as i32])),
+            peer(
+                "bob",
+                Some(vec![VideoCodec::Hevc as i32, VideoCodec::H264 as i32]),
+            ),
+        ];
+        assert_eq!(
+            negotiate_codec_for_participants(&hw_caps, &with_hevc_viewer, "alice"),
+            VideoCodecId::Hevc
+        );
+
+        // Adding an H.264-only viewer negotiates down to H.264.
+        let with_h264_viewer = vec![
+            peer("alice", Some(vec![VideoCodec::Av1 as i32])),
+            peer(
+                "bob",
+                Some(vec![VideoCodec::Hevc as i32, VideoCodec::H264 as i32]),
+            ),
+            peer("carol", Some(vec![VideoCodec::H264 as i32, 99])),
+        ];
+        assert_eq!(
+            negotiate_codec_for_participants(&hw_caps, &with_h264_viewer, "alice"),
+            VideoCodecId::H264
+        );
+
+        // Peers without advertised capabilities (older server or empty default) do not constrain.
+        let with_unadvertised = vec![
+            peer("alice", Some(vec![VideoCodec::Av1 as i32])),
+            peer(
+                "bob",
+                Some(vec![VideoCodec::Av1 as i32, VideoCodec::H264 as i32]),
+            ),
+            peer("dave", None),
+            peer("eve", Some(Vec::new())),
+        ];
+        assert_eq!(
+            negotiate_codec_for_participants(&hw_caps, &with_unadvertised, "alice"),
+            VideoCodecId::Av1
+        );
+
+        // Falls back to a software encoder if no hardware encoder matches the viewers.
+        let mixed_caps = VideoCapabilities {
+            encoders: vec![
+                ProbedEncoder {
+                    codec: VideoCodecId::Av1,
+                    backend: EncoderBackendKind::Nvenc,
+                    ffmpeg_name: "av1_nvenc".into(),
+                },
+                ProbedEncoder {
+                    codec: VideoCodecId::H264,
+                    backend: EncoderBackendKind::Software,
+                    ffmpeg_name: "libx264".into(),
+                },
+            ],
+            decoders: Vec::new(),
+        };
+        let h264_only = vec![peer("bob", Some(vec![VideoCodec::H264 as i32]))];
+        assert_eq!(
+            negotiate_codec_for_participants(&mixed_caps, &h264_only, "alice"),
+            VideoCodecId::H264
+        );
     }
 }

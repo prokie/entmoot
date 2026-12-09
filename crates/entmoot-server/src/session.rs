@@ -14,15 +14,16 @@ use entmoot_proto::PROTOCOL_VERSION;
 use entmoot_proto::auth::{AUTH_NONCE_LEN, build_auth_signing_payload};
 use entmoot_proto::invite::CertFingerprint;
 use entmoot_proto::wire::{
-    AuthError, AuthErrorCode, AuthSuccess, ChannelKind, ChatEvent, ClientAuth, ClientEnvelope,
-    ClientHello, CreateChannelResponse, CreateInviteResponse, DeleteMessageResponse,
-    EditMessageResponse, ErrorResponse, JoinVoiceResponse, LeaveVoiceResponse,
-    ListChannelsResponse, ListMessagesResponse, ListUsersResponse, MarkReadResponse,
-    MessageDeleted, Pong, ReactionsUpdated, Role, SendMessageResponse, ServerAuthResponse,
-    ServerChallenge, ServerEnvelope, SetVoiceStateResponse, StartVideoStreamResponse,
-    StopVideoStreamResponse, SubscribeVideoResponse, ToggleReactionResponse,
-    UnsubscribeVideoResponse, UserInfo, VideoCodec, VideoStreamKind, VoiceChannelParticipants,
-    VoiceRoomEvent, chat_event, client_envelope, server_auth_response, server_envelope,
+    AuthError, AuthErrorCode, AuthSuccess, ChannelKind, ChatEvent, ClientAuth, ClientCapabilities,
+    ClientEnvelope, ClientHello, CreateChannelResponse, CreateInviteResponse,
+    DeleteMessageResponse, EditMessageResponse, ErrorResponse, JoinVoiceResponse,
+    LeaveVoiceResponse, ListChannelsResponse, ListMessagesResponse, ListUsersResponse,
+    MarkReadResponse, MessageDeleted, Pong, ReactionsUpdated, Role, SendMessageResponse,
+    ServerAuthResponse, ServerChallenge, ServerEnvelope, SetVoiceStateResponse,
+    StartVideoStreamResponse, StopVideoStreamResponse, SubscribeVideoResponse,
+    ToggleReactionResponse, UnsubscribeVideoResponse, UserInfo, VideoCodec, VideoStreamKind,
+    VoiceChannelParticipants, VoiceRoomEvent, chat_event, client_envelope, server_auth_response,
+    server_envelope,
 };
 use entmoot_sfu::{
     DatagramSendError, DatagramSink, JoinVoicePeer, SfuError, SfuRegistry, StartVideoStreamParams,
@@ -116,6 +117,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
         mut recv,
         Authenticated {
             user,
+            capabilities,
             voice_channels,
             mut presence_rx,
         },
@@ -131,6 +133,16 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
 
     let connection_id = state.allocate_connection_id();
     info!(%remote, connection_id, user_id = %user.id, display_name = %user.display_name, role = ?user.role, "client authenticated");
+    if let Some(caps) = capabilities.as_ref() {
+        debug!(
+            connection_id,
+            user_id = %user.id,
+            decoders = ?caps.supported_video_decoders,
+            encoders = ?caps.supported_video_encoders,
+            max_audio_bitrate_kbps = caps.max_audio_bitrate_kbps,
+            "recorded client capabilities"
+        );
+    }
     state.roster.mark_online(user.to_wire(true)).await;
 
     // Dedicated outbound writer owns `send` so RPC replies and async push events are cancel-safe.
@@ -289,6 +301,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
         sink: &sink,
         connection_id,
         user: &user,
+        capabilities: capabilities.as_ref(),
         state: &state,
     };
     let run_result = control_loop(&mut recv, &ctx).await;
@@ -314,6 +327,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
 /// A user who passed the handshake, plus their subscription to voice channel changes.
 struct Authenticated {
     user: UserRow,
+    capabilities: Option<ClientCapabilities>,
     voice_channels: VoiceChannelFeed,
     /// Presence and profile updates after the member list sent in `AuthSuccess`.
     presence_rx: broadcast::Receiver<UserInfo>,
@@ -361,6 +375,7 @@ async fn authenticate(
         .await?;
         return Ok(None);
     }
+    let capabilities = sanitize_capabilities(hello.capabilities);
 
     let mut nonce = [0u8; AUTH_NONCE_LEN];
     rand::rng().fill_bytes(&mut nonce);
@@ -552,6 +567,7 @@ async fn authenticate(
 
     Ok(Some(Authenticated {
         user,
+        capabilities,
         voice_channels: VoiceChannelFeed {
             rx: voice_channels_rx,
             occupied,
@@ -567,6 +583,7 @@ struct ControlSessionCtx<'a> {
     sink: &'a Arc<dyn DatagramSink>,
     connection_id: u64,
     user: &'a UserRow,
+    capabilities: Option<&'a ClientCapabilities>,
     state: &'a ServerState,
 }
 
@@ -581,6 +598,7 @@ async fn control_loop(
         sink,
         connection_id,
         user,
+        capabilities,
         state,
     } = *ctx;
     loop {
@@ -690,6 +708,7 @@ async fn control_loop(
                                     display_name: user.display_name.clone(),
                                     self_muted: req.self_muted,
                                     self_deafened: req.self_deafened,
+                                    capabilities: capabilities.cloned(),
                                     sink: Arc::clone(sink),
                                     events_tx: voice_ev_tx.clone(),
                                     video_tx: video_tx.clone(),
@@ -1006,6 +1025,26 @@ fn chat_db_err_payload(user_id: &str, err: ChatDbError) -> server_envelope::Payl
     }
 }
 
+/// Filters and deduplicates a client's advertised codec lists so untrusted handshakes cannot
+/// bloat relayed `VoiceParticipant` snapshots with duplicates or unknown enum values.
+fn sanitize_capabilities(caps: Option<ClientCapabilities>) -> Option<ClientCapabilities> {
+    let caps = caps?;
+    let dedup_codecs = |raw: Vec<i32>| -> Vec<i32> {
+        let mut out = Vec::with_capacity(3);
+        for value in raw {
+            if VideoCodec::try_from(value).is_ok() && !out.contains(&value) {
+                out.push(value);
+            }
+        }
+        out
+    };
+    Some(ClientCapabilities {
+        supported_video_decoders: dedup_codecs(caps.supported_video_decoders),
+        supported_video_encoders: dedup_codecs(caps.supported_video_encoders),
+        max_audio_bitrate_kbps: caps.max_audio_bitrate_kbps,
+    })
+}
+
 fn is_valid_display_name(name: &str) -> bool {
     let len = name.chars().count();
     (1..=32).contains(&len)
@@ -1079,5 +1118,31 @@ mod tests {
                 channel("studio", &["carol"]),
             ]
         );
+    }
+
+    #[test]
+    fn sanitize_capabilities_deduplicates_and_drops_unknown_codecs() {
+        assert_eq!(sanitize_capabilities(None), None);
+        let cleaned = sanitize_capabilities(Some(ClientCapabilities {
+            supported_video_decoders: vec![
+                VideoCodec::Av1 as i32,
+                99,
+                VideoCodec::Av1 as i32,
+                VideoCodec::H264 as i32,
+                -1,
+            ],
+            supported_video_encoders: vec![VideoCodec::Hevc as i32, VideoCodec::Hevc as i32, 42],
+            max_audio_bitrate_kbps: 510,
+        }))
+        .unwrap();
+        assert_eq!(
+            cleaned.supported_video_decoders,
+            vec![VideoCodec::Av1 as i32, VideoCodec::H264 as i32]
+        );
+        assert_eq!(
+            cleaned.supported_video_encoders,
+            vec![VideoCodec::Hevc as i32]
+        );
+        assert_eq!(cleaned.max_audio_bitrate_kbps, 510);
     }
 }
