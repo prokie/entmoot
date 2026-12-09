@@ -23,9 +23,9 @@ mod view;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use attachments::{ImageCache, ImageSlot, ImageViewer, PendingUploads, SaveState, inline_image};
+use attachments::{ImageCache, PendingUploads, SaveState, inline_image};
 use channel_dialog::{ChannelDialog, ChannelDialogMsg, DialogOutcome};
 use chat::{
     ChatApplyOutcome, ChatStore, EditTarget, MESSAGE_PAGE_LIMIT, MarkdownJob, ParsedMarkdown,
@@ -150,8 +150,10 @@ enum Message {
     /// Opens an image attachment in the viewer.
     OpenImageViewer(Box<AttachmentInfo>),
     CloseImageViewer,
-    /// Time to draw the next frame of the animation in the viewer.
+    /// Time to draw the next frames of the animated images on screen.
     AnimationTick(Instant),
+    /// A window gained (`true`) or lost focus.
+    WindowFocusChanged(window::Id, bool),
     /// Asks where to save an attachment.
     SaveAttachment(Box<AttachmentInfo>),
     /// Where to save an attachment was chosen (`None` if the dialog was cancelled).
@@ -273,10 +275,12 @@ struct ConnectedServerState {
     uploads: PendingUploads,
     /// Decoded thumbnails of the selected channel, and the full image in the viewer.
     images: ImageCache,
+    /// The clock animated images play by, advanced by animation ticks.
+    animation_now: Instant,
     /// Attachments being saved or saved, by attachment ID.
     saves: HashMap<String, SaveState>,
     /// The image attachment open in the viewer.
-    image_viewer: Option<ImageViewer>,
+    image_viewer: Option<AttachmentInfo>,
     /// Whether files are being dragged over the main window.
     files_hovering: bool,
 }
@@ -328,39 +332,33 @@ impl ConnectedServerState {
 
     /// Image blobs to keep decoded: the thumbnails in the selected text channel and the image
     /// open in the viewer (with its thumbnail, shown while it loads).
-    fn needed_images(&self) -> HashSet<BlobHash> {
-        let mut needed = HashSet::new();
+    /// The images the view shows: the selected channel's thumbnails (newest message first),
+    /// and the viewer's thumbnail and full image.
+    fn needed_images(&self) -> (Vec<BlobHash>, Vec<BlobHash>) {
+        let mut inline = Vec::new();
         if let Some(state) = self
             .selected_text_channel
             .as_deref()
             .and_then(|id| self.chat.channel(id))
         {
-            for rendered in &state.messages {
+            for rendered in state.messages.iter().rev() {
                 for attachment in &rendered.msg.attachments {
                     if let Some((thumb, _, _)) = inline_image(attachment) {
-                        needed.insert(thumb);
+                        inline.push(thumb);
                     }
                 }
             }
         }
-        if let Some(viewer) = &self.image_viewer {
-            if let Some((thumb, _, _)) = inline_image(&viewer.attachment) {
-                needed.insert(thumb);
+        let mut viewer = Vec::new();
+        if let Some(attachment) = &self.image_viewer {
+            if let Some((thumb, _, _)) = inline_image(attachment) {
+                viewer.push(thumb);
             }
-            if let Some(full) = viewer.full_image() {
-                needed.insert(full);
+            if let Ok(full) = BlobHash::parse(&attachment.blob_hash) {
+                viewer.push(full);
             }
         }
-        needed
-    }
-
-    /// How often to redraw the viewer while it plays an animation.
-    fn viewer_animation_tick(&self) -> Option<Duration> {
-        let full = self.image_viewer.as_ref()?.full_image()?;
-        match self.images.get(&full)? {
-            ImageSlot::Ready(image) => image.tick_interval(),
-            _ => None,
-        }
+        (inline, viewer)
     }
 
     /// Resets all per-voice-channel video state (on join and leave).
@@ -422,6 +420,8 @@ struct EntmootApp {
     video_stage: VideoStageState,
     /// Video tile shown fullscreen in place of its host window's UI.
     fullscreen: Option<FullscreenState>,
+    /// Our windows that have focus (at most one, unless focus events arrive out of order).
+    focused_windows: HashSet<window::Id>,
 }
 
 impl EntmootApp {
@@ -470,6 +470,7 @@ impl EntmootApp {
                 status_toast: None,
                 video_stage: VideoStageState::default(),
                 fullscreen: None,
+                focused_windows: HashSet::from([main_window]),
             },
             open_main.discard(),
         )
@@ -533,12 +534,14 @@ impl EntmootApp {
             subs.push(keyboard::listen().map(Message::KeyboardEvent));
         }
         if self.connected.is_some() {
-            subs.push(event::listen_with(attachment_event));
+            subs.push(event::listen_with(connected_window_event));
         }
-        if let Some(tick) = self
-            .connected
-            .as_ref()
-            .and_then(ConnectedServerState::viewer_animation_tick)
+        // Animations pause while no window of ours has focus.
+        if !self.focused_windows.is_empty()
+            && let Some(tick) = self
+                .connected
+                .as_ref()
+                .and_then(|conn| conn.images.tick_interval())
         {
             subs.push(iced::time::every(tick).map(Message::AnimationTick));
         }
@@ -728,6 +731,7 @@ impl EntmootApp {
                 }
             }
             Message::WindowClosed(id) => {
+                self.focused_windows.remove(&id);
                 if id == self.main_window {
                     tracing::info!("main window closed; exiting");
                     return iced::exit();
@@ -953,7 +957,7 @@ impl EntmootApp {
             }
             Message::OpenImageViewer(attachment) => {
                 if let Some(conn) = self.connected.as_mut() {
-                    conn.image_viewer = Some(ImageViewer::new(*attachment));
+                    conn.image_viewer = Some(*attachment);
                 }
                 self.sync_images();
             }
@@ -965,13 +969,15 @@ impl EntmootApp {
                 }
             }
             Message::AnimationTick(now) => {
-                if let Some(viewer) = self
-                    .connected
-                    .as_mut()
-                    .and_then(|conn| conn.image_viewer.as_mut())
-                {
-                    viewer.tick(now);
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.animation_now = now;
                 }
+            }
+            Message::WindowFocusChanged(window_id, true) => {
+                self.focused_windows.insert(window_id);
+            }
+            Message::WindowFocusChanged(window_id, false) => {
+                self.focused_windows.remove(&window_id);
             }
             Message::SaveAttachment(attachment) => {
                 return Task::perform(
@@ -1539,6 +1545,7 @@ impl EntmootApp {
                     uploads: PendingUploads::default(),
                     images: ImageCache::default(),
                     saves: HashMap::new(),
+                    animation_now: Instant::now(),
                     image_viewer: None,
                     files_hovering: false,
                 });
@@ -1882,12 +1889,7 @@ impl EntmootApp {
             }
             ClientUpdate::ImageLoaded { hash, result } => {
                 if let Some(conn) = self.connected.as_mut() {
-                    conn.images.loaded(hash, result);
-                    if let Some(viewer) = conn.image_viewer.as_mut()
-                        && viewer.full_image() == Some(hash)
-                    {
-                        viewer.restart(Instant::now());
-                    }
+                    conn.images.loaded(hash, result, Instant::now());
                 }
             }
             ClientUpdate::SaveProgress {
@@ -1953,8 +1955,8 @@ impl EntmootApp {
         let Some(conn) = self.connected.as_mut() else {
             return;
         };
-        let needed = conn.needed_images();
-        for hash in conn.images.sync(&needed) {
+        let (inline, viewer) = conn.needed_images();
+        for hash in conn.images.sync(inline, &viewer) {
             self.send_cmd(ClientCommand::LoadImage { hash });
         }
     }
@@ -1994,9 +1996,10 @@ fn profile_store() -> ClientProfileStore {
     }
 }
 
-/// Window and keyboard events for attaching files: dragging files over a window, dropping them,
-/// and Ctrl+V (Cmd+V on macOS), even while the composer has focus.
-fn attachment_event(
+/// Window and keyboard events while connected: dragging files over a window and dropping
+/// them, Ctrl+V (Cmd+V on macOS) even while the composer has focus, Esc closing the image
+/// viewer, and windows gaining and losing focus (animations pause without it).
+fn connected_window_event(
     event: iced::Event,
     _status: event::Status,
     window_id: window::Id,
@@ -2006,6 +2009,12 @@ fn attachment_event(
             Some(Message::FilesHovered(window_id))
         }
         iced::Event::Window(window::Event::FilesHoveredLeft) => Some(Message::FilesHoveredLeft),
+        iced::Event::Window(window::Event::Focused) => {
+            Some(Message::WindowFocusChanged(window_id, true))
+        }
+        iced::Event::Window(window::Event::Unfocused) => {
+            Some(Message::WindowFocusChanged(window_id, false))
+        }
         iced::Event::Window(window::Event::FileDropped(path)) => {
             Some(Message::FileDropped(window_id, path))
         }
@@ -2384,6 +2393,7 @@ mod tests {
         // Only the image's thumbnail is fetched, once.
         assert_eq!(load_requests(sent_commands(&mut rx)), vec![blob(2)]);
         let _ = app.view(app.main_window);
+        use std::time::Duration;
         let image = |delays_ms: &[u64]| entmoot_client_core::DecodedImage {
             width: 1,
             height: 1,
@@ -2395,34 +2405,35 @@ mod tests {
                 })
                 .collect(),
         };
+        // An animated thumbnail plays inline, and an animated full image in the viewer.
         let _ = app.update(core_update(ClientUpdate::ImageLoaded {
             hash: blob(2),
-            result: Ok(image(&[0])),
+            result: Ok(image(&[0, 80])),
         }));
+        let tick = |app: &EntmootApp| app.connected.as_ref().unwrap().images.tick_interval();
+        assert_eq!(tick(&app), Some(Duration::from_millis(80)));
         let _ = app.view(app.main_window);
 
         let _ = app.update(Message::OpenImageViewer(Box::new(photo)));
         assert_eq!(load_requests(sent_commands(&mut rx)), vec![blob(1)]);
         let _ = app.view(app.main_window);
-        let conn = app.connected.as_ref().unwrap();
-        assert_eq!(conn.viewer_animation_tick(), None);
-
-        // An animated full image plays in the viewer.
         let _ = app.update(core_update(ClientUpdate::ImageLoaded {
             hash: blob(1),
             result: Ok(image(&[40, 60])),
         }));
-        let conn = app.connected.as_ref().unwrap();
-        assert_eq!(
-            conn.viewer_animation_tick(),
-            Some(Duration::from_millis(40))
-        );
-        let _ = app.update(Message::AnimationTick(
-            Instant::now() + Duration::from_millis(50),
-        ));
-        let viewer = app.connected.as_ref().unwrap().image_viewer.as_ref();
-        assert!(viewer.unwrap().elapsed() >= Duration::from_millis(50));
+        assert_eq!(tick(&app), Some(Duration::from_millis(40)));
+        let later = Instant::now() + Duration::from_millis(50);
+        let _ = app.update(Message::AnimationTick(later));
+        assert_eq!(app.connected.as_ref().unwrap().animation_now, later);
         let _ = app.view(app.main_window);
+
+        // Animations pause while no window has focus, wherever focus moves first.
+        let popout = window::Id::unique();
+        let _ = app.update(Message::WindowFocusChanged(popout, true));
+        let _ = app.update(Message::WindowFocusChanged(app.main_window, false));
+        assert!(!app.focused_windows.is_empty());
+        let _ = app.update(Message::WindowFocusChanged(popout, false));
+        assert!(app.focused_windows.is_empty());
 
         // Closing the viewer frees the full image but keeps the thumbnail.
         let _ = app.update(Message::CloseImageViewer);

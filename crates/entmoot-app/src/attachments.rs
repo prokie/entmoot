@@ -158,6 +158,9 @@ impl PendingUploads {
 
 /// Shortest time between redraws of an animation, whatever its frames ask for.
 const MIN_ANIMATION_TICK: Duration = Duration::from_millis(20);
+/// Most memory the frames of animations playing inline in chat take together. Past it, older
+/// messages' animations keep only their first frame (the viewer still plays them).
+const INLINE_ANIMATION_BUDGET: usize = 256 * 1024 * 1024;
 
 /// A decoded image ready to draw: a still image, or an animation's frames.
 #[derive(Debug, Clone)]
@@ -166,10 +169,14 @@ pub struct LoadedImage {
     frames: Vec<(image::Handle, Duration)>,
     /// One loop of the animation; zero for a still image.
     loop_duration: Duration,
+    /// Size of one frame's pixels.
+    frame_bytes: usize,
+    /// When it loaded, which is when its animation starts.
+    started: Instant,
 }
 
 impl LoadedImage {
-    fn new(image: DecodedImage) -> Option<Self> {
+    fn new(image: DecodedImage, now: Instant) -> Option<Self> {
         let frames: Vec<(image::Handle, Duration)> = image
             .frames
             .into_iter()
@@ -185,6 +192,8 @@ impl LoadedImage {
         Some(Self {
             frames,
             loop_duration,
+            frame_bytes: image.width as usize * image.height as usize * 4,
+            started: now,
         })
     }
 
@@ -198,11 +207,12 @@ impl LoadedImage {
         !self.loop_duration.is_zero()
     }
 
-    /// The frame showing `elapsed` after the animation started, looping forever.
-    pub fn frame_at(&self, elapsed: Duration) -> &image::Handle {
+    /// The frame showing at `now`, looping forever from when it loaded.
+    pub fn frame_at(&self, now: Instant) -> &image::Handle {
         if !self.is_animated() {
             return self.first();
         }
+        let elapsed = now.saturating_duration_since(self.started);
         let mut into_loop =
             Duration::from_nanos((elapsed.as_nanos() % self.loop_duration.as_nanos()) as u64);
         for (handle, delay) in &self.frames {
@@ -216,13 +226,27 @@ impl LoadedImage {
 
     /// How often to redraw to play it: its shortest frame, within reason. `None` for a still
     /// image.
-    pub fn tick_interval(&self) -> Option<Duration> {
+    fn tick_interval(&self) -> Option<Duration> {
+        if !self.is_animated() {
+            return None;
+        }
         self.frames
             .iter()
             .map(|(_, delay)| *delay)
             .filter(|delay| !delay.is_zero())
             .min()
             .map(|delay| delay.max(MIN_ANIMATION_TICK))
+    }
+
+    /// Memory its frames take.
+    fn bytes(&self) -> usize {
+        self.frames.len() * self.frame_bytes
+    }
+
+    /// Drops every frame but the first, which then shows as a still image.
+    fn freeze(&mut self) {
+        self.frames.truncate(1);
+        self.loop_duration = Duration::ZERO;
     }
 }
 
@@ -238,10 +262,26 @@ pub enum ImageSlot {
 }
 
 /// Decoded images by blob: the thumbnails in the visible channel and the full image open in the
-/// viewer. Others are dropped to keep memory bounded.
-#[derive(Debug, Default)]
+/// viewer. Others are dropped to keep memory bounded, and so are the frames of inline
+/// animations past [`INLINE_ANIMATION_BUDGET`].
+#[derive(Debug)]
 pub struct ImageCache {
     slots: HashMap<BlobHash, ImageSlot>,
+    /// The thumbnails shown inline, newest message first: the order their animations get to
+    /// play in.
+    inline: Vec<BlobHash>,
+    /// Most memory inline animations take together.
+    inline_budget: usize,
+}
+
+impl Default for ImageCache {
+    fn default() -> Self {
+        Self {
+            slots: HashMap::new(),
+            inline: Vec::new(),
+            inline_budget: INLINE_ANIMATION_BUDGET,
+        }
+    }
 }
 
 impl ImageCache {
@@ -250,74 +290,65 @@ impl ImageCache {
         self.slots.get(hash)
     }
 
-    /// Keeps only the images in `needed`, and returns those of them not asked for yet, now
-    /// marked as loading.
-    pub fn sync(&mut self, needed: &HashSet<BlobHash>) -> Vec<BlobHash> {
+    /// Keeps only the images needed: thumbnails shown `inline` (newest message first) and the
+    /// `viewer`'s images. Returns those not asked for yet, now marked as loading.
+    pub fn sync(&mut self, inline: Vec<BlobHash>, viewer: &[BlobHash]) -> Vec<BlobHash> {
+        let mut seen = HashSet::new();
+        self.inline = inline
+            .into_iter()
+            .filter(|hash| seen.insert(*hash))
+            .collect();
+        let needed: HashSet<BlobHash> = self.inline.iter().chain(viewer).copied().collect();
         self.slots.retain(|hash, _| needed.contains(hash));
         let mut missing: Vec<BlobHash> = needed
-            .iter()
-            .filter(|hash| !self.slots.contains_key(*hash))
-            .copied()
+            .into_iter()
+            .filter(|hash| !self.slots.contains_key(hash))
             .collect();
         missing.sort();
         for hash in &missing {
             self.slots.insert(*hash, ImageSlot::Loading);
         }
+        self.limit_inline_animations();
         missing
     }
 
-    /// Stores a loaded image, unless it is no longer needed.
-    pub fn loaded(&mut self, hash: BlobHash, result: Result<DecodedImage, String>) {
+    /// Stores an image that loaded at `now`, unless it is no longer needed.
+    pub fn loaded(&mut self, hash: BlobHash, result: Result<DecodedImage, String>, now: Instant) {
         if let Some(slot) = self.slots.get_mut(&hash) {
-            *slot = match result.ok().and_then(LoadedImage::new) {
+            *slot = match result.ok().and_then(|image| LoadedImage::new(image, now)) {
                 Some(image) => ImageSlot::Ready(image),
                 None => ImageSlot::Failed,
             };
-        }
-    }
-}
-
-/// The image attachment open in the viewer, and how far its animation has played.
-#[derive(Debug, Clone)]
-pub struct ImageViewer {
-    /// The attachment shown.
-    pub attachment: AttachmentInfo,
-    /// When the full image started playing.
-    started: Instant,
-    /// The latest animation tick.
-    now: Instant,
-}
-
-impl ImageViewer {
-    /// Opens `attachment`.
-    pub fn new(attachment: AttachmentInfo) -> Self {
-        let now = Instant::now();
-        Self {
-            attachment,
-            started: now,
-            now,
+            self.limit_inline_animations();
         }
     }
 
-    /// The full image's blob.
-    pub fn full_image(&self) -> Option<BlobHash> {
-        BlobHash::parse(&self.attachment.blob_hash).ok()
+    /// How often to redraw to play the animations, if any is loaded.
+    pub fn tick_interval(&self) -> Option<Duration> {
+        self.slots
+            .values()
+            .filter_map(|slot| match slot {
+                ImageSlot::Ready(image) => image.tick_interval(),
+                _ => None,
+            })
+            .min()
     }
 
-    /// Plays the animation from its first frame, once the full image has loaded.
-    pub fn restart(&mut self, now: Instant) {
-        self.started = now;
-        self.now = now;
-    }
-
-    /// Advances the animation to `now`.
-    pub fn tick(&mut self, now: Instant) {
-        self.now = now;
-    }
-
-    /// How long the animation has played.
-    pub fn elapsed(&self) -> Duration {
-        self.now.saturating_duration_since(self.started)
+    /// Freezes inline animations, oldest message first, until those still playing fit the
+    /// budget.
+    fn limit_inline_animations(&mut self) {
+        let mut playing = 0;
+        for hash in &self.inline {
+            if let Some(ImageSlot::Ready(image)) = self.slots.get_mut(hash)
+                && image.is_animated()
+            {
+                if playing + image.bytes() <= self.inline_budget {
+                    playing += image.bytes();
+                } else {
+                    image.freeze();
+                }
+            }
+        }
     }
 }
 
@@ -453,30 +484,34 @@ mod tests {
 
     #[test]
     fn only_needed_images_are_kept_and_each_is_asked_for_once() {
+        let now = Instant::now();
         let mut cache = ImageCache::default();
-        let needed = HashSet::from([hash(1), hash(2)]);
-        assert_eq!(cache.sync(&needed), vec![hash(1), hash(2)]);
-        assert!(cache.sync(&needed).is_empty());
+        assert_eq!(
+            cache.sync(vec![hash(2)], &[hash(1)]),
+            vec![hash(1), hash(2)]
+        );
+        assert!(cache.sync(vec![hash(2)], &[hash(1)]).is_empty());
 
         let image = still(1, 1);
-        cache.loaded(hash(1), Ok(image.clone()));
-        cache.loaded(hash(2), Err("gone".into()));
+        cache.loaded(hash(1), Ok(image.clone()), now);
+        cache.loaded(hash(2), Err("gone".into()), now);
         assert!(matches!(cache.get(&hash(1)), Some(ImageSlot::Ready(_))));
         assert!(matches!(cache.get(&hash(2)), Some(ImageSlot::Failed)));
 
         // Switching channels drops the others; an image arriving after that is not kept.
-        assert_eq!(cache.sync(&HashSet::from([hash(3)])), vec![hash(3)]);
+        assert_eq!(cache.sync(vec![hash(3)], &[]), vec![hash(3)]);
         assert!(cache.get(&hash(1)).is_none());
-        cache.loaded(hash(1), Ok(image));
+        cache.loaded(hash(1), Ok(image), now);
         assert!(cache.get(&hash(1)).is_none());
     }
 
     #[test]
-    fn animations_loop_through_their_frames() {
-        let image = LoadedImage::new(animation(2, 2, &[50, 100, 30])).unwrap();
+    fn animations_loop_through_their_frames_from_when_they_loaded() {
+        let loaded = Instant::now();
+        let image = LoadedImage::new(animation(2, 2, &[50, 100, 30]), loaded).unwrap();
         assert!(image.is_animated());
         let frame = |ms| {
-            let handle = image.frame_at(Duration::from_millis(ms));
+            let handle = image.frame_at(loaded + Duration::from_millis(ms));
             image.frames.iter().position(|(h, _)| h == handle).unwrap()
         };
         assert_eq!(
@@ -485,17 +520,51 @@ mod tests {
         );
         // The loop is 180 ms long.
         assert_eq!([frame(180), frame(235), frame(360 + 160)], [0, 1, 2]);
+        // A clock from before it loaded shows the first frame.
+        let earlier = image.frame_at(loaded - Duration::from_millis(40));
+        assert_eq!(earlier, image.first());
         assert_eq!(image.tick_interval(), Some(Duration::from_millis(30)));
-        let fast = LoadedImage::new(animation(2, 2, &[5, 100])).unwrap();
+        let fast = LoadedImage::new(animation(2, 2, &[5, 100]), loaded).unwrap();
         assert_eq!(fast.tick_interval(), Some(MIN_ANIMATION_TICK));
 
-        let image = LoadedImage::new(still(2, 2)).unwrap();
+        let image = LoadedImage::new(still(2, 2), loaded).unwrap();
         assert!(!image.is_animated());
         assert_eq!(image.tick_interval(), None);
-        assert_eq!(image.frame_at(Duration::from_secs(5)), image.first());
+        assert_eq!(
+            image.frame_at(loaded + Duration::from_secs(5)),
+            image.first()
+        );
 
         // An image with no frames counts as failed.
-        assert!(LoadedImage::new(animation(2, 2, &[])).is_none());
+        assert!(LoadedImage::new(animation(2, 2, &[]), loaded).is_none());
+    }
+
+    #[test]
+    fn inline_animations_past_the_budget_show_their_first_frame() {
+        let now = Instant::now();
+        // Room for five 1×1 frames: one three-frame animation and one two-frame one.
+        let mut cache = ImageCache {
+            inline_budget: 5 * 4,
+            ..ImageCache::default()
+        };
+        let playing = |cache: &ImageCache, n| matches!(cache.get(&hash(n)), Some(ImageSlot::Ready(image)) if image.is_animated());
+        // Newest message first; the viewer's image is not inline and always plays.
+        cache.sync(vec![hash(1), hash(2), hash(3), hash(1)], &[hash(9)]);
+        cache.loaded(hash(3), Ok(animation(1, 1, &[50, 50, 50])), now);
+        cache.loaded(hash(2), Ok(animation(1, 1, &[50, 50])), now);
+        cache.loaded(hash(9), Ok(animation(1, 1, &[50; 10])), now);
+        assert!(playing(&cache, 2) && playing(&cache, 3) && playing(&cache, 9));
+
+        // The newest message's animation plays; the oldest's stops for good.
+        cache.loaded(hash(1), Ok(animation(1, 1, &[20, 20])), now);
+        assert!(playing(&cache, 1) && playing(&cache, 2) && playing(&cache, 9));
+        assert!(!playing(&cache, 3));
+        assert_eq!(cache.tick_interval(), Some(MIN_ANIMATION_TICK));
+        cache.sync(vec![hash(2), hash(3)], &[]);
+        assert!(!playing(&cache, 3));
+        assert_eq!(cache.tick_interval(), Some(Duration::from_millis(50)));
+        cache.sync(vec![], &[]);
+        assert_eq!(cache.tick_interval(), None);
     }
 
     #[test]

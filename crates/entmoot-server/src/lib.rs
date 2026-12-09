@@ -1,3 +1,4 @@
+mod animated_webp;
 pub mod attachments;
 pub mod blob_gc;
 mod blob_transfer;

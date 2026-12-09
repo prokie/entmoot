@@ -12,7 +12,7 @@ use entmoot_proto::wire::{
     AttachmentInfo, ChannelKind, ChatMessage, ClientCapabilities, NewAttachment, Role, chat_event,
 };
 use entmoot_server::config::ServerConfig;
-use image::{ImageBuffer, ImageFormat, Rgb};
+use image::{Delay, Frame, ImageBuffer, ImageFormat, Rgb, Rgba, RgbaImage};
 use tempfile::tempdir;
 use tokio::time::timeout;
 
@@ -425,6 +425,28 @@ async fn clients_load_images_through_their_cache_and_save_files() {
         load_image(&blobs, &cache, notes.hash).await,
         Err(ClientError::ImageDecode(_))
     ));
+
+    // An animated GIF's thumbnail is animated too, with the GIF's frame times.
+    let gif = dir.path().join("dance.gif");
+    let mut encoder = image::codecs::gif::GifEncoder::new(std::fs::File::create(&gif).unwrap());
+    encoder
+        .encode_frames([(200, 60), (40, 90), (120, 400)].map(|(red, ms)| {
+            let frame = RgbaImage::from_pixel(640, 480, Rgba([red, 0, 0, 255]));
+            Frame::from_parts(frame, 0, 0, Delay::from_numer_denom_ms(ms, 1))
+        }))
+        .unwrap();
+    drop(encoder);
+    let gif = upload_file(&blobs, &gif, |_| {}).await.unwrap();
+    let sent = alice
+        .send_message_with_attachments(&channel_id, "", None, vec![attach(gif.hash, "dance.gif")])
+        .await
+        .unwrap();
+    assert_eq!(sent.attachments[0].mime_type, "image/gif");
+    let thumb = BlobHash::parse(sent.attachments[0].thumb_hash.as_ref().unwrap()).unwrap();
+    let thumbnail = load_image(&blobs, &cache, thumb).await.unwrap();
+    assert_eq!((thumbnail.width, thumbnail.height), (400, 300));
+    let delays: Vec<Duration> = thumbnail.frames.iter().map(|f| f.delay).collect();
+    assert_eq!(delays, [60, 90, 400].map(Duration::from_millis));
 
     alice.close().await;
     server.shutdown().await;

@@ -542,12 +542,13 @@ fn view_inline_image<'a>(
     let (width, height) = fit_within(width, height, INLINE_IMAGE_MAX.0, INLINE_IMAGE_MAX.1);
     let content: Element<'a, Message> = match conn.images.get(&thumb) {
         Some(ImageSlot::Ready(loaded)) => {
-            let thumbnail = image(loaded.first().clone())
+            let thumbnail = image(loaded.frame_at(conn.animation_now).clone())
                 .width(width)
                 .height(height)
                 .content_fit(ContentFit::Fill);
-            if attachment.mime_type == "image/gif" {
-                // Thumbnails are still; the viewer plays the animation.
+            if attachment.mime_type == "image/gif" && !loaded.is_animated() {
+                // A GIF shown still (uploaded before thumbnails were animated, or past the
+                // memory for inline animations) plays in the viewer.
                 let badge = container(text("GIF").size(10).color(theme::TEXT_PRIMARY))
                     .padding([1, 5])
                     .style(theme::video_overlay_pill_style);

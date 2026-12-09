@@ -67,9 +67,12 @@ image = { version = "0.25.10", default-features = false, features = [
     "webp",
 ] }
 libc = "0.2.191"
-# Dev-only: validates `entmoot-app`'s WGSL; keep in step with the `wgpu` that `iced` uses.
+# libwebp itself (as `webp` builds it), for animated thumbnails: `webp`'s animation encoder
+# drops the last frame's duration.
+libwebp-sys = "0.9.6"
 # MIME types of attachments from their file names.
 mime_guess = "2.0.5"
+# Dev-only: validates `entmoot-app`'s WGSL; keep in step with the `wgpu` that `iced` uses.
 naga = { version = "27.0.3", features = ["wgsl-in"] }
 # Keep in step with the `ndarray` that `deep-filter-rt` uses.
 ndarray = "0.17"

@@ -1,10 +1,12 @@
 //! Image attachments shown large, over the dimmed window.
 
+use entmoot_proto::blob::BlobHash;
+use entmoot_proto::wire::AttachmentInfo;
 use iced::widget::{Space, button, column, container, image, row, text};
 use iced::{Alignment, ContentFit, Element, Length};
 
 use super::chat::save_status;
-use crate::attachments::{ImageSlot, ImageViewer, SaveState, format_size, inline_image};
+use crate::attachments::{ImageSlot, SaveState, format_size, inline_image};
 use crate::{ConnectedServerState, EntmootApp, Message, theme};
 
 impl EntmootApp {
@@ -13,20 +15,23 @@ impl EntmootApp {
     pub(super) fn view_image_viewer<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
-        viewer: &'a ImageViewer,
+        attachment: &'a AttachmentInfo,
     ) -> Element<'a, Message> {
-        let attachment = &viewer.attachment;
-        let full = viewer.full_image().and_then(|hash| conn.images.get(&hash));
+        let full = BlobHash::parse(&attachment.blob_hash)
+            .ok()
+            .and_then(|hash| conn.images.get(&hash));
         let thumb = inline_image(attachment).and_then(|(hash, _, _)| conn.images.get(&hash));
         let (handle, status) = match (full, thumb) {
-            (Some(ImageSlot::Ready(full)), _) => (Some(full.frame_at(viewer.elapsed())), None),
-            (Some(ImageSlot::Failed), Some(ImageSlot::Ready(thumb))) => {
-                (Some(thumb.first()), Some("Could not load the full image"))
-            }
+            (Some(ImageSlot::Ready(full)), _) => (Some(full.frame_at(conn.animation_now)), None),
+            (Some(ImageSlot::Failed), Some(ImageSlot::Ready(thumb))) => (
+                Some(thumb.frame_at(conn.animation_now)),
+                Some("Could not load the full image"),
+            ),
             (Some(ImageSlot::Failed), _) => (None, Some("Could not load the image")),
-            (_, Some(ImageSlot::Ready(thumb))) => {
-                (Some(thumb.first()), Some("Loading the full image…"))
-            }
+            (_, Some(ImageSlot::Ready(thumb))) => (
+                Some(thumb.frame_at(conn.animation_now)),
+                Some("Loading the full image…"),
+            ),
             _ => (None, Some("Loading…")),
         };
 
