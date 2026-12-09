@@ -280,6 +280,30 @@ impl ChatStore {
         }
     }
 
+    /// Drops everything kept for channels `keep` rejects (deleted channels), including a reply
+    /// or edit in progress there.
+    pub fn retain_channels(&mut self, keep: impl Fn(&str) -> bool) {
+        let editing_in_dropped_channel = self.editing.as_ref().is_some_and(|edit| {
+            self.channels.iter().any(|(id, ch)| {
+                !keep(id) && ch.messages.iter().any(|r| r.msg.id == edit.message_id)
+            })
+        });
+        if editing_in_dropped_channel {
+            self.editing = None;
+        }
+        if self
+            .replying_to
+            .as_ref()
+            .is_some_and(|r| !keep(&r.channel_id))
+        {
+            self.replying_to = None;
+        }
+        self.channels.retain(|id, _| keep(id));
+        self.read_states.retain(|id, _| keep(id));
+        self.unread_counts.retain(|id, _| keep(id));
+        self.drafts.retain(|id, _| keep(id));
+    }
+
     /// Looks up a cached message inside `channel_id` (used for rendering reply previews).
     pub fn find_message(&self, channel_id: &str, message_id: &str) -> Option<&ChatMessage> {
         self.channels
@@ -487,6 +511,45 @@ mod tests {
             Some("ch-2"),
         );
         assert!(store.find_message("ch-2", "01B").is_none());
+        assert!(store.editing.is_none());
+    }
+
+    #[test]
+    fn deleted_channels_are_forgotten_with_their_reply_and_edit() {
+        let mut store = ChatStore::default();
+        for (id, channel) in [("01A", "gone"), ("01B", "kept")] {
+            store.apply_chat_event(
+                ChatEvent {
+                    event: Some(chat_event::Event::MessageCreated(sample_msg(
+                        id, channel, "bob", "hi",
+                    ))),
+                },
+                "alice",
+                None,
+            );
+        }
+        store.set_draft("gone", "unsent".into());
+        store.replying_to = Some(ReplyTarget {
+            channel_id: "gone".into(),
+            message_id: "01A".into(),
+            author_name: "bob".into(),
+            snippet: "hi".into(),
+        });
+        store.editing = Some(EditTarget {
+            message_id: "01B".into(),
+            draft: "hi!".into(),
+        });
+
+        store.retain_channels(|id| id != "gone");
+        assert!(store.channel("gone").is_none());
+        assert_eq!(store.unread_count("gone"), 0);
+        assert_eq!(store.draft("gone"), "");
+        assert!(store.replying_to.is_none());
+        // The edit is in a channel that still exists.
+        assert!(store.editing.is_some());
+        assert_eq!(store.unread_count("kept"), 1);
+
+        store.retain_channels(|_| false);
         assert!(store.editing.is_none());
     }
 

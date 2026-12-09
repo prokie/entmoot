@@ -1,12 +1,14 @@
 //! View layer: the window shell (server rail, channel sidebar, voice bar, main stage) and the
 //! screens it hosts.
 
+mod channel_dialog;
 mod chat;
 mod settings;
 mod video;
 mod voice;
 
 use entmoot_proto::wire::{ChannelKind, VoiceParticipant};
+use iced::widget::button::Button;
 use iced::widget::{
     Column, Row, Space, button, column, container, progress_bar, row, scrollable, text, text_input,
 };
@@ -26,10 +28,61 @@ impl EntmootApp {
         let sidebar = self.view_sidebar();
         let stage = self.view_main_stage();
 
-        row![rail, sidebar, stage]
+        let shell: Element<'_, Message> = row![rail, sidebar, stage]
             .width(Length::Fill)
             .height(Length::Fill)
-            .into()
+            .into();
+        match &self.connected {
+            Some(conn) if let Some(dialog) = &conn.channel_dialog => {
+                channel_dialog::modal(shell, self.view_channel_dialog(conn, dialog))
+            }
+            _ => shell,
+        }
+    }
+
+    /// A section heading in the channel list, with a button creating a channel of `kind` for
+    /// those who may.
+    fn channel_section_header(
+        label: &str,
+        kind: ChannelKind,
+        can_manage: bool,
+    ) -> Element<'_, Message> {
+        let mut header = row![
+            text(label).size(11).color(theme::TEXT_MUTED),
+            Space::new().width(Length::Fill),
+        ]
+        .align_y(Alignment::Center);
+        if can_manage {
+            header = header.push(
+                button(text("+").size(14))
+                    .padding([0, 6])
+                    .style(theme::subtle_action_button)
+                    .on_press(Message::OpenCreateChannel(kind)),
+            );
+        }
+        header.into()
+    }
+
+    /// `channel_button`, followed by a settings button for those who may manage channels.
+    fn channel_row<'a>(
+        channel_button: Button<'a, Message>,
+        channel_id: &str,
+        can_manage: bool,
+    ) -> Element<'a, Message> {
+        let channel_button = channel_button.width(Length::Fill);
+        if !can_manage {
+            return channel_button.into();
+        }
+        row![
+            channel_button,
+            button(text("⚙").size(13))
+                .padding([4, 6])
+                .style(theme::subtle_action_button)
+                .on_press(Message::OpenChannelSettings(channel_id.to_string())),
+        ]
+        .spacing(2)
+        .align_y(Alignment::Center)
+        .into()
     }
 
     fn view_server_rail(&self) -> Element<'_, Message> {
@@ -131,16 +184,22 @@ impl EntmootApp {
             header_col = header_col.push(Space::new().height(4)).push(action_row);
             body = body.push(header_col);
 
+            let can_manage = conn.can_manage_channels();
+
             // Voice channels
             let mut voice_list = Column::new().spacing(4);
-            voice_list = voice_list.push(text("VOICE CHANNELS").size(11).color(theme::TEXT_MUTED));
+            voice_list = voice_list.push(Self::channel_section_header(
+                "VOICE CHANNELS",
+                ChannelKind::ChannelVoice,
+                can_manage,
+            ));
             for ch in conn
                 .channels
                 .iter()
                 .filter(|c| c.kind == ChannelKind::ChannelVoice as i32)
             {
                 let in_this_voice = conn.active_voice_channel.as_deref() == Some(ch.id.as_str());
-                voice_list = voice_list.push(
+                voice_list = voice_list.push(Self::channel_row(
                     button(
                         row![
                             text(if in_this_voice { "●" } else { "○" }).size(12).color(
@@ -155,11 +214,12 @@ impl EntmootApp {
                         .spacing(8)
                         .align_y(Alignment::Center),
                     )
-                    .width(Length::Fill)
                     .padding([6, 10])
                     .style(theme::channel_button(in_this_voice))
                     .on_press(Message::JoinVoiceChannel(ch.id.clone())),
-                );
+                    &ch.id,
+                    can_manage,
+                ));
 
                 // Our own room's list comes from its room events, which also carry our own
                 // mute/deafen changes right away; other rooms come from server-wide updates.
@@ -205,7 +265,11 @@ impl EntmootApp {
 
             // Text channels
             let mut text_list = Column::new().spacing(4);
-            text_list = text_list.push(text("TEXT CHANNELS").size(11).color(theme::TEXT_MUTED));
+            text_list = text_list.push(Self::channel_section_header(
+                "TEXT CHANNELS",
+                ChannelKind::ChannelText,
+                can_manage,
+            ));
             for ch in conn
                 .channels
                 .iter()
@@ -234,13 +298,14 @@ impl EntmootApp {
                             .style(theme::unread_badge_style),
                     );
                 }
-                text_list = text_list.push(
+                text_list = text_list.push(Self::channel_row(
                     button(ch_row)
-                        .width(Length::Fill)
                         .padding([6, 10])
                         .style(theme::channel_button(selected))
                         .on_press(Message::SelectTextChannel(ch.id.clone())),
-                );
+                    &ch.id,
+                    can_manage,
+                ));
             }
             body = body.push(scrollable(text_list).height(Length::Fill));
         } else {

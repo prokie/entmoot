@@ -133,6 +133,34 @@ message CreateChannelResponse {
   ChannelInfo channel = 1;
 }
 
+// Changes a channel (Admin/Owner only). Unset fields stay as they are.
+message UpdateChannelRequest {
+  string channel_id = 1;
+  optional string name = 2;
+  // Ignored for text channels.
+  optional uint32 bitrate_cap_kbps = 3;
+  // New index among the channels of the same kind (0 = first); past the end moves it last.
+  optional uint32 position = 4;
+}
+
+message UpdateChannelResponse {
+  ChannelInfo channel = 1;
+}
+
+// Deletes a channel and its messages (Admin/Owner only); anyone in a deleted voice channel is
+// removed from it.
+message DeleteChannelRequest {
+  string channel_id = 1;
+}
+
+message DeleteChannelResponse {}
+
+// Every channel, in display order, pushed to every connected client whenever a channel is
+// created, changed or deleted.
+message ChannelList {
+  repeated ChannelInfo channels = 1;
+}
+
 message ListUsersRequest {}
 
 message ListUsersResponse {
@@ -412,6 +440,8 @@ message ClientEnvelope {
     StopVideoStreamRequest stop_video_stream = 18;
     SubscribeVideoRequest subscribe_video = 19;
     UnsubscribeVideoRequest unsubscribe_video = 20;
+    UpdateChannelRequest update_channel = 21;
+    DeleteChannelRequest delete_channel = 22;
   }
 }
 
@@ -444,5 +474,9 @@ message ServerEnvelope {
     // A member came online, went offline, joined the server or changed their profile, pushed to
     // every connected client. Clients replace (or add) the member with this `id`.
     UserInfo user_updated = 24;
+    UpdateChannelResponse update_channel = 25;
+    DeleteChannelResponse delete_channel = 26;
+    // The channel list changed; clients replace theirs with this one.
+    ChannelList channels_updated = 27;
   }
 }

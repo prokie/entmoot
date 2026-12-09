@@ -16,13 +16,14 @@ use entmoot_proto::media::{AudioPacketHeader, MediaHeaderError, VideoFrameHeader
 use entmoot_proto::wire::{
     AuthErrorCode, ChannelInfo, ChannelKind, ChatEvent, ChatMessage, ClientAuth,
     ClientCapabilities, ClientEnvelope, ClientHello, CreateChannelRequest, CreateInviteRequest,
-    CreateInviteResponse, DeleteMessageRequest, EditMessageRequest, JoinVoiceRequest,
-    JoinVoiceResponse, LeaveVoiceRequest, ListChannelsRequest, ListMessagesRequest,
-    ListUsersRequest, MarkReadRequest, Ping, ReactionSummary, ReadStateInfo, RequestKeyframe, Role,
-    SendMessageRequest, ServerAuthResponse, ServerChallenge, ServerEnvelope, SetVoiceStateRequest,
-    StartVideoStreamRequest, StopVideoStreamRequest, SubscribeVideoRequest, ToggleReactionRequest,
-    UnsubscribeVideoRequest, UserInfo, VideoStreamInfo, VoiceChannelParticipants, VoiceRoomEvent,
-    client_envelope, server_auth_response, server_envelope,
+    CreateInviteResponse, DeleteChannelRequest, DeleteMessageRequest, EditMessageRequest,
+    JoinVoiceRequest, JoinVoiceResponse, LeaveVoiceRequest, ListChannelsRequest,
+    ListMessagesRequest, ListUsersRequest, MarkReadRequest, Ping, ReactionSummary, ReadStateInfo,
+    RequestKeyframe, Role, SendMessageRequest, ServerAuthResponse, ServerChallenge, ServerEnvelope,
+    SetVoiceStateRequest, StartVideoStreamRequest, StopVideoStreamRequest, SubscribeVideoRequest,
+    ToggleReactionRequest, UnsubscribeVideoRequest, UpdateChannelRequest, UserInfo,
+    VideoStreamInfo, VoiceChannelParticipants, VoiceRoomEvent, client_envelope,
+    server_auth_response, server_envelope,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -43,6 +44,19 @@ pub enum ServerEvent {
     VoiceChannelParticipants(VoiceChannelParticipants),
     /// A member came online, went offline, joined the server or changed their profile.
     UserUpdated(UserInfo),
+    /// A channel was created, changed or deleted; the complete new channel list.
+    ChannelsUpdated(Vec<ChannelInfo>),
+}
+
+/// Changes to a channel sent with [`ClientSession::update_channel`]; `None` keeps the value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelChanges {
+    /// New name.
+    pub name: Option<String>,
+    /// New voice bitrate cap in kbps (ignored for text channels).
+    pub bitrate_cap_kbps: Option<u32>,
+    /// New index among the channels of the same kind (`0` = first).
+    pub position: Option<u32>,
 }
 
 /// Errors returned while connecting, authenticating, issuing RPCs, or exchanging media datagrams.
@@ -446,6 +460,14 @@ impl ClientSession {
                                         warn!("client event queue full; dropped UserUpdated");
                                     }
                                 }
+                                Some(server_envelope::Payload::ChannelsUpdated(list)) => {
+                                    if event_tx
+                                        .try_send(ServerEvent::ChannelsUpdated(list.channels))
+                                        .is_err()
+                                    {
+                                        warn!("client event queue full; dropped ChannelsUpdated");
+                                    }
+                                }
                                 _ => {}
                             },
                             Err(e) => {
@@ -591,6 +613,52 @@ impl ClientSession {
             }),
             other => Err(ClientError::UnexpectedResponse(format!(
                 "expected CreateChannelResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Changes a channel's name, voice bitrate cap or position (requires Admin or Owner role).
+    pub async fn update_channel(
+        &mut self,
+        channel_id: impl Into<String>,
+        changes: ChannelChanges,
+    ) -> Result<ChannelInfo, ClientError> {
+        match self
+            .request(client_envelope::Payload::UpdateChannel(
+                UpdateChannelRequest {
+                    channel_id: channel_id.into(),
+                    name: changes.name,
+                    bitrate_cap_kbps: changes.bitrate_cap_kbps,
+                    position: changes.position,
+                },
+            ))
+            .await?
+        {
+            server_envelope::Payload::UpdateChannel(resp) => resp.channel.ok_or_else(|| {
+                ClientError::UnexpectedResponse("UpdateChannelResponse missing channel".into())
+            }),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected UpdateChannelResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Deletes a channel and all of its messages (requires Admin or Owner role).
+    pub async fn delete_channel(
+        &mut self,
+        channel_id: impl Into<String>,
+    ) -> Result<(), ClientError> {
+        match self
+            .request(client_envelope::Payload::DeleteChannel(
+                DeleteChannelRequest {
+                    channel_id: channel_id.into(),
+                },
+            ))
+            .await?
+        {
+            server_envelope::Payload::DeleteChannel(_) => Ok(()),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected DeleteChannelResponse, got {other:?}"
             ))),
         }
     }

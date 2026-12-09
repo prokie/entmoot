@@ -10,6 +10,7 @@
 // Release builds on Windows open no console window; logs go to the profile's log file instead.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod channel_dialog;
 mod chat;
 mod logging;
 mod stats;
@@ -18,11 +19,12 @@ mod video_stage;
 mod video_tile;
 mod view;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use channel_dialog::{ChannelDialog, ChannelDialogMsg, DialogOutcome};
 use chat::{ChatStore, EditTarget, MESSAGE_PAGE_LIMIT, ReplyTarget};
 use entmoot_audio::{AudioDeviceInfo, MicTestSnapshot, NoiseSuppressionMode, VoiceDspConfig};
 use entmoot_client_core::{
@@ -44,6 +46,8 @@ use tokio::sync::mpsc;
 use video_stage::{VideoLayout, VideoStageState};
 
 const CHAT_TIMELINE_ID: Id = Id::new("chat-timeline");
+/// Name field of the channel dialog, focused when the dialog opens.
+const CHANNEL_NAME_INPUT_ID: Id = Id::new("channel-name-input");
 
 /// Initial logical size of the main Entmoot window.
 const MAIN_WINDOW_SIZE: Size = Size::new(1180.0, 760.0);
@@ -170,6 +174,12 @@ enum Message {
     /// Shows a video tile fullscreen in the active video window, or leaves fullscreen if it already is.
     ToggleStreamFullscreen(u32),
     ExitStreamFullscreen,
+    /// Opens the dialog creating a channel of this kind.
+    OpenCreateChannel(ChannelKind),
+    /// Opens the settings dialog of the channel with this ID.
+    OpenChannelSettings(String),
+    /// Input to the open channel dialog.
+    ChannelDialog(ChannelDialogMsg),
     CreateInvitePressed,
     CopyInvitePressed(String),
     RefreshPressed,
@@ -223,9 +233,52 @@ struct ConnectedServerState {
     screen_share: LocalVideoState,
     webcam: LocalVideoState,
     latest_invite: Option<String>,
+    /// Channel create / settings dialog, while open.
+    channel_dialog: Option<ChannelDialog>,
 }
 
 impl ConnectedServerState {
+    /// Whether we may create, change and delete channels.
+    fn can_manage_channels(&self) -> bool {
+        matches!(
+            Role::try_from(self.self_user.role),
+            Ok(Role::Admin | Role::Owner)
+        )
+    }
+
+    /// Drops what is kept for channels no longer in `channels`, closes the dialog of a deleted
+    /// channel and moves the text channel selection off a deleted one. Returns the newly
+    /// selected text channel if its messages need loading.
+    fn forget_deleted_channels(&mut self) -> Option<String> {
+        let ids: HashSet<&str> = self.channels.iter().map(|c| c.id.as_str()).collect();
+        self.chat.retain_channels(|id| ids.contains(id));
+        self.voice_channel_participants
+            .retain(|id, _| ids.contains(id.as_str()));
+        if self
+            .channel_dialog
+            .as_ref()
+            .and_then(ChannelDialog::editing_channel_id)
+            .is_some_and(|id| !ids.contains(id))
+        {
+            self.channel_dialog = None;
+        }
+        if self
+            .selected_text_channel
+            .as_deref()
+            .is_some_and(|id| ids.contains(id))
+        {
+            return None;
+        }
+        self.selected_text_channel = self
+            .channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::ChannelText as i32)
+            .map(|c| c.id.clone());
+        self.selected_text_channel
+            .clone()
+            .filter(|id| self.chat.begin_initial_load(id))
+    }
+
     /// Resets all per-voice-channel video state (on join and leave).
     fn reset_video(&mut self) {
         self.video_streams.clear();
@@ -386,8 +439,13 @@ impl EntmootApp {
             Subscription::run(client_actor_stream),
             window::close_events().map(Message::WindowClosed),
         ];
-        // Push-to-Talk and Esc (to leave a fullscreen stream) need key events.
-        if self.input_mode == SavedInputMode::PushToTalk || self.fullscreen.is_some() {
+        // Push-to-Talk and Esc (to leave a fullscreen stream or close a dialog) need key events.
+        let dialog_open = self
+            .connected
+            .as_ref()
+            .is_some_and(|c| c.channel_dialog.is_some());
+        if self.input_mode == SavedInputMode::PushToTalk || self.fullscreen.is_some() || dialog_open
+        {
             subs.push(keyboard::listen().map(Message::KeyboardEvent));
         }
         Subscription::batch(subs)
@@ -559,6 +617,17 @@ impl EntmootApp {
                     )
                 {
                     return self.exit_stream_fullscreen();
+                }
+                if matches!(
+                    &ev,
+                    keyboard::Event::KeyPressed {
+                        key: Key::Named(keyboard::key::Named::Escape),
+                        ..
+                    }
+                ) && let Some(conn) = self.connected.as_mut()
+                    && conn.channel_dialog.take().is_some()
+                {
+                    return Task::none();
                 }
                 if self.input_mode == SavedInputMode::PushToTalk {
                     self.handle_keyboard_ptt(ev);
@@ -1028,6 +1097,42 @@ impl EntmootApp {
                 self.track_mutes.insert(track_id, muted);
                 self.send_cmd(ClientCommand::SetTrackMuted { track_id, muted });
             }
+            Message::OpenCreateChannel(kind) => {
+                if let Some(conn) = self.connected.as_mut()
+                    && conn.can_manage_channels()
+                {
+                    conn.channel_dialog = Some(ChannelDialog::create(kind));
+                    return operation::focus(CHANNEL_NAME_INPUT_ID);
+                }
+            }
+            Message::OpenChannelSettings(channel_id) => {
+                if let Some(conn) = self.connected.as_mut()
+                    && conn.can_manage_channels()
+                    && let Some(channel) = conn.channels.iter().find(|c| c.id == channel_id)
+                {
+                    conn.channel_dialog = Some(ChannelDialog::edit(channel));
+                    return operation::focus(CHANNEL_NAME_INPUT_ID);
+                }
+            }
+            Message::ChannelDialog(msg) => {
+                let Some(conn) = self.connected.as_mut() else {
+                    return Task::none();
+                };
+                let Some(dialog) = conn.channel_dialog.as_mut() else {
+                    return Task::none();
+                };
+                let cmd = match dialog.update(msg) {
+                    DialogOutcome::Keep => None,
+                    DialogOutcome::Send(cmd) => Some(cmd),
+                    DialogOutcome::Close(cmd) => {
+                        conn.channel_dialog = None;
+                        cmd
+                    }
+                };
+                if let Some(cmd) = cmd {
+                    self.send_cmd(cmd);
+                }
+            }
             Message::CreateInvitePressed => {
                 self.send_cmd(ClientCommand::CreateInvite {
                     role: Role::Member,
@@ -1176,6 +1281,7 @@ impl EntmootApp {
                     screen_share: LocalVideoState::Idle,
                     webcam: LocalVideoState::Idle,
                     latest_invite: None,
+                    channel_dialog: None,
                 });
 
                 if let Some(channel_id) = initial_load {
@@ -1201,8 +1307,32 @@ impl EntmootApp {
                 }
             }
             ClientUpdate::ChannelsUpdated(channels) => {
-                if let Some(conn) = self.connected.as_mut() {
-                    conn.channels = channels;
+                let Some(conn) = self.connected.as_mut() else {
+                    return Task::none();
+                };
+                conn.channels = channels;
+                if let Some(channel_id) = conn.forget_deleted_channels() {
+                    self.send_cmd(ClientCommand::LoadMessages {
+                        channel_id,
+                        before_message_id: None,
+                        limit: MESSAGE_PAGE_LIMIT,
+                    });
+                }
+            }
+            ClientUpdate::ChannelCreated(channel) => {
+                let Some(conn) = self.connected.as_mut() else {
+                    return Task::none();
+                };
+                let text_channel_id =
+                    (channel.kind == ChannelKind::ChannelText as i32).then(|| channel.id.clone());
+                // The pushed channel list usually comes first; until it does, show the channel
+                // last in its section, where the server puts new channels.
+                if !conn.channels.iter().any(|c| c.id == channel.id) {
+                    conn.channels.push(channel);
+                    conn.channels.sort_by_key(|c| c.kind);
+                }
+                if let Some(channel_id) = text_channel_id {
+                    return self.handle_message(Message::SelectTextChannel(channel_id));
                 }
             }
             ClientUpdate::UsersUpdated(users) => {

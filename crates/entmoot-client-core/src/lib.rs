@@ -13,8 +13,8 @@ pub mod video;
 pub mod voice;
 
 pub use client::{
-    ClientError, ClientSession, PathTelemetry, PendingGopStream, ServerEvent, VideoGopReceiver,
-    VideoGopSender, VideoStreamTransport, VoiceDatagramTransport,
+    ChannelChanges, ClientError, ClientSession, PathTelemetry, PendingGopStream, ServerEvent,
+    VideoGopReceiver, VideoGopSender, VideoStreamTransport, VoiceDatagramTransport,
 };
 pub use entmoot_video::WebcamDeviceInfo;
 pub use identity::{ClientIdentity, IdentityError};

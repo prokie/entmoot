@@ -84,6 +84,17 @@ impl ChannelRow {
     }
 }
 
+/// Changes applied by [`Database::update_channel`]; `None` keeps the current value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelChanges {
+    /// New, already validated name.
+    pub name: Option<String>,
+    /// New, already validated voice bitrate cap.
+    pub bitrate_cap_kbps: Option<u32>,
+    /// New index among the channels of the same kind (`0` = first); past the end moves it last.
+    pub position: Option<u32>,
+}
+
 #[derive(Debug, Clone)]
 pub struct InviteRow {
     pub code: String,
@@ -210,7 +221,7 @@ impl Database {
     pub async fn list_channels(&self) -> anyhow::Result<Vec<ChannelRow>> {
         let rows = sqlx::query(
             "SELECT id, name, kind, position, bitrate_cap_kbps \
-             FROM channels ORDER BY kind ASC, position ASC, name ASC",
+             FROM channels ORDER BY kind ASC, position ASC, name ASC, id ASC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -263,6 +274,82 @@ impl Database {
             position: next_pos,
             bitrate_cap_kbps,
         })
+    }
+
+    /// Applies `changes` to a channel and returns it as updated, or `None` if it does not exist.
+    ///
+    /// A move renumbers the channels of that kind `0..n` in their new order.
+    pub async fn update_channel(
+        &self,
+        channel_id: &str,
+        changes: &ChannelChanges,
+    ) -> anyhow::Result<Option<ChannelRow>> {
+        let mut tx = self.pool.begin().await?;
+
+        let Some(row) = sqlx::query(
+            "SELECT id, name, kind, position, bitrate_cap_kbps FROM channels WHERE id = ?1",
+        )
+        .bind(channel_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let mut channel = row_to_channel(&row);
+
+        if let Some(name) = &changes.name {
+            sqlx::query("UPDATE channels SET name = ?1 WHERE id = ?2")
+                .bind(name)
+                .bind(channel_id)
+                .execute(&mut *tx)
+                .await?;
+            channel.name = name.clone();
+        }
+
+        if let Some(kbps) = changes.bitrate_cap_kbps {
+            sqlx::query("UPDATE channels SET bitrate_cap_kbps = ?1 WHERE id = ?2")
+                .bind(i64::from(kbps))
+                .bind(channel_id)
+                .execute(&mut *tx)
+                .await?;
+            channel.bitrate_cap_kbps = kbps;
+        }
+
+        if let Some(position) = changes.position {
+            let mut order: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM channels WHERE kind = ?1 ORDER BY position ASC, name ASC, id ASC",
+            )
+            .bind(channel.kind as i32)
+            .fetch_all(&mut *tx)
+            .await?;
+            order.retain(|id| id != channel_id);
+            let index = (position as usize).min(order.len());
+            order.insert(index, channel_id.to_string());
+            for (pos, id) in order.iter().enumerate() {
+                sqlx::query("UPDATE channels SET position = ?1 WHERE id = ?2")
+                    .bind(pos as i64)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            channel.position = index as i32;
+        }
+
+        tx.commit().await?;
+        Ok(Some(channel))
+    }
+
+    /// Deletes a channel with its messages, attachments, reactions and read markers, and returns
+    /// it, or `None` if it does not exist.
+    pub async fn delete_channel(&self, channel_id: &str) -> anyhow::Result<Option<ChannelRow>> {
+        let row = sqlx::query(
+            "DELETE FROM channels WHERE id = ?1 \
+             RETURNING id, name, kind, position, bitrate_cap_kbps",
+        )
+        .bind(channel_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| row_to_channel(&r)))
     }
 
     pub async fn create_invite(
@@ -876,5 +963,104 @@ mod tests {
 
         // Once users exist, ensure_defaults does not mint another owner invite.
         assert!(db.ensure_defaults().await.unwrap().is_none());
+    }
+
+    fn names(channels: &[ChannelRow], kind: ChannelKind) -> Vec<&str> {
+        channels
+            .iter()
+            .filter(|c| c.kind == kind)
+            .map(|c| c.name.as_str())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn channels_are_renamed_moved_and_deleted_with_their_messages() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("entmoot.db"))
+            .await
+            .unwrap();
+        let invite = db.ensure_defaults().await.unwrap().unwrap();
+        let owner = db
+            .register_user_with_invite(&[1u8; 32], "Owner", &invite.code)
+            .await
+            .unwrap()
+            .unwrap();
+        let general = db.list_channels().await.unwrap().remove(0);
+        let a = db
+            .create_channel("a", ChannelKind::ChannelText, 0)
+            .await
+            .unwrap();
+        let b = db
+            .create_channel("b", ChannelKind::ChannelText, 0)
+            .await
+            .unwrap();
+
+        // Rename and move `b` to the top; the voice channel stays where it is.
+        let moved = db
+            .update_channel(
+                &b.id,
+                &ChannelChanges {
+                    name: Some("bee".into()),
+                    position: Some(0),
+                    ..ChannelChanges::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((moved.name.as_str(), moved.position), ("bee", 0));
+        let channels = db.list_channels().await.unwrap();
+        assert_eq!(
+            names(&channels, ChannelKind::ChannelText),
+            ["bee", "general", "a"]
+        );
+        assert_eq!(names(&channels, ChannelKind::ChannelVoice), ["Lounge"]);
+
+        // A position past the end moves the channel last.
+        let moved = db
+            .update_channel(
+                &b.id,
+                &ChannelChanges {
+                    position: Some(99),
+                    ..ChannelChanges::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.position, 2);
+        let channels = db.list_channels().await.unwrap();
+        assert_eq!(
+            names(&channels, ChannelKind::ChannelText),
+            ["general", "a", "bee"]
+        );
+
+        assert!(
+            db.update_channel("missing", &ChannelChanges::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Deleting a channel takes its messages and read markers with it.
+        let msg = db
+            .create_message(&general.id, &owner.id, "hello", None)
+            .await
+            .unwrap();
+        db.mark_read(&owner.id, &general.id, &msg.id).await.unwrap();
+        let deleted = db.delete_channel(&general.id).await.unwrap().unwrap();
+        assert_eq!(deleted.name, "general");
+        assert!(db.delete_channel(&general.id).await.unwrap().is_none());
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining, 0);
+        assert!(db.list_read_states(&owner.id).await.unwrap().is_empty());
+        assert!(matches!(
+            db.list_messages(&general.id, None, 10).await,
+            Err(ChatDbError::NotFound(_))
+        ));
+        assert!(db.find_channel_by_id(&a.id).await.unwrap().is_some());
     }
 }

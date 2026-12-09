@@ -14,25 +14,26 @@ use entmoot_proto::PROTOCOL_VERSION;
 use entmoot_proto::auth::{AUTH_NONCE_LEN, build_auth_signing_payload};
 use entmoot_proto::invite::CertFingerprint;
 use entmoot_proto::wire::{
-    AuthError, AuthErrorCode, AuthSuccess, ChannelKind, ChatEvent, ClientAuth, ClientCapabilities,
-    ClientEnvelope, ClientHello, CreateChannelResponse, CreateInviteResponse,
-    DeleteMessageResponse, EditMessageResponse, ErrorResponse, JoinVoiceResponse,
-    LeaveVoiceResponse, ListChannelsResponse, ListMessagesResponse, ListUsersResponse,
-    MarkReadResponse, MessageDeleted, Pong, ReactionsUpdated, Role, SendMessageResponse,
-    ServerAuthResponse, ServerChallenge, ServerEnvelope, SetVoiceStateResponse,
-    StartVideoStreamResponse, StopVideoStreamResponse, SubscribeVideoResponse,
-    ToggleReactionResponse, UnsubscribeVideoResponse, UserInfo, VideoCodec, VideoStreamKind,
-    VoiceChannelParticipants, VoiceRoomEvent, chat_event, client_envelope, server_auth_response,
-    server_envelope,
+    AuthError, AuthErrorCode, AuthSuccess, ChannelInfo, ChannelKind, ChannelList, ChatEvent,
+    ClientAuth, ClientCapabilities, ClientEnvelope, ClientHello, CreateChannelResponse,
+    CreateInviteResponse, DeleteChannelResponse, DeleteMessageResponse, EditMessageResponse,
+    ErrorResponse, JoinVoiceResponse, LeaveVoiceResponse, ListChannelsResponse,
+    ListMessagesResponse, ListUsersResponse, MarkReadResponse, MessageDeleted, Pong,
+    ReactionsUpdated, Role, SendMessageResponse, ServerAuthResponse, ServerChallenge,
+    ServerEnvelope, SetVoiceStateResponse, StartVideoStreamResponse, StopVideoStreamResponse,
+    SubscribeVideoResponse, ToggleReactionResponse, UnsubscribeVideoResponse,
+    UpdateChannelResponse, UserInfo, VideoCodec, VideoStreamKind, VoiceChannelParticipants,
+    VoiceRoomEvent, chat_event, client_envelope, server_auth_response, server_envelope,
 };
 use entmoot_sfu::{
     DatagramSendError, DatagramSink, JoinVoicePeer, SfuError, SfuRegistry, StartVideoStreamParams,
     ViewerVideoMessage,
 };
 use rand::Rng;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
+use crate::channels::{ChannelDirectory, ChannelError, ChannelUpdate};
 use crate::db::{ChatDbError, Database, UserRow, unix_now_us};
 use crate::presence::OnlineRoster;
 use crate::video_relay::{run_video_egress, run_video_ingress};
@@ -45,6 +46,8 @@ pub struct ServerState {
     pub fingerprint: CertFingerprint,
     /// Embedded SQLite database pool.
     pub db: Database,
+    /// Channel changes and their push to connected clients.
+    pub channels: ChannelDirectory,
     /// Live online presence tracker.
     pub roster: OnlineRoster,
     /// Zero-decode passthrough SFU router.
@@ -120,6 +123,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
             capabilities,
             voice_channels,
             mut presence_rx,
+            mut channels_rx,
         },
     ) = match handshake {
         Ok(Some(res)) => res,
@@ -167,6 +171,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
     } = voice_channels;
     let mut voice_channels_open = true;
     let mut presence_open = true;
+    let mut channels_open = true;
     let bridge_state = Arc::clone(&state);
     let bridge_sfu = Arc::clone(&state.sfu);
     let event_outbound_tx = outbound_tx.clone();
@@ -230,6 +235,22 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
                         if event_outbound_tx.send(envelope).await.is_err() {
                             return;
                         }
+                    }
+                }
+                changed = channels_rx.changed(), if channels_open => {
+                    if changed.is_err() {
+                        channels_open = false;
+                        continue;
+                    }
+                    let channels = channels_rx.borrow_and_update().clone();
+                    let envelope = ServerEnvelope {
+                        reply_to: 0,
+                        payload: Some(server_envelope::Payload::ChannelsUpdated(ChannelList {
+                            channels,
+                        })),
+                    };
+                    if event_outbound_tx.send(envelope).await.is_err() {
+                        return;
                     }
                 }
                 maybe_voice = voice_ev_rx.recv() => {
@@ -331,6 +352,8 @@ struct Authenticated {
     voice_channels: VoiceChannelFeed,
     /// Presence and profile updates after the member list sent in `AuthSuccess`.
     presence_rx: broadcast::Receiver<UserInfo>,
+    /// Channel list changes after the channels sent in `AuthSuccess`.
+    channels_rx: watch::Receiver<Vec<ChannelInfo>>,
 }
 
 /// Voice channel participant changes after the snapshot sent in `AuthSuccess`.
@@ -515,7 +538,9 @@ async fn authenticate(
         }
     };
 
-    // 3. Build initial snapshot (channels + user roster with live presence).
+    // 3. Build initial snapshot (channels + user roster with live presence). Subscribe to channel
+    // changes first so none falls between the snapshot and the subscription.
+    let channels_rx = state.channels.subscribe();
     let channels = match state.db.list_channels().await {
         Ok(c) => c.into_iter().map(|ch| ch.to_wire()).collect(),
         Err(e) => {
@@ -573,6 +598,7 @@ async fn authenticate(
             occupied,
         },
         presence_rx,
+        channels_rx,
     }))
 }
 
@@ -628,24 +654,74 @@ async fn control_loop(
                     warn!(user_id = %user.id, "non-admin attempted to create channel");
                     error_payload("FORBIDDEN", "only admins and owners can create channels")
                 } else {
-                    let name = req.name.trim();
-                    if name.is_empty() || name.len() > 64 {
-                        error_payload("INVALID_ARGUMENT", "channel name must be 1..=64 characters")
-                    } else {
-                        let kind =
-                            ChannelKind::try_from(req.kind).unwrap_or(ChannelKind::ChannelText);
-                        match state
-                            .db
-                            .create_channel(name, kind, req.bitrate_cap_kbps)
-                            .await
-                        {
-                            Ok(ch) => {
-                                server_envelope::Payload::CreateChannel(CreateChannelResponse {
-                                    channel: Some(ch.to_wire()),
-                                })
-                            }
-                            Err(e) => error_payload("INTERNAL", e.to_string()),
+                    let kind = ChannelKind::try_from(req.kind).unwrap_or(ChannelKind::ChannelText);
+                    match state
+                        .channels
+                        .create(&req.name, kind, req.bitrate_cap_kbps)
+                        .await
+                    {
+                        Ok(ch) => {
+                            info!(user_id = %user.id, channel_id = %ch.id, name = %ch.name, ?kind, "channel created");
+                            server_envelope::Payload::CreateChannel(CreateChannelResponse {
+                                channel: Some(ch.to_wire()),
+                            })
                         }
+                        Err(e) => channel_err_payload(&user.id, e),
+                    }
+                }
+            }
+
+            Some(client_envelope::Payload::UpdateChannel(req)) => {
+                if !is_admin_or_owner(user.role) {
+                    warn!(user_id = %user.id, channel_id = %req.channel_id, "non-admin attempted to change channel");
+                    error_payload("FORBIDDEN", "only admins and owners can change channels")
+                } else {
+                    let update = ChannelUpdate {
+                        name: req.name,
+                        bitrate_cap_kbps: req.bitrate_cap_kbps,
+                        position: req.position,
+                    };
+                    match state.channels.update(&req.channel_id, update).await {
+                        Ok(ch) => {
+                            info!(
+                                user_id = %user.id,
+                                channel_id = %ch.id,
+                                name = %ch.name,
+                                position = ch.position,
+                                bitrate_cap_kbps = ch.bitrate_cap_kbps,
+                                "channel changed"
+                            );
+                            server_envelope::Payload::UpdateChannel(UpdateChannelResponse {
+                                channel: Some(ch.to_wire()),
+                            })
+                        }
+                        Err(e) => channel_err_payload(&user.id, e),
+                    }
+                }
+            }
+
+            Some(client_envelope::Payload::DeleteChannel(req)) => {
+                if !is_admin_or_owner(user.role) {
+                    warn!(user_id = %user.id, channel_id = %req.channel_id, "non-admin attempted to delete channel");
+                    error_payload("FORBIDDEN", "only admins and owners can delete channels")
+                } else {
+                    match state.channels.delete(&req.channel_id).await {
+                        Ok(ch) => {
+                            let removed_from_voice = if ch.kind == ChannelKind::ChannelVoice {
+                                state.sfu.close_voice_room(&ch.id).await
+                            } else {
+                                0
+                            };
+                            info!(
+                                user_id = %user.id,
+                                channel_id = %ch.id,
+                                name = %ch.name,
+                                removed_from_voice,
+                                "channel deleted"
+                            );
+                            server_envelope::Payload::DeleteChannel(DeleteChannelResponse {})
+                        }
+                        Err(e) => channel_err_payload(&user.id, e),
                     }
                 }
             }
@@ -715,13 +791,24 @@ async fn control_loop(
                                 },
                             )
                             .await;
-                        server_envelope::Payload::JoinVoice(JoinVoiceResponse {
-                            channel_id: outcome.channel_id,
-                            assigned_voice_track_id: outcome.assigned_voice_track_id,
-                            participants: outcome.participants,
-                            active_streams: outcome.active_streams,
-                            active_speaker_user_ids: outcome.active_speaker_user_ids,
-                        })
+                        // A channel deleted between the lookup and the join has had its room
+                        // closed already, so this join would leave us in a room nobody can see.
+                        if matches!(
+                            state.db.find_channel_by_id(&outcome.channel_id).await,
+                            Ok(None)
+                        ) {
+                            state.sfu.leave_voice(&user.id, connection_id).await;
+                            warn!(user_id = %user.id, channel_id = %outcome.channel_id, "voice channel was deleted while joining");
+                            error_payload("NOT_FOUND", "voice channel does not exist")
+                        } else {
+                            server_envelope::Payload::JoinVoice(JoinVoiceResponse {
+                                channel_id: outcome.channel_id,
+                                assigned_voice_track_id: outcome.assigned_voice_track_id,
+                                participants: outcome.participants,
+                                active_streams: outcome.active_streams,
+                                active_speaker_user_ids: outcome.active_speaker_user_ids,
+                            })
+                        }
                     }
                     Ok(Some(_)) => {
                         warn!(user_id = %user.id, channel_id = %req.channel_id, "attempted to join non-voice channel");
@@ -1007,6 +1094,20 @@ fn sfu_err_payload(user_id: &str, err: SfuError) -> server_envelope::Payload {
             error_payload("FORBIDDEN", err.to_string())
         }
         SfuError::InvalidParams(_) => error_payload("INVALID_ARGUMENT", err.to_string()),
+    }
+}
+
+fn channel_err_payload(user_id: &str, err: ChannelError) -> server_envelope::Payload {
+    match err {
+        ChannelError::NotFound => error_payload("NOT_FOUND", "channel does not exist"),
+        ChannelError::InvalidArgument(msg) => {
+            debug!(%user_id, reason = %msg, "rejected channel change");
+            error_payload("INVALID_ARGUMENT", msg)
+        }
+        ChannelError::Internal(e) => {
+            warn!(%user_id, error = %e, "channel change failed");
+            error_payload("INTERNAL", "internal database error")
+        }
     }
 }
 

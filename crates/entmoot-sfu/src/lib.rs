@@ -436,6 +436,23 @@ impl SfuRegistry {
         Some(channel_id)
     }
 
+    /// Removes everyone from `channel_id`'s voice room (for a deleted channel), ending their
+    /// streams and publishing the channel as empty. Returns how many peers were removed.
+    pub async fn close_voice_room(&self, channel_id: &str) -> usize {
+        let mut inner = self.inner.write().await;
+        let Some(room) = inner.rooms.get(channel_id) else {
+            return 0;
+        };
+        let user_ids: Vec<String> = room.peers.keys().cloned().collect();
+        for user_id in &user_ids {
+            inner.user_room.remove(user_id);
+            remove_peer_from_room(&mut inner.rooms, channel_id, user_id);
+        }
+        self.publish_voice_channel(&inner.rooms, channel_id);
+        info!(%channel_id, removed = user_ids.len(), "closed voice room");
+        user_ids.len()
+    }
+
     /// Updates a participant's self-mute and self-deafen state and broadcasts the change,
     /// ignoring requests from superseded connections.
     pub async fn set_voice_state(
@@ -1688,6 +1705,34 @@ mod tests {
             ]
         );
         assert_eq!(channel_updates(&mut rx).len(), 6);
+    }
+
+    #[tokio::test]
+    async fn closing_a_voice_room_removes_everyone_in_it() {
+        let sfu = SfuRegistry::new();
+        let (alice_peer, _alice_ev, _alice_vrx) = join_peer("alice", 1);
+        let (bob_peer, _bob_ev, _bob_vrx) = join_peer("bob", 2);
+        let (carol_peer, mut carol_ev, _carol_vrx) = join_peer("carol", 3);
+        sfu.join_voice("lounge", alice_peer).await;
+        sfu.join_voice("lounge", bob_peer).await;
+        sfu.join_voice("lobby", carol_peer).await;
+        let (mut rx, _) = sfu.subscribe_voice_channels().await;
+
+        assert_eq!(sfu.close_voice_room("lounge").await, 2);
+        assert_eq!(sfu.room_count().await, 1);
+        assert_eq!(
+            channel_updates(&mut rx),
+            vec![("lounge".to_string(), vec![])]
+        );
+        // Nobody is left to leave, and the other room is untouched.
+        assert_eq!(sfu.leave_voice("alice", 1).await, None);
+        assert!(carol_ev.try_recv().is_err());
+        assert_eq!(sfu.close_voice_room("lounge").await, 0);
+
+        // The removed peers can join again.
+        let (alice_peer, _alice_ev, _alice_vrx) = join_peer("alice", 1);
+        let joined = sfu.join_voice("lobby", alice_peer).await;
+        assert_eq!(joined.participants.len(), 2);
     }
 
     #[tokio::test]

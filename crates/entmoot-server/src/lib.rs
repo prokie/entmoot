@@ -1,3 +1,4 @@
+pub mod channels;
 pub mod config;
 pub mod db;
 pub mod presence;
@@ -17,6 +18,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+use crate::channels::ChannelDirectory;
 use crate::config::ServerConfig;
 use crate::db::Database;
 use crate::presence::OnlineRoster;
@@ -111,6 +113,7 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         server_name: config.server_name,
         fingerprint,
         db: db.clone(),
+        channels: ChannelDirectory::new(db.clone()),
         roster: OnlineRoster::default(),
         sfu,
         chat_tx,

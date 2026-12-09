@@ -273,6 +273,17 @@ pub fn subtle_action_button(_theme: &Theme, status: button::Status) -> button::S
     }
 }
 
+/// Dimmed backdrop behind a modal dialog.
+pub fn modal_backdrop_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color {
+            a: 0.6,
+            ..Color::BLACK
+        })),
+        ..container::Style::default()
+    }
+}
+
 /// Translucent bar over a fullscreen stream, readable on any video.
 pub fn fullscreen_bar_style(_theme: &Theme) -> container::Style {
     container::Style {

@@ -28,7 +28,7 @@ use entmoot_video::{
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::client::{ClientSession, ServerEvent};
+use crate::client::{ChannelChanges, ClientSession, ServerEvent};
 use crate::identity::ClientIdentity;
 use crate::ptt::{GlobalPttListener, PttKey, PttStatus};
 use crate::storage::{ClientConfig, ClientProfileStore, SavedInputMode, SavedServer};
@@ -114,8 +114,20 @@ pub enum ClientCommand {
         name: String,
         /// Text or Voice channel kind.
         kind: ChannelKind,
-        /// Voice bitrate cap in kbps.
+        /// Voice bitrate cap in kbps (`0` = server default; ignored for text channels).
         bitrate_cap_kbps: u32,
+    },
+    /// Rename, re-cap or move a channel (Admin/Owner only).
+    UpdateChannel {
+        /// Target channel ID.
+        channel_id: String,
+        /// Fields to change.
+        changes: ChannelChanges,
+    },
+    /// Delete a channel and all of its messages (Admin/Owner only).
+    DeleteChannel {
+        /// Target channel ID.
+        channel_id: String,
     },
     /// Refresh channels and online user roster from the active server.
     RefreshState,
@@ -254,8 +266,10 @@ pub enum ClientUpdate {
         /// Optional human-readable disconnect reason.
         reason: Option<String>,
     },
-    /// Updated channel list.
+    /// Updated channel list (refreshed, or pushed by the server after any channel change).
     ChannelsUpdated(Vec<ChannelInfo>),
+    /// A channel this client asked for was created.
+    ChannelCreated(ChannelInfo),
     /// Updated member roster.
     UsersUpdated(Vec<UserInfo>),
     /// One member came online, went offline, joined the server or changed their profile; replaces
@@ -696,6 +710,9 @@ pub async fn run_client_actor(
                     Some(ServerEvent::UserUpdated(user)) => {
                         debug!(user_id = %user.id, online = user.online, "member presence updated");
                         actor.update_tx.emit(ClientUpdate::UserUpdated(user)).await;
+                    }
+                    Some(ServerEvent::ChannelsUpdated(channels)) => {
+                        actor.apply_channels_updated(channels).await;
                     }
                     None => {
                         warn!("server control stream closed unexpectedly");
@@ -1412,17 +1429,16 @@ impl ActorState {
                 let Some(conn) = self.active.as_mut() else {
                     return;
                 };
+                // The server pushes the new channel list to everyone, us included.
                 match conn
                     .session
                     .create_channel(name, kind, bitrate_cap_kbps)
                     .await
                 {
-                    Ok(_) => {
-                        if let Ok(channels) = conn.session.list_channels().await {
-                            self.update_tx
-                                .emit(ClientUpdate::ChannelsUpdated(channels))
-                                .await;
-                        }
+                    Ok(channel) => {
+                        self.update_tx
+                            .emit(ClientUpdate::ChannelCreated(channel))
+                            .await;
                     }
                     Err(e) => {
                         self.update_tx
@@ -1432,16 +1448,41 @@ impl ActorState {
                 }
             }
 
+            ClientCommand::UpdateChannel {
+                channel_id,
+                changes,
+            } => {
+                let Some(conn) = self.active.as_mut() else {
+                    return;
+                };
+                if let Err(e) = conn.session.update_channel(channel_id, changes).await {
+                    self.update_tx
+                        .emit(ClientUpdate::Error(format!("Change channel failed: {e}")))
+                        .await;
+                }
+            }
+
+            ClientCommand::DeleteChannel { channel_id } => {
+                let Some(conn) = self.active.as_mut() else {
+                    return;
+                };
+                if let Err(e) = conn.session.delete_channel(channel_id).await {
+                    self.update_tx
+                        .emit(ClientUpdate::Error(format!("Delete channel failed: {e}")))
+                        .await;
+                }
+            }
+
             ClientCommand::RefreshState => {
                 let Some(conn) = self.active.as_mut() else {
                     return;
                 };
-                if let Ok(channels) = conn.session.list_channels().await {
-                    self.update_tx
-                        .emit(ClientUpdate::ChannelsUpdated(channels))
-                        .await;
+                let channels = conn.session.list_channels().await;
+                let users = conn.session.list_users().await;
+                if let Ok(channels) = channels {
+                    self.apply_channels_updated(channels).await;
                 }
-                if let Ok(users) = conn.session.list_users().await {
+                if let Ok(users) = users {
                     self.update_tx.emit(ClientUpdate::UsersUpdated(users)).await;
                 }
             }
@@ -2023,6 +2064,28 @@ impl ActorState {
                     .await;
             }
         }
+    }
+
+    /// Applies a new channel list, leaving voice first if our voice channel is no longer in it
+    /// (the server removes everyone from a deleted channel's room).
+    async fn apply_channels_updated(&mut self, channels: Vec<ChannelInfo>) {
+        if let Some(conn) = self.active.as_mut()
+            && let Some(channel_id) = conn.voice.as_ref().map(|v| v.channel_id.clone())
+            && !channels.iter().any(|c| c.id == channel_id)
+        {
+            info!(%channel_id, "voice channel was deleted; leaving voice");
+            if let Some(voice) = conn.voice.take() {
+                voice.shutdown();
+            }
+            // Normally a no-op, as the server already removed us from the room.
+            if let Err(e) = conn.session.leave_voice().await {
+                debug!(error = %e, "leave after voice channel deletion failed");
+            }
+            self.update_tx.emit(ClientUpdate::VoiceLeft).await;
+        }
+        self.update_tx
+            .emit(ClientUpdate::ChannelsUpdated(channels))
+            .await;
     }
 
     async fn handle_voice_room_event(&mut self, ev: entmoot_proto::wire::VoiceRoomEvent) {
