@@ -17,9 +17,9 @@ use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::media::VideoCodecId;
 use entmoot_proto::wire::{
-    ChannelInfo, ChannelKind, ChatEvent, ChatMessage, NewAttachment, ReadStateInfo, Role,
-    StartVideoStreamRequest, UserInfo, VideoStreamInfo, VideoStreamKind, VoiceChannelParticipants,
-    VoiceParticipant, voice_room_event,
+    AuthErrorCode, ChannelInfo, ChannelKind, ChatEvent, ChatMessage, NewAttachment, ReadStateInfo,
+    Role, StartVideoStreamRequest, UserInfo, VideoStreamInfo, VideoStreamKind,
+    VoiceChannelParticipants, VoiceParticipant, voice_room_event,
 };
 use entmoot_video::{
     CaptureConfig, CaptureError, CaptureTargetInfo, FfmpegVideoEncoder, VideoCapabilities,
@@ -27,13 +27,15 @@ use entmoot_video::{
     list_capture_targets, list_webcam_devices, probe_capabilities, start_screen_capture,
     start_webcam_capture,
 };
+use rand::RngExt;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::attachments::{
     Attachments, DecodedImage, IMAGE_CACHE_MAX_BYTES, UploadId, server_cache_dir, trim_image_cache,
 };
-use crate::client::{ChannelChanges, ClientSession, ServerEvent};
+use crate::client::{ChannelChanges, ClientError, ClientSession, ServerEvent};
 use crate::identity::ClientIdentity;
 use crate::ptt::{GlobalPttListener, PttKey, PttStatus};
 use crate::storage::{ClientConfig, ClientProfileStore, SavedInputMode, SavedServer};
@@ -48,7 +50,8 @@ use crate::voice::{VoiceCallEngine, VoiceEngineConfig, VoiceTelemetrySnapshot};
 /// Commands issued by the UI layer into the headless client actor.
 #[derive(Debug, Clone)]
 pub enum ClientCommand {
-    /// Connect to a server via an `entmoot://` invite or saved-server URI.
+    /// Connect to a server via an `entmoot://` invite or saved-server URI. For a server being
+    /// reconnected to (see [`ClientUpdate::ConnectionLost`]), tries again at once instead.
     Connect {
         /// Parsed target URI (with optional TOFU fingerprint and invite code).
         uri: InviteUri,
@@ -314,6 +317,26 @@ pub enum ClientUpdate {
         /// Updated list of saved server bookmarks.
         saved_servers: Vec<SavedServer>,
     },
+    /// The connection to the server at `host:port` dropped unexpectedly. The client reconnects
+    /// in the background ([`Self::Reconnecting`] before each attempt) and then sends
+    /// [`Self::Connected`] for the viewed server, and rejoins the voice call it was in, if any,
+    /// with [`Self::VoiceJoined`]. If it gives up, it sends [`Self::Disconnected`] for the viewed
+    /// server, or [`Self::VoiceLeft`] for the background call's server.
+    ConnectionLost {
+        /// The server's host.
+        host: String,
+        /// The server's UDP port.
+        port: u16,
+    },
+    /// A reconnect attempt to the server at `host:port` is starting.
+    Reconnecting {
+        /// The server's host.
+        host: String,
+        /// The server's UDP port.
+        port: u16,
+        /// `1` for the first attempt after the connection dropped.
+        attempt: u32,
+    },
     /// Disconnected from the server.
     Disconnected {
         /// Optional human-readable disconnect reason.
@@ -576,6 +599,11 @@ struct Servers {
     /// The server of a voice call that continues while the UI shows another server. It is
     /// closed once that call ends.
     background: Option<ActiveConnection>,
+    /// The viewed server, while reconnecting to it after its connection dropped (`viewed` is
+    /// then `None`).
+    viewed_reconnect: Option<Reconnect>,
+    /// The background call's server, while reconnecting to it (`background` is then `None`).
+    background_reconnect: Option<Reconnect>,
 }
 
 /// One of the [`Servers`].
@@ -622,6 +650,155 @@ impl Servers {
 
     fn voice_mut(&mut self) -> Option<&mut ActiveVoice> {
         self.voice_server_mut().and_then(|c| c.voice.as_mut())
+    }
+
+    fn reconnect_mut(&mut self, slot: Slot) -> &mut Option<Reconnect> {
+        match slot {
+            Slot::Viewed => &mut self.viewed_reconnect,
+            Slot::Background => &mut self.background_reconnect,
+        }
+    }
+
+    /// The slot whose server we are reconnecting to that matches `pred`.
+    fn reconnect_slot(&self, pred: impl Fn(&Reconnect) -> bool) -> Option<Slot> {
+        if self.viewed_reconnect.as_ref().is_some_and(&pred) {
+            Some(Slot::Viewed)
+        } else if self.background_reconnect.as_ref().is_some_and(&pred) {
+            Some(Slot::Background)
+        } else {
+            None
+        }
+    }
+
+    /// Whether we are connected, or reconnecting, to the server at `host:port`.
+    fn holds(&self, host: &str, port: u16) -> bool {
+        [&self.viewed, &self.background]
+            .into_iter()
+            .flatten()
+            .any(|c| c.host == host && c.port == port)
+            || self.reconnect_slot(|r| r.is(host, port)).is_some()
+    }
+}
+
+/// Delays before successive reconnect attempts; the last one repeats.
+const RECONNECT_DELAYS: [Duration; 6] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
+
+/// How long one reconnect attempt may take before it counts as failed.
+const RECONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A server whose connection dropped, being reconnected to by a background task. Dropping it
+/// stops the task.
+struct Reconnect {
+    /// Tells this reconnect's result from that of one it replaced.
+    id: u64,
+    /// Invite-free address with the pinned fingerprint, if any.
+    uri: InviteUri,
+    server_name: String,
+    /// The voice channel to rejoin once reconnected.
+    voice_channel_id: Option<String>,
+    task: JoinHandle<()>,
+}
+
+impl Reconnect {
+    fn is(&self, host: &str, port: u16) -> bool {
+        self.uri.host == host && self.uri.port == port
+    }
+}
+
+impl Drop for Reconnect {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The end of a [`Reconnect`]: a new session, or the error that made it give up.
+struct ReconnectDone {
+    id: u64,
+    result: Result<ClientSession, ClientError>,
+}
+
+/// What a reconnect task needs to connect.
+struct ReconnectParams {
+    id: u64,
+    uri: InviteUri,
+    identity: ClientIdentity,
+    display_name: String,
+    capabilities: entmoot_proto::wire::ClientCapabilities,
+    /// Whether the first attempt starts at once, rather than after the first delay.
+    immediate: bool,
+}
+
+/// Tries to connect with `params` until it succeeds or fails in a way that retrying cannot fix,
+/// then sends the result to `done_tx`.
+async fn reconnect_task(
+    params: ReconnectParams,
+    update_tx: UpdateSender,
+    done_tx: mpsc::Sender<ReconnectDone>,
+) {
+    let ReconnectParams {
+        id,
+        uri,
+        identity,
+        display_name,
+        capabilities,
+        immediate,
+    } = params;
+    let target = uri.socket_host_port();
+    let mut attempt = 0u32;
+    let result = loop {
+        let delay = if immediate && attempt == 0 {
+            Duration::ZERO
+        } else {
+            reconnect_delay(attempt)
+        };
+        tokio::time::sleep(delay).await;
+        attempt += 1;
+        update_tx
+            .emit(ClientUpdate::Reconnecting {
+                host: uri.host.clone(),
+                port: uri.port,
+                attempt,
+            })
+            .await;
+        let connect = ClientSession::connect(&uri, &identity, &display_name, capabilities.clone());
+        let result = tokio::time::timeout(RECONNECT_ATTEMPT_TIMEOUT, connect)
+            .await
+            .unwrap_or(Err(ClientError::Timeout("the server to answer")));
+        match result {
+            Ok(session) => break Ok(session),
+            Err(e) if is_retryable(&e) => {
+                debug!(%target, attempt, error = %e, "reconnect attempt failed");
+            }
+            Err(e) => break Err(e),
+        }
+    };
+    let _ = done_tx.send(ReconnectDone { id, result }).await;
+}
+
+/// The delay before the reconnect attempt after `failed` failed ones, with up to 20% jitter so
+/// clients do not all come back at once when a server restarts.
+fn reconnect_delay(failed: u32) -> Duration {
+    let base = RECONNECT_DELAYS[(failed as usize).min(RECONNECT_DELAYS.len() - 1)];
+    base.mul_f64(rand::rng().random_range(0.8..=1.0))
+}
+
+/// Whether a failed reconnect may succeed later: not when the server refuses us (we left, or
+/// it no longer speaks our protocol), or its certificate no longer matches the pinned one.
+fn is_retryable(e: &ClientError) -> bool {
+    match e {
+        ClientError::AuthRejected { code, .. } => *code == AuthErrorCode::AuthErrorInternal,
+        ClientError::Connection(
+            quinn::ConnectionError::TransportError(_) | quinn::ConnectionError::VersionMismatch,
+        )
+        | ClientError::Net(_) => false,
+        _ => true,
     }
 }
 
@@ -870,6 +1047,7 @@ pub async fn run_client_actor(
     let (ptt_event_tx, mut ptt_event_rx) = mpsc::channel::<bool>(32);
     let (video_pli_tx, mut video_pli_rx) = mpsc::unbounded_channel::<u32>();
     let (publish_ready_tx, mut publish_ready_rx) = mpsc::channel::<PendingPublish>(4);
+    let (reconnect_tx, mut reconnect_rx) = mpsc::channel::<ReconnectDone>(2);
 
     let video_capabilities = tokio::task::spawn_blocking(probe_capabilities)
         .await
@@ -885,6 +1063,8 @@ pub async fn run_client_actor(
         ptt_event_tx,
         video_pli_tx,
         publish_ready_tx,
+        reconnect_tx,
+        next_reconnect_id: 0,
         pending_screen_share: false,
         pending_webcam: false,
         active_webcam_config: WebcamShareConfig::default(),
@@ -943,6 +1123,11 @@ pub async fn run_client_actor(
             maybe_done = publish_ready_rx.recv() => {
                 if let Some(done) = maybe_done {
                     actor.finish_start_stream(done).await;
+                }
+            }
+            maybe_done = reconnect_rx.recv() => {
+                if let Some(done) = maybe_done {
+                    actor.finish_reconnect(done).await;
                 }
             }
             maybe_event = next_server_event(actor.servers.viewed.as_mut()) => {
@@ -1040,6 +1225,9 @@ struct ActorState {
     ptt_event_tx: mpsc::Sender<bool>,
     video_pli_tx: mpsc::UnboundedSender<u32>,
     publish_ready_tx: mpsc::Sender<PendingPublish>,
+    /// Where reconnect tasks send their results.
+    reconnect_tx: mpsc::Sender<ReconnectDone>,
+    next_reconnect_id: u64,
     pending_screen_share: bool,
     pending_webcam: bool,
     active_webcam_config: WebcamShareConfig,
@@ -1317,6 +1505,11 @@ impl ActorState {
     async fn handle_command(&mut self, cmd: ClientCommand) {
         match cmd {
             ClientCommand::Connect { uri, display_name } => {
+                // A server we are reconnecting to: try again now.
+                if let Some(slot) = self.servers.reconnect_slot(|r| r.is(&uri.host, uri.port)) {
+                    self.retry_reconnect_now(slot);
+                    return;
+                }
                 let is_target =
                     |conn: &ActiveConnection| conn.host == uri.host && conn.port == uri.port;
                 if self.servers.background.as_ref().is_some_and(is_target) {
@@ -1343,11 +1536,6 @@ impl ActorState {
                     Ok(session) => {
                         let server_name = session.server_name().to_string();
                         let server_fingerprint = session.server_fingerprint();
-                        let self_user = session.self_user().clone();
-                        let channels = session.initial_channels().to_vec();
-                        let users = session.initial_users().to_vec();
-                        let read_states = session.initial_read_states().to_vec();
-                        let voice_channels = session.initial_voice_channels().to_vec();
 
                         if !name.is_empty() {
                             self.config.display_name = name;
@@ -1365,46 +1553,17 @@ impl ActorState {
                             warn!(error = %e, "failed to persist client config");
                         }
 
-                        let host = uri.host;
-                        let port = uri.port;
-                        let fingerprint_hex = server_fingerprint.to_colon_hex().replace(':', "");
-                        let attachments = Attachments::new(
-                            session.blob_transport(),
-                            server_cache_dir(
-                                &self.store.image_cache_dir(),
-                                &fingerprint_hex[..fingerprint_hex.len().min(32)],
-                            ),
-                            self.update_tx.clone(),
-                        );
-                        let conn = ActiveConnection {
-                            session,
-                            host: host.clone(),
-                            port,
-                            pinned_fingerprint,
-                            channels: channels.clone(),
-                            voice_channels: voice_channels.clone(),
-                            read_states: read_states.clone(),
-                            voice: None,
-                            attachments,
-                        };
+                        let conn =
+                            self.open_connection(session, uri.host, uri.port, pinned_fingerprint);
+                        let connected =
+                            self.connected_update(&conn, conn.session.initial_users().to_vec());
                         if let Some(prev) = self.servers.viewed.replace(conn) {
                             self.set_aside(prev).await;
                         }
-
-                        self.update_tx
-                            .emit(ClientUpdate::Connected {
-                                server_name,
-                                host,
-                                port,
-                                server_fingerprint,
-                                self_user,
-                                channels,
-                                users,
-                                read_states,
-                                voice_channels,
-                                saved_servers: self.config.servers.clone(),
-                            })
-                            .await;
+                        if let Some(prev) = self.servers.viewed_reconnect.take() {
+                            self.set_aside_reconnect(prev);
+                        }
+                        self.update_tx.emit(connected).await;
                     }
                     Err(e) => {
                         warn!(%target, error = %e, "failed to connect to server");
@@ -1418,6 +1577,9 @@ impl ActorState {
             ClientCommand::Disconnect => {
                 if let Some(conn) = self.servers.viewed.take() {
                     self.close_connection(conn).await;
+                }
+                if let Some(r) = self.servers.viewed_reconnect.take() {
+                    info!(server = %r.server_name, "stopped reconnecting to the server");
                 }
                 self.update_tx
                     .emit(ClientUpdate::Disconnected { reason: None })
@@ -1445,13 +1607,9 @@ impl ActorState {
             }
 
             ClientCommand::JoinVoice { channel_id } => {
-                self.stop_mic_test().await;
-                let Some(bitrate_kbps) = self.servers.viewed.as_ref().map(|conn| {
-                    conn.voice_bitrate_kbps(&channel_id, self.config.audio_bitrate_kbps)
-                }) else {
+                if self.servers.viewed.is_none() {
                     return;
-                };
-                let voice_cfg = self.build_voice_config(bitrate_kbps);
+                }
                 // One call at a time: a call on another server ends first.
                 if let Some(conn) = self.servers.background.take() {
                     info!(
@@ -1460,74 +1618,14 @@ impl ActorState {
                     );
                     self.close_connection(conn).await;
                 }
-                let Some(conn) = self.servers.viewed.as_mut() else {
-                    return;
-                };
-                if let Some(prev_voice) = conn.voice.take() {
-                    prev_voice.shutdown();
+                if let Some(r) = self.servers.background_reconnect.take() {
+                    info!(
+                        server = %r.server_name,
+                        "stopped reconnecting to the voice call's server to join another call"
+                    );
+                    self.update_tx.emit(ClientUpdate::VoiceLeft).await;
                 }
-
-                match conn
-                    .session
-                    .join_voice(&channel_id, self.self_muted, self.self_deafened)
-                    .await
-                {
-                    Ok(resp) => {
-                        match VoiceCallEngine::start(
-                            Arc::new(default_backend()),
-                            conn.session.datagram_transport(),
-                            resp.assigned_voice_track_id,
-                            self.self_muted,
-                            self.self_deafened,
-                            voice_cfg,
-                        ) {
-                            Ok(engine) => {
-                                info!(channel_id = %resp.channel_id, track_id = resp.assigned_voice_track_id, bitrate_kbps, "joined voice channel with live audio");
-                                let video_viewers = VideoViewerManager::new(
-                                    conn.session.video_transport(),
-                                    self.video_pli_tx.clone(),
-                                    true,
-                                );
-                                conn.voice = Some(ActiveVoice {
-                                    channel_id: resp.channel_id.clone(),
-                                    assigned_track_id: resp.assigned_voice_track_id,
-                                    bitrate_kbps,
-                                    participants: resp.participants.clone(),
-                                    active_streams: resp.active_streams.clone(),
-                                    track_volumes: HashMap::new(),
-                                    track_mutes: HashMap::new(),
-                                    watched_audio_tracks: HashMap::new(),
-                                    engine,
-                                    screen_publisher: None,
-                                    webcam_publisher: None,
-                                    video_viewers,
-                                });
-                                self.update_tx
-                                    .emit(ClientUpdate::VoiceJoined {
-                                        channel_id: resp.channel_id,
-                                        assigned_track_id: resp.assigned_voice_track_id,
-                                        participants: resp.participants,
-                                        active_streams: resp.active_streams,
-                                        active_speakers: resp.active_speaker_user_ids,
-                                        bitrate_kbps,
-                                    })
-                                    .await;
-                            }
-                            Err(e) => {
-                                warn!(error = %e, "failed to open OS audio streams; leaving voice");
-                                let _ = conn.session.leave_voice().await;
-                                self.update_tx
-                                    .emit(ClientUpdate::Error(format!("Audio device error: {e}")))
-                                    .await;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        self.update_tx
-                            .emit(ClientUpdate::Error(format!("Join voice failed: {e}")))
-                            .await;
-                    }
-                }
+                self.join_voice(Slot::Viewed, channel_id).await;
             }
 
             ClientCommand::LeaveVoice => {
@@ -1536,6 +1634,13 @@ impl ActorState {
                         voice.shutdown();
                     }
                     let _ = conn.session.leave_voice().await;
+                }
+                // A call being reconnected ends too.
+                if let Some(r) = self.servers.background_reconnect.take() {
+                    info!(server = %r.server_name, "left voice; stopped reconnecting to its server");
+                }
+                if let Some(r) = self.servers.viewed_reconnect.as_mut() {
+                    r.voice_channel_id = None;
                 }
                 self.update_tx.emit(ClientUpdate::VoiceLeft).await;
             }
@@ -2444,25 +2549,8 @@ impl ActorState {
                 }
             }
             None => {
-                let Some(conn) = self.servers.take(slot) else {
-                    return;
-                };
-                let server_name = conn.session.server_name().to_string();
-                warn!(server = %server_name, ?slot, "server control stream closed unexpectedly");
-                self.close_connection(conn).await;
-                if viewed {
-                    self.update_tx
-                        .emit(ClientUpdate::Disconnected {
-                            reason: Some("Connection to server closed".into()),
-                        })
-                        .await;
-                    self.view_background().await;
-                } else {
-                    self.update_tx
-                        .emit(ClientUpdate::Error(format!(
-                            "Connection to {server_name} closed"
-                        )))
-                        .await;
+                if let Some(conn) = self.servers.take(slot) {
+                    self.connection_lost(slot, conn).await;
                 }
             }
         }
@@ -2496,11 +2584,7 @@ impl ActorState {
 
     /// Removes the saved server at `(host, port)` unless we are connected to it.
     async fn remove_saved_server(&mut self, host: &str, port: u16) {
-        let connected = [&self.servers.viewed, &self.servers.background]
-            .into_iter()
-            .flatten()
-            .any(|conn| conn.host == host && conn.port == port);
-        if connected {
+        if self.servers.holds(host, port) {
             warn!(%host, port, "refused to remove a saved server we are connected to");
             self.update_tx
                 .emit(ClientUpdate::Error(
@@ -2579,6 +2663,9 @@ impl ActorState {
         if let Some(prev) = self.servers.viewed.take() {
             self.close_connection(prev).await;
         }
+        if let Some(prev) = self.servers.viewed_reconnect.take() {
+            self.set_aside_reconnect(prev);
+        }
         info!(
             server = conn.session.server_name(),
             "showing the voice call's server again"
@@ -2592,20 +2679,294 @@ impl ActorState {
             }
         };
         self.update_tx
-            .emit(ClientUpdate::Connected {
-                server_name: conn.session.server_name().to_string(),
-                host: conn.host.clone(),
-                port: conn.port,
-                server_fingerprint: conn.session.server_fingerprint(),
-                self_user: conn.session.self_user().clone(),
-                channels: conn.channels.clone(),
-                users,
-                read_states: conn.read_states.clone(),
-                voice_channels: conn.voice_channels.clone(),
-                saved_servers: self.config.servers.clone(),
-            })
+            .emit(self.connected_update(&conn, users))
             .await;
         self.servers.viewed = Some(conn);
+    }
+
+    /// The [`ClientUpdate::Connected`] showing `conn` with members `users`.
+    fn connected_update(&self, conn: &ActiveConnection, users: Vec<UserInfo>) -> ClientUpdate {
+        ClientUpdate::Connected {
+            server_name: conn.session.server_name().to_string(),
+            host: conn.host.clone(),
+            port: conn.port,
+            server_fingerprint: conn.session.server_fingerprint(),
+            self_user: conn.session.self_user().clone(),
+            channels: conn.channels.clone(),
+            users,
+            read_states: conn.read_states.clone(),
+            voice_channels: conn.voice_channels.clone(),
+            saved_servers: self.config.servers.clone(),
+        }
+    }
+
+    /// Wraps a new `session` with the server at `host:port`.
+    fn open_connection(
+        &self,
+        session: ClientSession,
+        host: String,
+        port: u16,
+        pinned_fingerprint: Option<CertFingerprint>,
+    ) -> ActiveConnection {
+        let fingerprint_hex = session.server_fingerprint().to_colon_hex().replace(':', "");
+        let attachments = Attachments::new(
+            session.blob_transport(),
+            server_cache_dir(
+                &self.store.image_cache_dir(),
+                &fingerprint_hex[..fingerprint_hex.len().min(32)],
+            ),
+            self.update_tx.clone(),
+        );
+        ActiveConnection {
+            channels: session.initial_channels().to_vec(),
+            voice_channels: session.initial_voice_channels().to_vec(),
+            read_states: session.initial_read_states().to_vec(),
+            session,
+            host,
+            port,
+            pinned_fingerprint,
+            voice: None,
+            attachments,
+        }
+    }
+
+    /// Joins `channel_id` on the server in `slot` and starts the call's audio, ending a call we
+    /// are in there. Returns whether we joined; if not, the UI has been told why.
+    async fn join_voice(&mut self, slot: Slot, channel_id: String) -> bool {
+        self.stop_mic_test().await;
+        let Some(bitrate_kbps) = self
+            .servers
+            .get_mut(slot)
+            .map(|conn| conn.voice_bitrate_kbps(&channel_id, self.config.audio_bitrate_kbps))
+        else {
+            return false;
+        };
+        let voice_cfg = self.build_voice_config(bitrate_kbps);
+        let Some(conn) = self.servers.get_mut(slot) else {
+            return false;
+        };
+        if let Some(prev_voice) = conn.voice.take() {
+            prev_voice.shutdown();
+        }
+
+        let resp = match conn
+            .session
+            .join_voice(&channel_id, self.self_muted, self.self_deafened)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                self.update_tx
+                    .emit(ClientUpdate::Error(format!("Join voice failed: {e}")))
+                    .await;
+                return false;
+            }
+        };
+        let engine = match VoiceCallEngine::start(
+            Arc::new(default_backend()),
+            conn.session.datagram_transport(),
+            resp.assigned_voice_track_id,
+            self.self_muted,
+            self.self_deafened,
+            voice_cfg,
+        ) {
+            Ok(engine) => engine,
+            Err(e) => {
+                warn!(error = %e, "failed to open OS audio streams; leaving voice");
+                let _ = conn.session.leave_voice().await;
+                self.update_tx
+                    .emit(ClientUpdate::Error(format!("Audio device error: {e}")))
+                    .await;
+                return false;
+            }
+        };
+        info!(channel_id = %resp.channel_id, track_id = resp.assigned_voice_track_id, bitrate_kbps, "joined voice channel with live audio");
+        let video_viewers = VideoViewerManager::new(
+            conn.session.video_transport(),
+            self.video_pli_tx.clone(),
+            true,
+        );
+        conn.voice = Some(ActiveVoice {
+            channel_id: resp.channel_id.clone(),
+            assigned_track_id: resp.assigned_voice_track_id,
+            bitrate_kbps,
+            participants: resp.participants.clone(),
+            active_streams: resp.active_streams.clone(),
+            track_volumes: HashMap::new(),
+            track_mutes: HashMap::new(),
+            watched_audio_tracks: HashMap::new(),
+            engine,
+            screen_publisher: None,
+            webcam_publisher: None,
+            video_viewers,
+        });
+        self.update_tx
+            .emit(ClientUpdate::VoiceJoined {
+                channel_id: resp.channel_id,
+                assigned_track_id: resp.assigned_voice_track_id,
+                participants: resp.participants,
+                active_streams: resp.active_streams,
+                active_speakers: resp.active_speaker_user_ids,
+                bitrate_kbps,
+            })
+            .await;
+        true
+    }
+
+    /// Handles `conn`, the server in `slot`, closing unexpectedly: ends our call on it and
+    /// starts reconnecting to it, to rejoin the call too.
+    async fn connection_lost(&mut self, slot: Slot, conn: ActiveConnection) {
+        let server_name = conn.session.server_name().to_string();
+        let voice_channel_id = conn.voice.as_ref().map(|v| v.channel_id.clone());
+        let uri = InviteUri::new(conn.host.clone(), conn.port, conn.pinned_fingerprint, None);
+        if slot == Slot::Background && voice_channel_id.is_none() {
+            // Kept only for a call that has ended.
+            debug!(server = %server_name, "background server without a call closed");
+            conn.session.close().await;
+            return;
+        }
+        warn!(
+            server = %server_name,
+            ?slot,
+            voice_channel_id = voice_channel_id.as_deref().unwrap_or(""),
+            "connection to server lost; reconnecting"
+        );
+        // The UI keeps showing the call while we rejoin it.
+        if let Some(voice) = conn.voice {
+            voice.shutdown();
+        }
+        conn.session.close().await;
+        self.update_tx
+            .emit(ClientUpdate::ConnectionLost {
+                host: uri.host.clone(),
+                port: uri.port,
+            })
+            .await;
+        let reconnect = self.spawn_reconnect(uri, server_name, voice_channel_id, false);
+        if let Some(older) = self.servers.reconnect_mut(slot).replace(reconnect) {
+            error!(server = %older.server_name, "replaced a reconnect still running");
+        }
+    }
+
+    /// Starts reconnecting to the server at `uri` in the background.
+    fn spawn_reconnect(
+        &mut self,
+        uri: InviteUri,
+        server_name: String,
+        voice_channel_id: Option<String>,
+        immediate: bool,
+    ) -> Reconnect {
+        self.next_reconnect_id += 1;
+        let id = self.next_reconnect_id;
+        let params = ReconnectParams {
+            id,
+            uri: uri.clone(),
+            identity: self.identity.clone(),
+            display_name: self.config.display_name.clone(),
+            capabilities: capabilities_to_proto(&self.video_capabilities),
+            immediate,
+        };
+        let task = tokio::spawn(reconnect_task(
+            params,
+            self.update_tx.clone(),
+            self.reconnect_tx.clone(),
+        ));
+        Reconnect {
+            id,
+            uri,
+            server_name,
+            voice_channel_id,
+            task,
+        }
+    }
+
+    /// Restarts the reconnect in `slot` with an attempt right away.
+    fn retry_reconnect_now(&mut self, slot: Slot) {
+        let Some(old) = self.servers.reconnect_mut(slot).take() else {
+            return;
+        };
+        info!(server = %old.server_name, "reconnecting now, as asked");
+        let reconnect = self.spawn_reconnect(
+            old.uri.clone(),
+            old.server_name.clone(),
+            old.voice_channel_id.clone(),
+            true,
+        );
+        *self.servers.reconnect_mut(slot) = Some(reconnect);
+    }
+
+    /// Keeps reconnecting to `prev`, the viewed server, in the background if we are to rejoin
+    /// a call there, now that the UI shows another server; stops otherwise.
+    fn set_aside_reconnect(&mut self, prev: Reconnect) {
+        if prev.voice_channel_id.is_none() {
+            info!(server = %prev.server_name, "stopped reconnecting to the server no longer shown");
+            return;
+        }
+        info!(
+            server = %prev.server_name,
+            "reconnecting to the voice call's server in the background"
+        );
+        if let Some(older) = self.servers.background_reconnect.replace(prev) {
+            error!(server = %older.server_name, "voice calls on two servers; ending the older one");
+        }
+    }
+
+    /// Handles the end of a reconnect: puts the new connection back where the old one was and
+    /// rejoins its call, or tells the UI we gave up.
+    async fn finish_reconnect(&mut self, done: ReconnectDone) {
+        let Some(slot) = self.servers.reconnect_slot(|r| r.id == done.id) else {
+            // Cancelled or restarted after it finished.
+            if let Ok(session) = done.result {
+                session.close().await;
+            }
+            return;
+        };
+        let Some(reconnect) = self.servers.reconnect_mut(slot).take() else {
+            return;
+        };
+        let server_name = reconnect.server_name.clone();
+        let session = match done.result {
+            Ok(session) => session,
+            Err(e) => {
+                warn!(server = %server_name, ?slot, error = %e, "gave up reconnecting to the server");
+                let reason = format!("Lost the connection to {server_name}: {e}");
+                match slot {
+                    Slot::Viewed => {
+                        self.update_tx
+                            .emit(ClientUpdate::Disconnected {
+                                reason: Some(reason),
+                            })
+                            .await;
+                        self.view_background().await;
+                    }
+                    Slot::Background => {
+                        self.update_tx.emit(ClientUpdate::VoiceLeft).await;
+                        self.update_tx.emit(ClientUpdate::Error(reason)).await;
+                    }
+                }
+                return;
+            }
+        };
+        info!(server = %session.server_name(), ?slot, "reconnected to the server");
+        let uri = &reconnect.uri;
+        let conn = self.open_connection(session, uri.host.clone(), uri.port, uri.fingerprint);
+        match slot {
+            Slot::Viewed => {
+                let users = conn.session.initial_users().to_vec();
+                self.update_tx
+                    .emit(self.connected_update(&conn, users))
+                    .await;
+                self.servers.viewed = Some(conn);
+            }
+            Slot::Background => self.servers.background = Some(conn),
+        }
+        if let Some(channel_id) = reconnect.voice_channel_id.clone() {
+            info!(%channel_id, "rejoining voice after reconnecting");
+            if !self.join_voice(slot, channel_id).await {
+                // A background server is closed at once, as it is kept only for its call.
+                self.update_tx.emit(ClientUpdate::VoiceLeft).await;
+            }
+        }
     }
 
     /// Applies a new channel list for the server in `slot`, leaving voice first if our voice

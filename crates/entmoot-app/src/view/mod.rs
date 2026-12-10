@@ -272,6 +272,12 @@ impl EntmootApp {
         let mut body = Column::new().spacing(12).padding(14).height(Length::Fill);
 
         if let Some(conn) = &self.connected {
+            let mut leave = button(text("Leave Server").size(11))
+                .padding([2, 6])
+                .style(theme::subtle_action_button);
+            if conn.reconnect_attempt.is_none() {
+                leave = leave.on_press(Message::ShowLeaveServer(true));
+            }
             let mut header_col = column![
                 text(&conn.server_name).size(19).color(theme::TEXT_PRIMARY),
                 row![
@@ -279,10 +285,7 @@ impl EntmootApp {
                         .size(11)
                         .color(theme::TEXT_MUTED),
                     Space::new().width(Length::Fill),
-                    button(text("Leave Server").size(11))
-                        .padding([2, 6])
-                        .style(theme::subtle_action_button)
-                        .on_press(Message::ShowLeaveServer(true)),
+                    leave,
                 ]
                 .align_y(Alignment::Center),
             ]
@@ -472,14 +475,16 @@ impl EntmootApp {
             }
 
             let level = (self.telemetry.local_mic_rms * 4.0).clamp(0.0, 1.0);
-            let mut voice_hdr = row![
+            let status = if conn.reconnect_attempt.is_some() {
+                text("Reconnecting…").size(12).color(theme::WARN_AMBER)
+            } else {
                 text("Voice Connected")
                     .size(12)
-                    .color(theme::SPEAKING_GREEN),
-                Space::new().width(Length::Fill),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center);
+                    .color(theme::SPEAKING_GREEN)
+            };
+            let mut voice_hdr = row![status, Space::new().width(Length::Fill)]
+                .spacing(4)
+                .align_y(Alignment::Center);
             if !viewed || conn.active_stage != ActiveStage::VoiceStage {
                 voice_hdr = voice_hdr.push(
                     button(text("Stage").size(11))
@@ -567,6 +572,41 @@ impl EntmootApp {
                             .style(theme::toggle_button(false, false))
                             .on_press(Message::DismissError),
                     ]
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(theme::error_banner_style),
+            );
+        }
+
+        if let Some(conn) = &self.connected
+            && let Some(attempt) = conn.reconnect_attempt
+        {
+            has_banners = true;
+            let status = if attempt == 0 {
+                format!("Lost the connection to {}. Reconnecting…", conn.server_name)
+            } else {
+                format!(
+                    "Lost the connection to {}. Reconnecting (attempt {attempt})…",
+                    conn.server_name
+                )
+            };
+            banners = banners.push(
+                container(
+                    row![
+                        text(status).size(13).color(theme::WARN_AMBER),
+                        Space::new().width(Length::Fill),
+                        button(text("Retry Now").size(12))
+                            .padding([4, 8])
+                            .style(theme::toggle_button(false, false))
+                            .on_press(Message::RetryReconnect),
+                        button(text("Disconnect").size(12))
+                            .padding([4, 8])
+                            .style(theme::toggle_button(true, false))
+                            .on_press(Message::DisconnectPressed),
+                    ]
+                    .spacing(8)
                     .align_y(Alignment::Center),
                 )
                 .padding([10, 14])

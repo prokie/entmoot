@@ -184,7 +184,10 @@ impl EntmootApp {
         let has_files = uploads
             .iter()
             .any(|u| matches!(u.state, UploadState::Ready(_)));
-        let can_send = !ch_id.is_empty() && !uploading && (!draft.trim().is_empty() || has_files);
+        let can_send = !ch_id.is_empty()
+            && !uploading
+            && conn.reconnect_attempt.is_none()
+            && (!draft.trim().is_empty() || has_files);
         let mut send_btn = button(text(if uploading { "Uploading…" } else { "Send" }).size(13))
             .padding([9, 16])
             .style(theme::toggle_button(false, can_send));

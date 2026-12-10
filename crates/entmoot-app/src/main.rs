@@ -106,6 +106,8 @@ enum Message {
     ConnectSubmitted,
     ConnectSavedServer(usize),
     DisconnectPressed,
+    /// Tries to reconnect to the viewed server now, rather than after the current delay.
+    RetryReconnect,
     /// Opens (`true`) or closes the dialog confirming that we leave the viewed server.
     ShowLeaveServer(bool),
     /// Leaves the viewed server, as confirmed in its dialog.
@@ -296,6 +298,9 @@ struct ConnectedServerState {
     image_viewer: Option<AttachmentInfo>,
     /// Whether files are being dragged over the main window.
     files_hovering: bool,
+    /// While the core reconnects after the connection dropped: the attempt under way (`0`
+    /// before the first).
+    reconnect_attempt: Option<u32>,
 }
 
 impl ConnectedServerState {
@@ -390,6 +395,20 @@ impl ConnectedServerState {
         self.watched_streams.clear();
         self.screen_share = LocalVideoState::Idle;
         self.webcam = LocalVideoState::Idle;
+    }
+
+    /// Drops what ended with the connection: the call's participants and streams (the channel
+    /// stays, to be rejoined), uploads, saves and open dialogs. Messages stay readable.
+    fn connection_lost(&mut self) {
+        self.reconnect_attempt = Some(0);
+        self.assigned_track_id = None;
+        self.voice_participants.clear();
+        self.active_speakers.clear();
+        self.reset_video();
+        self.uploads = PendingUploads::default();
+        self.saves.clear();
+        self.channel_dialog = None;
+        self.confirm_leave = false;
     }
 
     /// Drops what only the viewed server keeps, as this one goes to the background: the core
@@ -870,6 +889,23 @@ impl EntmootApp {
             Message::DisconnectPressed => {
                 self.send_cmd(ClientCommand::Disconnect);
             }
+            Message::RetryReconnect => {
+                // Connecting to a server the core is reconnecting to retries at once.
+                if let Some(conn) = self
+                    .connected
+                    .as_ref()
+                    .filter(|c| c.reconnect_attempt.is_some())
+                    && let Some(srv) = self
+                        .saved_servers
+                        .iter()
+                        .find(|s| s.host == conn.host && s.port == conn.port)
+                {
+                    self.send_cmd(ClientCommand::Connect {
+                        uri: srv.to_reconnect_uri(),
+                        display_name: self.display_name_input.clone(),
+                    });
+                }
+            }
             Message::ShowLeaveServer(open) => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.confirm_leave = open;
@@ -978,6 +1014,10 @@ impl EntmootApp {
             }
             Message::SendChat => {
                 let pending = self.connected.as_mut().and_then(|conn| {
+                    // The core drops requests while it reconnects; the draft waits.
+                    if conn.reconnect_attempt.is_some() {
+                        return None;
+                    }
                     let ch_id = conn.selected_text_channel.clone()?;
                     // Sending waits until every upload has finished.
                     if conn.uploads.any_in_progress(&ch_id) {
@@ -1611,12 +1651,22 @@ impl EntmootApp {
                 self.show_join_panel = false;
                 self.show_audio_settings = false;
                 self.saved_servers = saved_servers;
+                let same_server = |c: &ConnectedServerState| c.host == host && c.port == port;
+                // Back to the server of our call as we left it, or to the viewed server after
+                // reconnecting to it.
+                let kept = match self.background.take_if(|c| same_server(c)) {
+                    Some(conn) => Some(conn),
+                    None => self
+                        .connected
+                        .take_if(|c| same_server(c) && c.reconnect_attempt.is_some())
+                        .map(|mut conn| {
+                            conn.set_aside();
+                            conn
+                        }),
+                };
                 let previous = self.connected.take();
-                if let Some(mut conn) = self
-                    .background
-                    .take_if(|c| c.host == host && c.port == port)
-                {
-                    // Back to the server of our call, as we left it.
+                if let Some(mut conn) = kept {
+                    conn.reconnect_attempt = None;
                     conn.server_name = server_name;
                     conn.fingerprint = server_fingerprint;
                     conn.self_user = self_user;
@@ -1701,6 +1751,7 @@ impl EntmootApp {
                     animation_now: Instant::now(),
                     image_viewer: None,
                     files_hovering: false,
+                    reconnect_attempt: None,
                 });
 
                 if let Some(channel_id) = initial_load {
@@ -1709,6 +1760,39 @@ impl EntmootApp {
                         before_message_id: None,
                         limit: MESSAGE_PAGE_LIMIT,
                     });
+                }
+            }
+            ClientUpdate::ConnectionLost { host, port } => {
+                if self
+                    .voice_server()
+                    .is_some_and(|c| c.host == host && c.port == port)
+                {
+                    self.track_volumes.clear();
+                    self.track_mutes.clear();
+                    self.telemetry = VoiceTelemetrySnapshot::default();
+                    self.video_telemetry = VideoTelemetrySnapshot::default();
+                    self.rates.clear();
+                    self.video_stage.reset();
+                }
+                for conn in [self.connected.as_mut(), self.background.as_mut()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c.host == host && c.port == port)
+                {
+                    conn.connection_lost();
+                }
+            }
+            ClientUpdate::Reconnecting {
+                host,
+                port,
+                attempt,
+            } => {
+                for conn in [self.connected.as_mut(), self.background.as_mut()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c.host == host && c.port == port && c.reconnect_attempt.is_some())
+                {
+                    conn.reconnect_attempt = Some(attempt);
                 }
             }
             ClientUpdate::Disconnected { reason } => {
@@ -1809,13 +1893,18 @@ impl EntmootApp {
                 active_speakers,
                 bitrate_kbps,
             } => {
-                if let Some(conn) = self.connected.as_mut() {
+                // The background server's only while rejoining its call after reconnecting.
+                if let Some(conn) = self.voice_server_mut() {
+                    // Rejoining after a reconnect keeps what the user was looking at.
+                    if conn.active_voice_channel.as_deref() != Some(channel_id.as_str()) {
+                        conn.active_stage = ActiveStage::VoiceStage;
+                    }
+                    conn.reconnect_attempt = None;
                     conn.active_voice_channel = Some(channel_id);
                     conn.voice_bitrate_kbps = bitrate_kbps;
                     conn.assigned_track_id = Some(assigned_track_id);
                     conn.voice_participants = participants;
                     conn.active_speakers = active_speakers;
-                    conn.active_stage = ActiveStage::VoiceStage;
                     conn.reset_video();
                     conn.video_streams = active_streams;
                 }
@@ -2638,6 +2727,55 @@ mod tests {
             app.status_toast.as_deref(),
             Some("You left Server 10.0.0.1.")
         );
+    }
+
+    #[test]
+    fn a_dropped_server_stays_shown_while_it_reconnects() {
+        let (mut app, _) = EntmootApp::boot();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let _ = app.update(connected_to("10.0.0.1"));
+        let _ = app.update(joined_lounge());
+        let _ = app.update(Message::SelectTextChannel("general".into()));
+        sent_commands(&mut rx);
+
+        let _ = app.update(core_update(ClientUpdate::ConnectionLost {
+            host: "10.0.0.1".into(),
+            port: 4433,
+        }));
+        let _ = app.update(core_update(ClientUpdate::Reconnecting {
+            host: "10.0.0.1".into(),
+            port: 4433,
+            attempt: 2,
+        }));
+        let _ = app.view(app.main_window);
+        let conn = app.connected.as_ref().unwrap();
+        assert_eq!(conn.reconnect_attempt, Some(2));
+        assert_eq!(conn.active_voice_channel.as_deref(), Some("lounge"));
+        assert!(!app.show_join_panel);
+
+        // Messages wait for the connection; Retry Now asks the core to try at once.
+        let _ = app.update(Message::ChatDraftChanged("still there?".into()));
+        let _ = app.update(Message::SendChat);
+        assert!(sent_commands(&mut rx).is_empty());
+        let _ = app.update(Message::RetryReconnect);
+        let sent = sent_commands(&mut rx);
+        assert!(
+            matches!(sent.as_slice(), [ClientCommand::Connect { uri, .. }] if uri.host == "10.0.0.1"),
+            "{sent:?}"
+        );
+
+        // Back: same channel and stage, its messages reloaded, then the call rejoined.
+        let _ = app.update(connected_to("10.0.0.1"));
+        let conn = app.connected.as_ref().unwrap();
+        assert_eq!(conn.reconnect_attempt, None);
+        assert_eq!(conn.selected_text_channel.as_deref(), Some("general"));
+        assert_eq!(conn.chat.draft("general"), "still there?");
+        assert_eq!(loads(&sent_commands(&mut rx)), ["general"]);
+        let _ = app.update(joined_lounge());
+        let conn = app.connected.as_ref().unwrap();
+        assert_eq!(conn.active_stage, ActiveStage::TextChat);
+        assert_eq!(conn.active_voice_channel.as_deref(), Some("lounge"));
     }
 
     #[test]
