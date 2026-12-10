@@ -56,7 +56,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [x] `wgpu` NV12 → RGB (BT.709 limited range) shader widget in Iced (`entmoot-app/src/video_tile.rs`), fed by the `VideoFrameSlot` outside Elm messages; textures are re-uploaded only on a new generation.
 - [ ] Downscale large streams cleanly in small tiles (bilinear sampling without mipmaps aliases text when 4K is shown at a fraction of its size).
 - [x] Encode pacing on a fixed frame grid: spacing was counted from the end of the previous encode, so an 8 ms encode capped a 60 fps share at 48 fps. The sharing stats now show the capture rate and the average convert / upload / encode time per frame (`screen_encode_bench [WxH]` measures the same offline).
-- [ ] Multi-threaded colour conversion (`sws_scale_frame` with `threads`, FFmpeg ≥ 5) for 4K60: BGRx → NV12 takes 6.6 ms of the 16.7 ms frame budget at 4K (1.7 ms at 1080p), on top of an 8.5 ms VA-API encode.
+- [x] Multi-threaded colour conversion: `sws_scale_frame` with up to 4 threads (at most half the logical CPUs) per conversion. BGRA → NV12 at 1440p went from 4.1 to 1.3 ms and at 4K from 9.2 to 2.6 ms (32 logical CPUs, `screen_encode_bench`), so 1440p120 fits its 8.3 ms frame budget with room to spare.
 - [ ] Milestone: 1440p60 / 4K60 at 15–35 Mbps game streaming with crisp text and per-app audio.
 
 ## Phase 5 — Webcams, Polish & Release

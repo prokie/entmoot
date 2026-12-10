@@ -4,8 +4,10 @@
 //! fallback) and benchmarks 60 frames of synthetic 60 fps BGRA -> encode -> decode -> NV12,
 //! with the average time per encode stage (CPU color conversion, GPU upload, encode).
 //!
-//! Run with: `cargo run --release -p entmoot-video --example screen_encode_bench [WIDTHxHEIGHT]`
-//! (default `1920x1080`).
+//! Run with:
+//! `cargo run --release -p entmoot-video --example screen_encode_bench [WIDTHxHEIGHT] [CAPTURExSIZE]`
+//! (default `1920x1080`). With a capture size, frames of that size are scaled to the encode size,
+//! as when a 1440p screen is shared at 1080p.
 
 use std::time::{Duration, Instant};
 
@@ -59,17 +61,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .into_iter()
         .next()
         .unwrap_or(VideoCodecId::H264);
-    let mut cfg = VideoEncoderConfig::preset_1080p60(codec);
-    if let Some(size) = std::env::args().nth(1) {
+    let parse_size = |size: &str| -> Result<(u32, u32), Box<dyn std::error::Error>> {
         let (w, h) = size
             .split_once('x')
             .ok_or("size must look like 2560x1440")?;
-        let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
+        Ok((w.parse()?, h.parse()?))
+    };
+    let mut cfg = VideoEncoderConfig::preset_1080p60(codec);
+    if let Some(size) = std::env::args().nth(1) {
+        let (w, h) = parse_size(&size)?;
         // Same bits per pixel as the 1080p preset.
         let pixels_ratio = f64::from(w * h) / f64::from(cfg.width * cfg.height);
         cfg.bitrate_kbps = (f64::from(cfg.bitrate_kbps) * pixels_ratio) as u32;
         (cfg.width, cfg.height) = (w, h);
     }
+
+    let (capture_w, capture_h) = match std::env::args().nth(2) {
+        Some(size) => parse_size(&size)?,
+        None => (cfg.width, cfg.height),
+    };
 
     let mut enc = FfmpegVideoEncoder::open(cfg)?;
     let mut dec = FfmpegVideoDecoder::open(codec, true)?;
@@ -79,13 +89,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         decoder = %dec.backend_label(),
         width = cfg.width,
         height = cfg.height,
+        capture_width = capture_w,
+        capture_height = capture_h,
         bitrate_kbps = cfg.bitrate_kbps,
         "starting 60-frame 60 fps encode -> decode benchmark"
     );
 
     // Pre-build 4 cycling frames so benchmark measures encode/decode rather than pattern fill.
     let source_frames: Vec<VideoFrame> = (0..4)
-        .map(|i| build_test_frame(cfg.width, cfg.height, i))
+        .map(|i| build_test_frame(capture_w, capture_h, i))
         .collect();
 
     let mut packets = Vec::with_capacity(64);
