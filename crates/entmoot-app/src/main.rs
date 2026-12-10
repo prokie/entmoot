@@ -195,7 +195,11 @@ enum Message {
         volume: f32,
     },
     ToggleTrackMute(u32),
-    StartScreenShare,
+    /// Starts a screen share. `new_source` shows the OS source picker even when the last shared
+    /// source is remembered.
+    StartScreenShare {
+        new_source: bool,
+    },
     StopScreenShare,
     StartWebcam,
     StopWebcam,
@@ -466,6 +470,9 @@ struct EntmootApp {
     capture_device_id: Option<String>,
     playback_device_id: Option<String>,
     webcam_device_id: Option<String>,
+    /// Whether the next screen share can skip the OS source picker (see
+    /// [`ClientUpdate::ScreenShareSourceRemembered`]).
+    screen_source_remembered: bool,
     mic_test_running: bool,
     mic_test_snapshot: MicTestSnapshot,
     track_volumes: HashMap<u32, f32>,
@@ -521,6 +528,7 @@ impl EntmootApp {
                 capture_device_id: None,
                 playback_device_id: None,
                 webcam_device_id: None,
+                screen_source_remembered: false,
                 mic_test_running: false,
                 mic_test_snapshot: MicTestSnapshot::default(),
                 track_volumes: HashMap::new(),
@@ -1291,7 +1299,7 @@ impl EntmootApp {
             Message::LeaveVoicePressed => {
                 self.send_cmd(ClientCommand::LeaveVoice);
             }
-            Message::StartScreenShare => {
+            Message::StartScreenShare { new_source } => {
                 let start = self.voice_server_mut().is_some_and(|conn| {
                     let idle = conn.active_voice_channel.is_some()
                         && matches!(conn.screen_share, LocalVideoState::Idle);
@@ -1301,7 +1309,10 @@ impl EntmootApp {
                     idle
                 });
                 if start {
-                    self.send_cmd(ClientCommand::StartScreenShare(ScreenShareConfig::default()));
+                    self.send_cmd(ClientCommand::StartScreenShare(ScreenShareConfig {
+                        choose_new_source: new_source,
+                        ..ScreenShareConfig::default()
+                    }));
                 }
             }
             Message::StopScreenShare => {
@@ -1615,6 +1626,7 @@ impl EntmootApp {
                 self.capture_device_id = config.capture_device_id;
                 self.playback_device_id = config.playback_device_id;
                 self.webcam_device_id = config.webcam_device_id;
+                self.screen_source_remembered = config.screen_share_restore_token.is_some();
                 self.saved_servers = config.servers;
                 self.public_key_short = public_key_short;
             }
@@ -2030,6 +2042,9 @@ impl EntmootApp {
                         preview,
                     };
                 }
+            }
+            ClientUpdate::ScreenShareSourceRemembered(remembered) => {
+                self.screen_source_remembered = remembered;
             }
             ClientUpdate::ScreenShareCancelled | ClientUpdate::ScreenShareStopped => {
                 if let Some(conn) = self.voice_server_mut() {

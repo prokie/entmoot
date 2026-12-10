@@ -428,6 +428,10 @@ pub enum ClientUpdate {
     },
     /// User dismissed or cancelled the OS screen picker without starting a stream.
     ScreenShareCancelled,
+    /// Whether a previously shared screen or window is remembered, so the next share starts
+    /// without the OS source picker (Linux ScreenCast portal). Also see
+    /// [`ClientConfig::screen_share_restore_token`].
+    ScreenShareSourceRemembered(bool),
     /// Local screen share stopped.
     ScreenShareStopped,
     /// Local webcam stream started successfully and is publishing to the SFU.
@@ -2037,7 +2041,11 @@ impl ActorState {
                     target_fps: config.fps_num.clamp(1, 240),
                     include_cursor: config.include_cursor,
                     source_id: config.capture_source_id.clone(),
-                    restore_token: None,
+                    restore_token: if config.choose_new_source {
+                        None
+                    } else {
+                        self.config.screen_share_restore_token.clone()
+                    },
                 });
                 self.begin_start_stream(PublishSettings::screen(&config), capture)
                     .await;
@@ -2257,6 +2265,26 @@ impl ActorState {
         }
     }
 
+    /// Saves the restore token of the screen share that just started (`None` when the portal
+    /// does not persist sources) and tells the UI whether a source is now remembered.
+    async fn remember_screen_source(&mut self, token: Option<String>) {
+        if self.config.screen_share_restore_token == token {
+            return;
+        }
+        let was_remembered = self.config.screen_share_restore_token.is_some();
+        let remembered = token.is_some();
+        self.config.screen_share_restore_token = token;
+        if let Err(e) = self.store.save_config(&self.config) {
+            warn!(error = %e, "failed to persist client config");
+        }
+        if remembered != was_remembered {
+            debug!(remembered, "screen share source memory changed");
+            self.update_tx
+                .emit(ClientUpdate::ScreenShareSourceRemembered(remembered))
+                .await;
+        }
+    }
+
     /// Publishes a capture started by [`Self::begin_start_stream`]: opens the encoder (and any
     /// paired audio), registers the stream with the SFU and starts the publisher, replacing a
     /// previous stream of the same kind.
@@ -2285,6 +2313,12 @@ impl ActorState {
                 return;
             }
         };
+        if stream == LocalStream::Screen {
+            // The portal has used up any token it was given, so save its new one even if the
+            // share goes no further.
+            self.remember_screen_source(capture.info().restore_token.clone())
+                .await;
+        }
 
         // Ensure the user is still in the voice channel where they started it.
         let still_same_room = self

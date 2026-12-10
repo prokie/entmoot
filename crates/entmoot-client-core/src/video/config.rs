@@ -26,6 +26,9 @@ pub struct ScreenShareConfig {
     pub prefer_hardware: bool,
     /// Optional OS capture source ID (used on Windows WGC; ignored on Linux XDG Portal).
     pub capture_source_id: Option<String>,
+    /// Show the OS source picker even when the last shared source could be restored without
+    /// it (Linux ScreenCast portal).
+    pub choose_new_source: bool,
     /// Include the OS mouse cursor in captured frames.
     pub include_cursor: bool,
     /// Optional per-app or system audio source ID (`None` = video only, no paired audio track).
@@ -53,6 +56,7 @@ impl ScreenShareConfig {
             chroma_444: false,
             prefer_hardware: true,
             capture_source_id: None,
+            choose_new_source: false,
             include_cursor: true,
             audio_source_id: None,
             audio_bitrate_kbps: 256,

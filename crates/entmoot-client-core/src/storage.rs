@@ -77,6 +77,10 @@ pub struct ClientConfig {
     pub playback_device_id: Option<String>,
     /// Selected OS webcam device ID (`None` = system default camera).
     pub webcam_device_id: Option<String>,
+    /// XDG Desktop Portal restore token for the screen or window last shared on Linux, so the
+    /// next share reuses it without the portal's source picker. The portal hands out a new token
+    /// with every share, and each token works once.
+    pub screen_share_restore_token: Option<String>,
     /// Selected microphone gating mode (`VoiceActivity`, `PushToTalk`, or `OpenMic`).
     pub input_mode: SavedInputMode,
     /// VAD gate open threshold in dBFS (`-65.0..=-10.0`, default `-40.0`).
@@ -105,6 +109,7 @@ impl Default for ClientConfig {
             capture_device_id: None,
             playback_device_id: None,
             webcam_device_id: None,
+            screen_share_restore_token: None,
             input_mode: SavedInputMode::default(),
             vad_threshold_dbfs: -40.0,
             ptt_key: PttKey::default(),

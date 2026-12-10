@@ -298,7 +298,7 @@ impl EntmootApp {
             LocalVideoState::Idle => button(text("Share Screen").size(12))
                 .padding([4, 10])
                 .style(theme::toggle_button(false, false))
-                .on_press(Message::StartScreenShare),
+                .on_press(Message::StartScreenShare { new_source: false }),
             LocalVideoState::Starting => button(text("Starting…").size(12))
                 .padding([4, 10])
                 .style(theme::toggle_button(false, false)),
@@ -308,13 +308,24 @@ impl EntmootApp {
                 .on_press(Message::StopScreenShare),
         };
 
+        // Sharing again reuses the remembered source without the picker, so offer a way back to it.
+        let change_source_button = (self.screen_source_remembered
+            && matches!(conn.screen_share, LocalVideoState::Idle))
+        .then(|| {
+            button(text("Change Source").size(12))
+                .padding([4, 10])
+                .style(theme::toggle_button(false, false))
+                .on_press(Message::StartScreenShare { new_source: true })
+        });
+
         let mut col = Column::new().spacing(8).push(
             row![
                 text("Streams").size(16).color(theme::TEXT_PRIMARY),
                 Space::new().width(Length::Fill),
                 webcam_button,
-                share_button,
             ]
+            .push(change_source_button)
+            .push(share_button)
             .spacing(8)
             .align_y(Alignment::Center),
         );

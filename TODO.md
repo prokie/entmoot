@@ -48,7 +48,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [x] Self-preview of your own share: capture frames downscaled to at most 720p at about 30 fps on a separate worker, converted only while the preview is on screen.
 - [ ] Stream UI polish: monitor/window picker on Windows (the app always shares the first monitor, without audio), app-audio picker (sources without a window title show as `Process <pid>`), quality preset picker and custom bitrate slider, and an include-audio toggle when watching (always on today).
 - [ ] Sync stream audio to video PTS on the viewer.
-- [ ] Save the ScreenCast portal restore token so the source picker isn't shown on every share.
+- [x] Save the ScreenCast portal restore token (`screen_share_restore_token` in `config.toml`), so a share reuses the last shared screen or window without the source picker. Change Source shows the picker again.
 - [x] Handle captured window resizes: the WGC frame pool is recreated, and the publisher reopens the encoder at the new size once it has been stable for 250 ms (viewers' decoders follow).
 - [ ] Publisher congestion control: lower the bitrate when the uplink queue fills instead of only requesting keyframes.
 - [ ] Keep video from delaying voice: a separate media connection on the same UDP port, or SFU egress pacing with priority queues.
