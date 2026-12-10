@@ -17,13 +17,14 @@ use entmoot_proto::wire::{
     AuthError, AuthErrorCode, AuthSuccess, ChannelInfo, ChannelKind, ChannelList, ChatEvent,
     ClientAuth, ClientCapabilities, ClientEnvelope, ClientHello, CreateChannelResponse,
     CreateInviteResponse, DeleteChannelResponse, DeleteMessageResponse, EditMessageResponse,
-    ErrorResponse, JoinVoiceResponse, LeaveVoiceResponse, ListChannelsResponse,
-    ListMessagesResponse, ListUsersResponse, MarkReadResponse, MessageDeleted, Pong,
-    ReactionsUpdated, Role, SendMessageResponse, ServerAuthResponse, ServerChallenge,
-    ServerEnvelope, SetVoiceStateResponse, StartVideoStreamResponse, StopVideoStreamResponse,
-    SubscribeVideoResponse, ToggleReactionResponse, UnsubscribeVideoResponse,
-    UpdateChannelResponse, UserInfo, VideoCodec, VideoStreamKind, VoiceChannelParticipants,
-    VoiceRoomEvent, chat_event, client_envelope, server_auth_response, server_envelope,
+    ErrorResponse, JoinVoiceResponse, LeaveServerResponse, LeaveVoiceResponse,
+    ListChannelsResponse, ListMessagesResponse, ListUsersResponse, MarkReadResponse, MemberLeft,
+    MessageDeleted, Pong, ReactionsUpdated, Role, SendMessageResponse, ServerAuthResponse,
+    ServerChallenge, ServerEnvelope, SetVoiceStateResponse, StartVideoStreamResponse,
+    StopVideoStreamResponse, SubscribeVideoResponse, ToggleReactionResponse,
+    UnsubscribeVideoResponse, UpdateChannelResponse, VideoCodec, VideoStreamKind,
+    VoiceChannelParticipants, VoiceRoomEvent, chat_event, client_envelope, server_auth_response,
+    server_envelope,
 };
 use entmoot_sfu::{
     DatagramSendError, DatagramSink, JoinVoicePeer, SfuError, SfuRegistry, StartVideoStreamParams,
@@ -37,9 +38,13 @@ use crate::attachments::resolve_attachments;
 use crate::blob_transfer::run_blob_streams;
 use crate::blobs::BlobStore;
 use crate::channels::{ChannelDirectory, ChannelError, ChannelUpdate};
-use crate::db::{ChatDbError, Database, UserRow, unix_now_us};
-use crate::presence::OnlineRoster;
+use crate::db::{ChatDbError, Database, LeaveServerError, UserRow, unix_now_us};
+use crate::presence::{MemberUpdate, OnlineRoster};
 use crate::video_relay::{run_video_egress, run_video_ingress};
+
+/// How long a member who left the server has to close their connections before the server
+/// closes them.
+const LEFT_SERVER_CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 /// Shared state passed to every accepted QUIC peer session.
 pub struct ServerState {
@@ -179,6 +184,8 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
     let mut channels_open = true;
     let bridge_state = Arc::clone(&state);
     let bridge_sfu = Arc::clone(&state.sfu);
+    let bridge_conn = conn.clone();
+    let bridge_user_id = user.id.clone();
     let event_outbound_tx = outbound_tx.clone();
     let event_bridge_task = tokio::spawn(async move {
         loop {
@@ -213,14 +220,14 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
                     }
                 }
                 update = presence_rx.recv(), if presence_open => {
-                    let users = match update {
-                        Ok(user) => vec![user],
+                    let updates = match update {
+                        Ok(update) => vec![update],
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             warn!(skipped, "presence subscriber lagged; resending all members");
                             // Subscribe before reading the roster again, as at auth.
                             presence_rx = bridge_state.roster.subscribe();
                             match build_user_list(&bridge_state, None).await {
-                                Ok(users) => users,
+                                Ok(users) => users.into_iter().map(MemberUpdate::Updated).collect(),
                                 Err(e) => {
                                     warn!(error = %e, "failed to list members for presence resync");
                                     Vec::new()
@@ -232,12 +239,38 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
                             Vec::new()
                         }
                     };
-                    for user in users {
+                    for update in updates {
+                        let (payload, we_left) = match update {
+                            MemberUpdate::Updated(user) => {
+                                (server_envelope::Payload::UserUpdated(user), false)
+                            }
+                            MemberUpdate::Left { user_id } => {
+                                let we_left = user_id == bridge_user_id;
+                                let left = MemberLeft { user_id };
+                                (server_envelope::Payload::MemberLeft(left), we_left)
+                            }
+                        };
                         let envelope = ServerEnvelope {
                             reply_to: 0,
-                            payload: Some(server_envelope::Payload::UserUpdated(user)),
+                            payload: Some(payload),
                         };
                         if event_outbound_tx.send(envelope).await.is_err() {
+                            return;
+                        }
+                        if we_left {
+                            // Our user left, here or on another connection, and is no longer a
+                            // member. The client should close the connection when it reads that.
+                            let _ = tokio::time::timeout(
+                                LEFT_SERVER_CLOSE_GRACE,
+                                bridge_conn.closed(),
+                            )
+                            .await;
+                            info!(
+                                connection_id,
+                                user_id = %bridge_user_id,
+                                "closing the connection of a member who left"
+                            );
+                            bridge_conn.close(0u32.into(), b"left server");
                             return;
                         }
                     }
@@ -338,6 +371,11 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
         state: &state,
     };
     let run_result = control_loop(&mut recv, &ctx).await;
+    if matches!(run_result, Ok(SessionEnd::LeftServer)) {
+        // Let the client read the reply and close the connection, or close it ourselves.
+        let _ = tokio::time::timeout(LEFT_SERVER_CLOSE_GRACE, conn.closed()).await;
+        conn.close(0u32.into(), b"left server");
+    }
 
     // Cleanup order: stop media ingress, leave voice/video room, close push channels, mark offline.
     datagram_task.abort();
@@ -353,7 +391,10 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
     state.roster.mark_offline(&user.id).await;
 
     match run_result {
-        Ok(()) => info!(%remote, user_id = %user.id, "client disconnected cleanly"),
+        Ok(SessionEnd::Closed) => info!(%remote, user_id = %user.id, "client disconnected cleanly"),
+        Ok(SessionEnd::LeftServer) => {
+            info!(%remote, user_id = %user.id, "client disconnected after leaving the server");
+        }
         Err(e) => debug!(%remote, user_id = %user.id, error = %e, "control stream ended"),
     }
 }
@@ -363,8 +404,8 @@ struct Authenticated {
     user: UserRow,
     capabilities: Option<ClientCapabilities>,
     voice_channels: VoiceChannelFeed,
-    /// Presence and profile updates after the member list sent in `AuthSuccess`.
-    presence_rx: broadcast::Receiver<UserInfo>,
+    /// Presence, profile and membership updates after the member list sent in `AuthSuccess`.
+    presence_rx: broadcast::Receiver<MemberUpdate>,
     /// Channel list changes after the channels sent in `AuthSuccess`.
     channels_rx: watch::Receiver<Vec<ChannelInfo>>,
 }
@@ -512,7 +553,7 @@ async fn authenticate(
                 send_auth_err(
                     send,
                     AuthErrorCode::AuthErrorInviteRequired,
-                    "new identity requires a valid invite code",
+                    "joining the server requires a valid invite code",
                 )
                 .await?;
                 return Ok(None);
@@ -615,6 +656,14 @@ async fn authenticate(
     }))
 }
 
+/// How a control stream ended, other than by an error.
+enum SessionEnd {
+    /// The client finished the stream or the connection is going away.
+    Closed,
+    /// The client left the server, and the reply saying so is queued.
+    LeftServer,
+}
+
 struct ControlSessionCtx<'a> {
     outbound_tx: &'a mpsc::Sender<ServerEnvelope>,
     voice_ev_tx: &'a mpsc::Sender<VoiceRoomEvent>,
@@ -629,7 +678,7 @@ struct ControlSessionCtx<'a> {
 async fn control_loop(
     recv: &mut quinn::RecvStream,
     ctx: &ControlSessionCtx<'_>,
-) -> Result<(), FramingError> {
+) -> Result<SessionEnd, FramingError> {
     let ControlSessionCtx {
         outbound_tx,
         voice_ev_tx,
@@ -643,11 +692,12 @@ async fn control_loop(
     loop {
         let envelope: ClientEnvelope = match read_proto(recv).await {
             Ok(env) => env,
-            Err(FramingError::UnexpectedEof) => return Ok(()),
+            Err(FramingError::UnexpectedEof) => return Ok(SessionEnd::Closed),
             Err(e) => return Err(e),
         };
 
         let reply_to = envelope.request_id;
+        let mut left_server = false;
         let response_payload = match envelope.payload {
             Some(client_envelope::Payload::Ping(ping)) => server_envelope::Payload::Pong(Pong {
                 client_time_us: ping.client_time_us,
@@ -735,6 +785,28 @@ async fn control_loop(
                             server_envelope::Payload::DeleteChannel(DeleteChannelResponse {})
                         }
                         Err(e) => channel_err_payload(&user.id, e),
+                    }
+                }
+            }
+
+            Some(client_envelope::Payload::LeaveServer(_)) => {
+                match state.db.leave_server(&user.id).await {
+                    Ok(()) => {
+                        info!(user_id = %user.id, connection_id, "member left the server");
+                        state.roster.member_left(&user.id).await;
+                        left_server = true;
+                        server_envelope::Payload::LeaveServer(LeaveServerResponse {})
+                    }
+                    Err(LeaveServerError::LastOwner) => {
+                        warn!(user_id = %user.id, "refused to let the server's last owner leave");
+                        error_payload(
+                            "FORBIDDEN",
+                            "the server's last owner cannot leave; invite another owner first",
+                        )
+                    }
+                    Err(LeaveServerError::Sqlx(e)) => {
+                        warn!(user_id = %user.id, error = %e, "failed to leave the server");
+                        error_payload("INTERNAL", "internal database error")
                     }
                 }
             }
@@ -1069,7 +1141,10 @@ async fn control_loop(
             .await
             .is_err()
         {
-            return Ok(());
+            return Ok(SessionEnd::Closed);
+        }
+        if left_server {
+            return Ok(SessionEnd::LeftServer);
         }
     }
 }

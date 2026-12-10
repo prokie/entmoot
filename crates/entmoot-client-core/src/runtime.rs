@@ -28,7 +28,7 @@ use entmoot_video::{
     start_webcam_capture,
 };
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::attachments::{
     Attachments, DecodedImage, IMAGE_CACHE_MAX_BYTES, UploadId, server_cache_dir, trim_image_cache,
@@ -57,6 +57,9 @@ pub enum ClientCommand {
     },
     /// Disconnect cleanly from the active server (and leave voice if active).
     Disconnect,
+    /// Leave the viewed server: we stop being a member (coming back needs a new invite), and it
+    /// is removed from the saved servers. Answered with [`ClientUpdate::LeftServer`].
+    LeaveServer,
     /// Join or switch to a voice channel and start full-duplex audio.
     JoinVoice {
         /// Target voice channel ID.
@@ -307,6 +310,15 @@ pub enum ClientUpdate {
         /// Optional human-readable disconnect reason.
         reason: Option<String>,
     },
+    /// We left a server, here or on another device, and are disconnected from it: after
+    /// [`Self::Disconnected`] for the viewed server, or [`Self::VoiceLeft`] for one kept for a
+    /// voice call.
+    LeftServer {
+        /// The server's name.
+        server_name: String,
+        /// The saved servers, without that one.
+        saved_servers: Vec<SavedServer>,
+    },
     /// Updated channel list (refreshed, or pushed by the server after any channel change).
     ChannelsUpdated(Vec<ChannelInfo>),
     /// A channel this client asked for was created.
@@ -316,6 +328,11 @@ pub enum ClientUpdate {
     /// One member came online, went offline, joined the server or changed their profile; replaces
     /// (or adds) the member with that ID.
     UserUpdated(UserInfo),
+    /// A member left the server; removes them from the member list.
+    MemberLeft {
+        /// Who left.
+        user_id: String,
+    },
     /// Joined a voice channel and started the full-duplex audio engine.
     VoiceJoined {
         /// Joined voice channel ID.
@@ -489,9 +506,115 @@ struct ActiveConnection {
     pinned_fingerprint: Option<CertFingerprint>,
     /// The server's channels, kept current from its pushes (for voice bitrate caps).
     channels: Vec<ChannelInfo>,
+    /// Who is in each occupied voice channel, kept current from the server's pushes.
+    voice_channels: Vec<VoiceChannelParticipants>,
+    /// Our read markers, kept current as we mark channels read.
+    read_states: Vec<ReadStateInfo>,
     voice: Option<ActiveVoice>,
     /// Uploads, image loads and saves on this connection.
     attachments: Attachments,
+}
+
+impl ActiveConnection {
+    /// Opus bitrate to send voice at in `channel_id`: `preferred_kbps`, lowered to the channel's
+    /// cap.
+    fn voice_bitrate_kbps(&self, channel_id: &str, preferred_kbps: u32) -> u32 {
+        let cap_kbps = self
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .map_or(0, |c| c.bitrate_cap_kbps);
+        capped_voice_bitrate_kbps(preferred_kbps, cap_kbps)
+    }
+
+    /// Notes who is in a voice channel now.
+    fn track_voice_channel(&mut self, occupants: &VoiceChannelParticipants) {
+        self.voice_channels
+            .retain(|c| c.channel_id != occupants.channel_id);
+        if !occupants.participants.is_empty() {
+            self.voice_channels.push(occupants.clone());
+        }
+    }
+
+    /// Notes that we read `channel_id` up to `last_read_message_id`.
+    fn track_read(&mut self, channel_id: String, last_read_message_id: String) {
+        match self
+            .read_states
+            .iter_mut()
+            .find(|r| r.channel_id == channel_id)
+        {
+            Some(state) => state.last_read_message_id = last_read_message_id,
+            None => self.read_states.push(ReadStateInfo {
+                channel_id,
+                last_read_message_id,
+            }),
+        }
+    }
+}
+
+/// The connections the actor holds.
+#[derive(Default)]
+struct Servers {
+    /// The server the UI shows.
+    viewed: Option<ActiveConnection>,
+    /// The server of a voice call that continues while the UI shows another server. It is
+    /// closed once that call ends.
+    background: Option<ActiveConnection>,
+}
+
+/// One of the [`Servers`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Viewed,
+    Background,
+}
+
+impl Servers {
+    fn take(&mut self, slot: Slot) -> Option<ActiveConnection> {
+        match slot {
+            Slot::Viewed => self.viewed.take(),
+            Slot::Background => self.background.take(),
+        }
+    }
+
+    fn get_mut(&mut self, slot: Slot) -> Option<&mut ActiveConnection> {
+        match slot {
+            Slot::Viewed => self.viewed.as_mut(),
+            Slot::Background => self.background.as_mut(),
+        }
+    }
+
+    /// The connection we are in voice on.
+    fn voice_server(&self) -> Option<&ActiveConnection> {
+        self.background
+            .iter()
+            .chain(&self.viewed)
+            .find(|c| c.voice.is_some())
+    }
+
+    /// The connection we are in voice on.
+    fn voice_server_mut(&mut self) -> Option<&mut ActiveConnection> {
+        self.background
+            .iter_mut()
+            .chain(&mut self.viewed)
+            .find(|c| c.voice.is_some())
+    }
+
+    fn voice(&self) -> Option<&ActiveVoice> {
+        self.voice_server().and_then(|c| c.voice.as_ref())
+    }
+
+    fn voice_mut(&mut self) -> Option<&mut ActiveVoice> {
+        self.voice_server_mut().and_then(|c| c.voice.as_mut())
+    }
+}
+
+/// The next event from `conn`; never, without a connection.
+async fn next_server_event(conn: Option<&mut ActiveConnection>) -> Option<ServerEvent> {
+    match conn {
+        Some(conn) => conn.session.next_event().await,
+        None => std::future::pending().await,
+    }
 }
 
 struct ActiveVoice {
@@ -740,7 +863,7 @@ pub async fn run_client_actor(
         store,
         identity,
         config,
-        active: None,
+        servers: Servers::default(),
         mic_test: None,
         ptt_listener: None,
         ptt_event_tx,
@@ -774,8 +897,8 @@ pub async fn run_client_actor(
     telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        let needs_ticks =
-            actor.active.as_ref().is_some_and(|c| c.voice.is_some()) || actor.mic_test.is_some();
+        actor.close_idle_background().await;
+        let needs_ticks = actor.servers.voice().is_some() || actor.mic_test.is_some();
 
         tokio::select! {
             maybe_cmd = cmd_rx.recv() => {
@@ -791,7 +914,7 @@ pub async fn run_client_actor(
             }
             maybe_pli_track = video_pli_rx.recv() => {
                 if let Some(track_id) = maybe_pli_track
-                    && let Some(conn) = actor.active.as_mut()
+                    && let Some(conn) = actor.servers.voice_server_mut()
                     && conn
                         .voice
                         .as_ref()
@@ -806,51 +929,14 @@ pub async fn run_client_actor(
                     actor.finish_start_stream(done).await;
                 }
             }
-            maybe_event = async {
-                match actor.active.as_mut() {
-                    Some(conn) => conn.session.next_event().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                match maybe_event {
-                    Some(ServerEvent::VoiceRoom(ev)) => {
-                        actor.handle_voice_room_event(ev).await;
-                    }
-                    Some(ServerEvent::Chat(ev)) => {
-                        actor.update_tx.emit(ClientUpdate::ChatEvent(ev)).await;
-                    }
-                    Some(ServerEvent::VoiceChannelParticipants(ev)) => {
-                        actor
-                            .update_tx
-                            .emit(ClientUpdate::VoiceChannelParticipantsUpdated(ev))
-                            .await;
-                    }
-                    Some(ServerEvent::UserUpdated(user)) => {
-                        debug!(user_id = %user.id, online = user.online, "member presence updated");
-                        actor.update_tx.emit(ClientUpdate::UserUpdated(user)).await;
-                    }
-                    Some(ServerEvent::ChannelsUpdated(channels)) => {
-                        actor.apply_channels_updated(channels).await;
-                    }
-                    None => {
-                        warn!("server control stream closed unexpectedly");
-                        if let Some(conn) = actor.active.take() {
-                            if let Some(voice) = conn.voice {
-                                voice.shutdown();
-                            }
-                            conn.session.close().await;
-                        }
-                        actor
-                            .update_tx
-                            .emit(ClientUpdate::Disconnected {
-                                reason: Some("Connection to server closed".into()),
-                            })
-                            .await;
-                    }
-                }
+            maybe_event = next_server_event(actor.servers.viewed.as_mut()) => {
+                actor.handle_server_event(Slot::Viewed, maybe_event).await;
+            }
+            maybe_event = next_server_event(actor.servers.background.as_mut()) => {
+                actor.handle_server_event(Slot::Background, maybe_event).await;
             }
             _ = telemetry_tick.tick(), if needs_ticks => {
-                if let Some(conn) = actor.active.as_ref()
+                if let Some(conn) = actor.servers.voice_server()
                     && let Some(voice) = conn.voice.as_ref()
                 {
                     let mut snap = voice.engine.control().telemetry_snapshot();
@@ -897,7 +983,10 @@ pub async fn run_client_actor(
     if let Some(test) = actor.mic_test.take() {
         test.stop();
     }
-    if let Some(conn) = actor.active.take() {
+    for conn in [actor.servers.viewed.take(), actor.servers.background.take()]
+        .into_iter()
+        .flatten()
+    {
         if let Some(voice) = conn.voice {
             voice.shutdown();
         }
@@ -929,7 +1018,7 @@ struct ActorState {
     store: ClientProfileStore,
     identity: ClientIdentity,
     config: ClientConfig,
-    active: Option<ActiveConnection>,
+    servers: Servers,
     mic_test: Option<LocalMicTest>,
     ptt_listener: Option<GlobalPttListener>,
     ptt_event_tx: mpsc::Sender<bool>,
@@ -958,30 +1047,17 @@ impl ActorState {
         }
     }
 
-    /// Opus bitrate to send voice at in `channel_id`: the preferred bitrate, lowered to the
-    /// channel's cap.
-    fn voice_bitrate_kbps(&self, channel_id: &str) -> u32 {
-        let cap_kbps = self
-            .active
-            .as_ref()
-            .and_then(|conn| conn.channels.iter().find(|c| c.id == channel_id))
-            .map_or(0, |c| c.bitrate_cap_kbps);
-        capped_voice_bitrate_kbps(self.config.audio_bitrate_kbps, cap_kbps)
-    }
-
     /// Moves the voice engine to the bitrate for the current preference and channel cap, and
     /// tells the UI if it changed.
     async fn sync_voice_bitrate(&mut self) {
-        let Some(channel_id) = self
-            .active
-            .as_ref()
-            .and_then(|c| c.voice.as_ref())
-            .map(|v| v.channel_id.clone())
-        else {
+        let Some(conn) = self.servers.voice_server_mut() else {
             return;
         };
-        let kbps = self.voice_bitrate_kbps(&channel_id);
-        let Some(voice) = self.active.as_mut().and_then(|c| c.voice.as_mut()) else {
+        let Some(channel_id) = conn.voice.as_ref().map(|v| v.channel_id.clone()) else {
+            return;
+        };
+        let kbps = conn.voice_bitrate_kbps(&channel_id, self.config.audio_bitrate_kbps);
+        let Some(voice) = conn.voice.as_mut() else {
             return;
         };
         if voice.bitrate_kbps == kbps {
@@ -1076,7 +1152,7 @@ impl ActorState {
     }
 
     async fn apply_ptt_pressed(&self, pressed: bool) {
-        if let Some(voice) = self.active.as_ref().and_then(|c| c.voice.as_ref()) {
+        if let Some(voice) = self.servers.voice() {
             voice.engine.control().set_ptt_pressed(pressed);
         }
         if let Some(test) = self.mic_test.as_ref() {
@@ -1088,7 +1164,7 @@ impl ActorState {
 
     fn sync_input_mode_live(&self) {
         let mode: InputMode = self.config.effective_input_mode();
-        if let Some(voice) = self.active.as_ref().and_then(|c| c.voice.as_ref()) {
+        if let Some(voice) = self.servers.voice() {
             voice.engine.control().set_input_mode(mode);
         }
         if let Some(test) = self.mic_test.as_ref() {
@@ -1111,13 +1187,9 @@ impl ActorState {
     async fn restart_active_audio_streams(&mut self) {
         // Restart active voice engine if currently in a voice channel, preserving any active
         // screen share and watched video streams uninterrupted.
-        let bitrate_kbps = self
-            .active
-            .as_ref()
-            .and_then(|c| c.voice.as_ref())
-            .map_or(0, |v| v.bitrate_kbps);
+        let bitrate_kbps = self.servers.voice().map_or(0, |v| v.bitrate_kbps);
         let voice_cfg = self.build_voice_config(bitrate_kbps);
-        if let Some(conn) = self.active.as_mut()
+        if let Some(conn) = self.servers.voice_server_mut()
             && let Some(prev_voice) = conn.voice.take()
         {
             let channel_id = prev_voice.channel_id;
@@ -1189,7 +1261,7 @@ impl ActorState {
     }
 
     async fn start_mic_test(&mut self) {
-        if self.active.as_ref().is_some_and(|c| c.voice.is_some()) {
+        if self.servers.voice().is_some() {
             self.update_tx
                 .emit(ClientUpdate::Error(
                     "Leave the active voice channel before running Mic Test".into(),
@@ -1229,11 +1301,16 @@ impl ActorState {
     async fn handle_command(&mut self, cmd: ClientCommand) {
         match cmd {
             ClientCommand::Connect { uri, display_name } => {
-                if let Some(prev) = self.active.take() {
-                    if let Some(voice) = prev.voice {
-                        voice.shutdown();
-                    }
-                    prev.session.close().await;
+                let is_target =
+                    |conn: &ActiveConnection| conn.host == uri.host && conn.port == uri.port;
+                if self.servers.background.as_ref().is_some_and(is_target) {
+                    self.view_background().await;
+                    return;
+                }
+                // Reconnecting closes the viewed server first. Another viewed server stays
+                // connected until this one is, and is then set aside.
+                if let Some(prev) = self.servers.viewed.take_if(|c| is_target(c)) {
+                    self.close_connection(prev).await;
                 }
 
                 let target = uri.socket_host_port();
@@ -1283,15 +1360,20 @@ impl ActorState {
                             ),
                             self.update_tx.clone(),
                         );
-                        self.active = Some(ActiveConnection {
+                        let conn = ActiveConnection {
                             session,
                             host: host.clone(),
                             port,
                             pinned_fingerprint,
                             channels: channels.clone(),
+                            voice_channels: voice_channels.clone(),
+                            read_states: read_states.clone(),
                             voice: None,
                             attachments,
-                        });
+                        };
+                        if let Some(prev) = self.servers.viewed.replace(conn) {
+                            self.set_aside(prev).await;
+                        }
 
                         self.update_tx
                             .emit(ClientUpdate::Connected {
@@ -1318,23 +1400,47 @@ impl ActorState {
             }
 
             ClientCommand::Disconnect => {
-                if let Some(conn) = self.active.take() {
-                    if let Some(voice) = conn.voice {
-                        voice.shutdown();
-                    }
-                    conn.session.close().await;
+                if let Some(conn) = self.servers.viewed.take() {
+                    self.close_connection(conn).await;
                 }
                 self.update_tx
                     .emit(ClientUpdate::Disconnected { reason: None })
                     .await;
+                self.view_background().await;
+            }
+
+            ClientCommand::LeaveServer => {
+                let Some(conn) = self.servers.viewed.as_mut() else {
+                    return;
+                };
+                if let Err(e) = conn.session.leave_server().await {
+                    self.update_tx
+                        .emit(ClientUpdate::Error(format!("Leave server failed: {e}")))
+                        .await;
+                    return;
+                }
+                if let Some(conn) = self.servers.viewed.take() {
+                    self.finish_leaving(conn, Slot::Viewed).await;
+                }
             }
 
             ClientCommand::JoinVoice { channel_id } => {
                 self.stop_mic_test().await;
-                let bitrate_kbps = self.voice_bitrate_kbps(&channel_id);
+                let Some(bitrate_kbps) = self.servers.viewed.as_ref().map(|conn| {
+                    conn.voice_bitrate_kbps(&channel_id, self.config.audio_bitrate_kbps)
+                }) else {
+                    return;
+                };
                 let voice_cfg = self.build_voice_config(bitrate_kbps);
-
-                let Some(conn) = self.active.as_mut() else {
+                // One call at a time: a call on another server ends first.
+                if let Some(conn) = self.servers.background.take() {
+                    info!(
+                        server = conn.session.server_name(),
+                        "leaving voice on the background server to join another"
+                    );
+                    self.close_connection(conn).await;
+                }
+                let Some(conn) = self.servers.viewed.as_mut() else {
                     return;
                 };
                 if let Some(prev_voice) = conn.voice.take() {
@@ -1405,7 +1511,7 @@ impl ActorState {
             }
 
             ClientCommand::LeaveVoice => {
-                if let Some(conn) = self.active.as_mut() {
+                if let Some(conn) = self.servers.voice_server_mut() {
                     if let Some(voice) = conn.voice.take() {
                         voice.shutdown();
                     }
@@ -1416,7 +1522,7 @@ impl ActorState {
 
             ClientCommand::SetSelfMuted(muted) => {
                 self.self_muted = muted;
-                if let Some(conn) = self.active.as_mut()
+                if let Some(conn) = self.servers.voice_server_mut()
                     && let Some(voice) = conn.voice.as_mut()
                 {
                     voice.engine.control().set_self_muted(self.self_muted);
@@ -1447,7 +1553,7 @@ impl ActorState {
                 if self.self_deafened {
                     self.self_muted = true;
                 }
-                if let Some(conn) = self.active.as_mut()
+                if let Some(conn) = self.servers.voice_server_mut()
                     && let Some(voice) = conn.voice.as_mut()
                 {
                     let ctl = voice.engine.control();
@@ -1513,7 +1619,7 @@ impl ActorState {
             ClientCommand::SetDspConfig(dsp_cfg) => {
                 self.config.dsp = dsp_cfg;
                 let _ = self.store.save_config(&self.config);
-                if let Some(voice) = self.active.as_ref().and_then(|c| c.voice.as_ref()) {
+                if let Some(voice) = self.servers.voice() {
                     voice.engine.control().set_dsp_config(dsp_cfg);
                 }
                 if let Some(test) = self.mic_test.as_ref() {
@@ -1546,14 +1652,14 @@ impl ActorState {
             }
 
             ClientCommand::SetTrackVolume { track_id, volume } => {
-                if let Some(voice) = self.active.as_mut().and_then(|c| c.voice.as_mut()) {
+                if let Some(voice) = self.servers.voice_mut() {
                     voice.track_volumes.insert(track_id, volume);
                     voice.engine.control().set_track_volume(track_id, volume);
                 }
             }
 
             ClientCommand::SetTrackMuted { track_id, muted } => {
-                if let Some(voice) = self.active.as_mut().and_then(|c| c.voice.as_mut()) {
+                if let Some(voice) = self.servers.voice_mut() {
                     voice.track_mutes.insert(track_id, muted);
                     voice.engine.control().set_track_muted(track_id, muted);
                 }
@@ -1564,7 +1670,7 @@ impl ActorState {
                 max_uses,
                 expires_in_secs,
             } => {
-                let Some(conn) = self.active.as_mut() else {
+                let Some(conn) = self.servers.viewed.as_mut() else {
                     return;
                 };
                 match conn
@@ -1598,7 +1704,7 @@ impl ActorState {
                 kind,
                 bitrate_cap_kbps,
             } => {
-                let Some(conn) = self.active.as_mut() else {
+                let Some(conn) = self.servers.viewed.as_mut() else {
                     return;
                 };
                 // The server pushes the new channel list to everyone, us included.
@@ -1624,7 +1730,7 @@ impl ActorState {
                 channel_id,
                 changes,
             } => {
-                let Some(conn) = self.active.as_mut() else {
+                let Some(conn) = self.servers.viewed.as_mut() else {
                     return;
                 };
                 if let Err(e) = conn.session.update_channel(channel_id, changes).await {
@@ -1635,7 +1741,7 @@ impl ActorState {
             }
 
             ClientCommand::DeleteChannel { channel_id } => {
-                let Some(conn) = self.active.as_mut() else {
+                let Some(conn) = self.servers.viewed.as_mut() else {
                     return;
                 };
                 if let Err(e) = conn.session.delete_channel(channel_id).await {
@@ -1646,13 +1752,13 @@ impl ActorState {
             }
 
             ClientCommand::RefreshState => {
-                let Some(conn) = self.active.as_mut() else {
+                let Some(conn) = self.servers.viewed.as_mut() else {
                     return;
                 };
                 let channels = conn.session.list_channels().await;
                 let users = conn.session.list_users().await;
                 if let Ok(channels) = channels {
-                    self.apply_channels_updated(channels).await;
+                    self.apply_channels_updated(Slot::Viewed, channels).await;
                 }
                 if let Ok(users) = users {
                     self.update_tx.emit(ClientUpdate::UsersUpdated(users)).await;
@@ -1664,7 +1770,7 @@ impl ActorState {
                 before_message_id,
                 limit,
             } => {
-                let Some(conn) = self.active.as_mut() else {
+                let Some(conn) = self.servers.viewed.as_mut() else {
                     return;
                 };
                 match conn
@@ -1696,7 +1802,7 @@ impl ActorState {
                 reply_to_id,
                 attachments,
             } => {
-                let Some(conn) = self.active.as_mut() else {
+                let Some(conn) = self.servers.viewed.as_mut() else {
                     return;
                 };
                 if let Err(e) = conn
@@ -1711,25 +1817,25 @@ impl ActorState {
             }
 
             ClientCommand::AttachFiles { channel_id, paths } => {
-                if let Some(conn) = self.active.as_mut() {
+                if let Some(conn) = self.servers.viewed.as_mut() {
                     conn.attachments.upload_files(&channel_id, paths);
                 }
             }
 
             ClientCommand::AttachClipboardImage { channel_id } => {
-                if let Some(conn) = self.active.as_mut() {
+                if let Some(conn) = self.servers.viewed.as_mut() {
                     conn.attachments.upload_clipboard_image(&channel_id);
                 }
             }
 
             ClientCommand::CancelUpload { upload_id } => {
-                if let Some(conn) = self.active.as_mut() {
+                if let Some(conn) = self.servers.viewed.as_mut() {
                     conn.attachments.cancel_upload(upload_id);
                 }
             }
 
             ClientCommand::LoadImage { hash } => {
-                if let Some(conn) = self.active.as_mut() {
+                if let Some(conn) = self.servers.viewed.as_mut() {
                     conn.attachments.load_image(hash);
                 }
             }
@@ -1739,7 +1845,7 @@ impl ActorState {
                 hash,
                 dest,
             } => {
-                if let Some(conn) = self.active.as_mut() {
+                if let Some(conn) = self.servers.viewed.as_mut() {
                     conn.attachments.save(attachment_id, hash, dest);
                 }
             }
@@ -1748,7 +1854,7 @@ impl ActorState {
                 message_id,
                 content,
             } => {
-                let Some(conn) = self.active.as_mut() else {
+                let Some(conn) = self.servers.viewed.as_mut() else {
                     return;
                 };
                 if let Err(e) = conn.session.edit_message(message_id, content).await {
@@ -1759,7 +1865,7 @@ impl ActorState {
             }
 
             ClientCommand::DeleteMessage { message_id } => {
-                let Some(conn) = self.active.as_mut() else {
+                let Some(conn) = self.servers.viewed.as_mut() else {
                     return;
                 };
                 if let Err(e) = conn.session.delete_message(message_id).await {
@@ -1770,7 +1876,7 @@ impl ActorState {
             }
 
             ClientCommand::ToggleReaction { message_id, emoji } => {
-                let Some(conn) = self.active.as_mut() else {
+                let Some(conn) = self.servers.viewed.as_mut() else {
                     return;
                 };
                 if let Err(e) = conn.session.toggle_reaction(message_id, emoji).await {
@@ -1784,15 +1890,16 @@ impl ActorState {
                 channel_id,
                 last_read_message_id,
             } => {
-                let Some(conn) = self.active.as_mut() else {
+                let Some(conn) = self.servers.viewed.as_mut() else {
                     return;
                 };
-                if let Err(e) = conn
+                match conn
                     .session
-                    .mark_read(channel_id, last_read_message_id)
+                    .mark_read(channel_id.clone(), last_read_message_id.clone())
                     .await
                 {
-                    warn!(error = %e, "failed to update channel read state");
+                    Ok(()) => conn.track_read(channel_id, last_read_message_id),
+                    Err(e) => warn!(error = %e, "failed to update channel read state"),
                 }
             }
 
@@ -1816,7 +1923,7 @@ impl ActorState {
             }
 
             ClientCommand::SetScreenShareBitrateKbps(kbps) => {
-                if let Some(voice) = self.active.as_ref().and_then(|c| c.voice.as_ref())
+                if let Some(voice) = self.servers.voice()
                     && let Some((_, publisher)) = voice.screen_publisher.as_ref()
                 {
                     publisher.control().set_bitrate_kbps(kbps);
@@ -1835,9 +1942,8 @@ impl ActorState {
                 self.config.webcam_device_id = device_id.clone();
                 let _ = self.store.save_config(&self.config);
                 let webcam_is_live = self
-                    .active
-                    .as_ref()
-                    .and_then(|c| c.voice.as_ref())
+                    .servers
+                    .voice()
                     .is_some_and(|v| v.webcam_publisher.is_some());
                 if webcam_is_live && !self.pending_webcam {
                     let mut cfg = self.active_webcam_config.clone();
@@ -1851,7 +1957,7 @@ impl ActorState {
                 track_id,
                 include_audio,
             } => {
-                let Some(conn) = self.active.as_mut() else {
+                let Some(conn) = self.servers.voice_server_mut() else {
                     return;
                 };
                 let Some(voice) = conn.voice.as_mut() else {
@@ -1900,7 +2006,7 @@ impl ActorState {
             }
 
             ClientCommand::StopWatchingVideoStream { track_id } => {
-                let Some(conn) = self.active.as_mut() else {
+                let Some(conn) = self.servers.voice_server_mut() else {
                     return;
                 };
                 let Some(voice) = conn.voice.as_mut() else {
@@ -1921,7 +2027,7 @@ impl ActorState {
             ClientCommand::SetStreamDucking { enabled, gain } => {
                 self.stream_ducking_enabled = enabled;
                 self.stream_ducking_gain = gain.clamp(0.05, 1.0);
-                if let Some(voice) = self.active.as_ref().and_then(|c| c.voice.as_ref()) {
+                if let Some(voice) = self.servers.voice() {
                     voice
                         .engine
                         .control()
@@ -1933,7 +2039,7 @@ impl ActorState {
 
     /// Stops our local `stream` if it is live, and tells the SFU and the UI.
     async fn stop_local_stream(&mut self, stream: LocalStream) {
-        let Some(conn) = self.active.as_mut() else {
+        let Some(conn) = self.servers.voice_server_mut() else {
             return;
         };
         let Some(voice) = conn.voice.as_mut() else {
@@ -1980,12 +2086,7 @@ impl ActorState {
         capture: impl Future<Output = Result<VideoCaptureStream, CaptureError>> + Send + 'static,
     ) -> bool {
         let stream = settings.stream;
-        let Some(origin_channel_id) = self
-            .active
-            .as_ref()
-            .and_then(|c| c.voice.as_ref())
-            .map(|v| v.channel_id.clone())
-        else {
+        let Some(origin_channel_id) = self.servers.voice().map(|v| v.channel_id.clone()) else {
             self.update_tx
                 .emit(ClientUpdate::Error(format!(
                     "Join a voice channel before starting your {}",
@@ -2062,9 +2163,8 @@ impl ActorState {
 
         // Ensure the user is still in the voice channel where they started it.
         let still_same_room = self
-            .active
-            .as_ref()
-            .and_then(|c| c.voice.as_ref())
+            .servers
+            .voice()
             .is_some_and(|v| v.channel_id == origin_channel_id);
         if !still_same_room {
             capture.stop();
@@ -2085,8 +2185,8 @@ impl ActorState {
             Some(codec) => codec,
             None => {
                 let (participants, self_user_id) = self
-                    .active
-                    .as_ref()
+                    .servers
+                    .voice_server()
                     .and_then(|conn| {
                         conn.voice.as_ref().map(|v| {
                             (
@@ -2173,7 +2273,7 @@ impl ActorState {
         let backend_label = encoder.backend_label();
         let wire_codec = proto_codec_from_video(encoder.codec());
 
-        let Some(conn) = self.active.as_mut() else {
+        let Some(conn) = self.servers.voice_server_mut() else {
             capture.stop();
             return;
         };
@@ -2273,12 +2373,191 @@ impl ActorState {
         }
     }
 
-    /// Applies a new channel list, leaving voice first if our voice channel is no longer in it
-    /// (the server removes everyone from a deleted channel's room).
-    async fn apply_channels_updated(&mut self, channels: Vec<ChannelInfo>) {
-        let Some(conn) = self.active.as_mut() else {
+    /// Handles `event` from the server in `slot`; `None` means its connection closed.
+    async fn handle_server_event(&mut self, slot: Slot, event: Option<ServerEvent>) {
+        let viewed = slot == Slot::Viewed;
+        match event {
+            Some(ServerEvent::VoiceRoom(ev)) => {
+                self.handle_voice_room_event(slot, ev).await;
+            }
+            Some(ServerEvent::ChannelsUpdated(channels)) => {
+                self.apply_channels_updated(slot, channels).await;
+            }
+            Some(ServerEvent::VoiceChannelParticipants(ev)) => {
+                if let Some(conn) = self.servers.get_mut(slot) {
+                    conn.track_voice_channel(&ev);
+                }
+                if viewed {
+                    self.update_tx
+                        .emit(ClientUpdate::VoiceChannelParticipantsUpdated(ev))
+                        .await;
+                }
+            }
+            // The UI shows only the viewed server's chat and members, and reloads them when it
+            // comes back to the background server.
+            Some(ServerEvent::Chat(ev)) => {
+                if viewed {
+                    self.update_tx.emit(ClientUpdate::ChatEvent(ev)).await;
+                }
+            }
+            Some(ServerEvent::UserUpdated(user)) => {
+                if viewed {
+                    debug!(user_id = %user.id, online = user.online, "member presence updated");
+                    self.update_tx.emit(ClientUpdate::UserUpdated(user)).await;
+                }
+            }
+            Some(ServerEvent::MemberLeft { user_id }) => {
+                let we_left = self
+                    .servers
+                    .get_mut(slot)
+                    .is_some_and(|conn| conn.session.self_user().id == user_id);
+                if we_left {
+                    // On another device; the server closes this connection soon.
+                    if let Some(conn) = self.servers.take(slot) {
+                        self.finish_leaving(conn, slot).await;
+                    }
+                } else if viewed {
+                    debug!(%user_id, "member left the server");
+                    self.update_tx
+                        .emit(ClientUpdate::MemberLeft { user_id })
+                        .await;
+                }
+            }
+            None => {
+                let Some(conn) = self.servers.take(slot) else {
+                    return;
+                };
+                let server_name = conn.session.server_name().to_string();
+                warn!(server = %server_name, ?slot, "server control stream closed unexpectedly");
+                self.close_connection(conn).await;
+                if viewed {
+                    self.update_tx
+                        .emit(ClientUpdate::Disconnected {
+                            reason: Some("Connection to server closed".into()),
+                        })
+                        .await;
+                    self.view_background().await;
+                } else {
+                    self.update_tx
+                        .emit(ClientUpdate::Error(format!(
+                            "Connection to {server_name} closed"
+                        )))
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Closes `conn`, the server in `slot`, which we left, and removes it from the saved servers.
+    async fn finish_leaving(&mut self, conn: ActiveConnection, slot: Slot) {
+        let server_name = conn.session.server_name().to_string();
+        info!(server = %server_name, ?slot, "left the server");
+        if self.config.remove_server(&conn.host, conn.port)
+            && let Err(e) = self.store.save_config(&self.config)
+        {
+            warn!(error = %e, "failed to persist client config");
+        }
+        self.close_connection(conn).await;
+        if slot == Slot::Viewed {
+            self.update_tx
+                .emit(ClientUpdate::Disconnected { reason: None })
+                .await;
+        }
+        self.update_tx
+            .emit(ClientUpdate::LeftServer {
+                server_name,
+                saved_servers: self.config.servers.clone(),
+            })
+            .await;
+        if slot == Slot::Viewed {
+            self.view_background().await;
+        }
+    }
+
+    /// Closes `conn`, ending our voice call on it, if any.
+    async fn close_connection(&self, conn: ActiveConnection) {
+        if let Some(voice) = conn.voice {
+            voice.shutdown();
+            self.update_tx.emit(ClientUpdate::VoiceLeft).await;
+        }
+        conn.session.close().await;
+    }
+
+    /// Keeps `prev`, a server the UI no longer shows, connected while we are in voice on it,
+    /// and closes it otherwise.
+    async fn set_aside(&mut self, mut prev: ActiveConnection) {
+        if prev.voice.is_none() {
+            prev.session.close().await;
+            return;
+        }
+        info!(
+            server = prev.session.server_name(),
+            "keeping the voice call's server connected in the background"
+        );
+        // As when leaving a server: its uploads, image loads and saves stop.
+        prev.attachments.stop_all();
+        if let Some(older) = self.servers.background.replace(prev) {
+            error!("voice calls on two servers; ending the older one");
+            self.close_connection(older).await;
+        }
+    }
+
+    /// Closes the background server once its voice call has ended.
+    async fn close_idle_background(&mut self) {
+        if let Some(conn) = self.servers.background.take_if(|c| c.voice.is_none()) {
+            info!(
+                server = conn.session.server_name(),
+                "voice call ended; disconnecting from its server in the background"
+            );
+            conn.session.close().await;
+        }
+    }
+
+    /// Shows the background server again, closing the viewed one.
+    async fn view_background(&mut self) {
+        let Some(mut conn) = self.servers.background.take() else {
             return;
         };
+        if let Some(prev) = self.servers.viewed.take() {
+            self.close_connection(prev).await;
+        }
+        info!(
+            server = conn.session.server_name(),
+            "showing the voice call's server again"
+        );
+        // Presence changes were not followed in the background.
+        let users = match conn.session.list_users().await {
+            Ok(users) => users,
+            Err(e) => {
+                warn!(error = %e, "failed to refresh the members of the voice call's server");
+                conn.session.initial_users().to_vec()
+            }
+        };
+        self.update_tx
+            .emit(ClientUpdate::Connected {
+                server_name: conn.session.server_name().to_string(),
+                host: conn.host.clone(),
+                port: conn.port,
+                server_fingerprint: conn.session.server_fingerprint(),
+                self_user: conn.session.self_user().clone(),
+                channels: conn.channels.clone(),
+                users,
+                read_states: conn.read_states.clone(),
+                voice_channels: conn.voice_channels.clone(),
+                saved_servers: self.config.servers.clone(),
+            })
+            .await;
+        self.servers.viewed = Some(conn);
+    }
+
+    /// Applies a new channel list for the server in `slot`, leaving voice first if our voice
+    /// channel is no longer in it (the server removes everyone from a deleted channel's room).
+    async fn apply_channels_updated(&mut self, slot: Slot, channels: Vec<ChannelInfo>) {
+        let Some(conn) = self.servers.get_mut(slot) else {
+            return;
+        };
+        conn.voice_channels
+            .retain(|v| channels.iter().any(|c| c.id == v.channel_id));
         conn.channels = channels.clone();
         if let Some(channel_id) = conn.voice.as_ref().map(|v| v.channel_id.clone())
             && !channels.iter().any(|c| c.id == channel_id)
@@ -2295,13 +2574,19 @@ impl ActorState {
         }
         // Our voice channel's cap may have changed.
         self.sync_voice_bitrate().await;
-        self.update_tx
-            .emit(ClientUpdate::ChannelsUpdated(channels))
-            .await;
+        if slot == Slot::Viewed {
+            self.update_tx
+                .emit(ClientUpdate::ChannelsUpdated(channels))
+                .await;
+        }
     }
 
-    async fn handle_voice_room_event(&mut self, ev: entmoot_proto::wire::VoiceRoomEvent) {
-        let Some(conn) = self.active.as_mut() else {
+    async fn handle_voice_room_event(
+        &mut self,
+        slot: Slot,
+        ev: entmoot_proto::wire::VoiceRoomEvent,
+    ) {
+        let Some(conn) = self.servers.get_mut(slot) else {
             return;
         };
         let Some(voice) = conn.voice.as_mut() else {

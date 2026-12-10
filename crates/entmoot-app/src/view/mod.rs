@@ -17,7 +17,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Length, window};
 
 use crate::channel_dialog::ChannelDialogMsg;
-use crate::{ActiveStage, EntmootApp, Message, theme};
+use crate::{ActiveStage, ConnectedServerState, EntmootApp, Message, theme};
 
 /// Shows `dialog` centered over `base`, which is dimmed and sends `on_close` when clicked.
 fn modal<'a>(
@@ -56,6 +56,11 @@ impl EntmootApp {
                 self.view_channel_dialog(conn, dialog),
                 Message::ChannelDialog(ChannelDialogMsg::Close),
             ),
+            Some(conn) if conn.confirm_leave => modal(
+                shell,
+                Self::view_leave_server_dialog(conn),
+                Message::ShowLeaveServer(false),
+            ),
             Some(conn) if let Some(attachment) = &conn.image_viewer => modal(
                 shell,
                 self.view_image_viewer(conn, attachment),
@@ -63,6 +68,51 @@ impl EntmootApp {
             ),
             _ => shell,
         }
+    }
+
+    /// Asks to confirm that we leave `conn`'s server, or says why we may not.
+    fn view_leave_server_dialog(conn: &ConnectedServerState) -> Element<'_, Message> {
+        let mut leave = button(text("Leave Server").size(13))
+            .padding([7, 16])
+            .style(theme::toggle_button(true, false));
+        let mut body = column![
+            text(format!("Leave {}?", conn.server_name))
+                .size(20)
+                .color(theme::TEXT_PRIMARY),
+            text(
+                "You will no longer be a member, and it is removed from your servers. Your \
+                 messages stay. To come back, you need a new invite."
+            )
+            .size(13)
+            .color(theme::TEXT_MUTED),
+        ]
+        .spacing(10);
+        if conn.is_last_owner() {
+            body = body.push(
+                text("You are this server's only owner. Invite another owner before you leave.")
+                    .size(13)
+                    .color(theme::DANGER_RED),
+            );
+        } else {
+            leave = leave.on_press(Message::ConfirmLeaveServer);
+        }
+        body = body.push(Space::new().height(4)).push(
+            row![
+                Space::new().width(Length::Fill),
+                button(text("Cancel").size(13))
+                    .padding([7, 16])
+                    .style(theme::toggle_button(false, false))
+                    .on_press(Message::ShowLeaveServer(false)),
+                leave,
+            ]
+            .spacing(8),
+        );
+        container(body)
+            .padding(22)
+            .width(Length::Fill)
+            .max_width(420)
+            .style(theme::card_style)
+            .into()
     }
 
     /// A section heading in the channel list, with a button creating a channel of `kind` for
@@ -180,9 +230,17 @@ impl EntmootApp {
         if let Some(conn) = &self.connected {
             let mut header_col = column![
                 text(&conn.server_name).size(19).color(theme::TEXT_PRIMARY),
-                text(format!("{}:{}", conn.host, conn.port))
-                    .size(11)
-                    .color(theme::TEXT_MUTED),
+                row![
+                    text(format!("{}:{}", conn.host, conn.port))
+                        .size(11)
+                        .color(theme::TEXT_MUTED),
+                    Space::new().width(Length::Fill),
+                    button(text("Leave Server").size(11))
+                        .padding([2, 6])
+                        .style(theme::subtle_action_button)
+                        .on_press(Message::ShowLeaveServer(true)),
+                ]
+                .align_y(Alignment::Center),
             ]
             .spacing(2);
 
@@ -201,7 +259,7 @@ impl EntmootApp {
                         .on_press(Message::RefreshPressed),
                 )
                 .push(
-                    button(text("Leave").size(12))
+                    button(text("Disconnect").size(12))
                         .padding([4, 8])
                         .style(theme::toggle_button(true, false))
                         .on_press(Message::DisconnectPressed),
@@ -356,15 +414,18 @@ impl EntmootApp {
     fn view_bottom_voice_bar(&self) -> Element<'_, Message> {
         let mut col = Column::new().spacing(8).padding(12);
 
-        if let Some(conn) = &self.connected
+        if let Some(conn) = self.voice_server()
             && let Some(voice_id) = &conn.active_voice_channel
         {
-            let ch_name = conn
+            let mut ch_name = conn
                 .channels
                 .iter()
                 .find(|c| &c.id == voice_id)
-                .map(|c| c.name.as_str())
-                .unwrap_or("Voice");
+                .map_or_else(|| "Voice".to_string(), |c| c.name.clone());
+            let viewed = self.background.is_none();
+            if !viewed {
+                ch_name = format!("{ch_name} on {}", conn.server_name);
+            }
 
             let level = (self.telemetry.local_mic_rms * 4.0).clamp(0.0, 1.0);
             let mut voice_hdr = row![
@@ -375,7 +436,7 @@ impl EntmootApp {
             ]
             .spacing(4)
             .align_y(Alignment::Center);
-            if conn.active_stage != ActiveStage::VoiceStage {
+            if !viewed || conn.active_stage != ActiveStage::VoiceStage {
                 voice_hdr = voice_hdr.push(
                     button(text("Stage").size(11))
                         .padding([3, 7])

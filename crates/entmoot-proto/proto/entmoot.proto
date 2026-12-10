@@ -167,6 +167,19 @@ message ListUsersResponse {
   repeated UserInfo users = 1;
 }
 
+// Leaves the server: the caller stops being a member and needs a new invite to come back. Their
+// messages stay. The server's last owner cannot leave. The server then closes every connection
+// of the caller.
+message LeaveServerRequest {}
+
+message LeaveServerResponse {}
+
+// A member left the server, pushed to every connected client (the leaver's other connections
+// included); clients remove them from their member list.
+message MemberLeft {
+  string user_id = 1;
+}
+
 message CreateInviteRequest {
   Role role = 1;
   // 0 means unlimited uses.
@@ -505,6 +518,7 @@ message ClientEnvelope {
     UnsubscribeVideoRequest unsubscribe_video = 20;
     UpdateChannelRequest update_channel = 21;
     DeleteChannelRequest delete_channel = 22;
+    LeaveServerRequest leave_server = 23;
   }
 }
 
@@ -541,5 +555,7 @@ message ServerEnvelope {
     DeleteChannelResponse delete_channel = 26;
     // The channel list changed; clients replace theirs with this one.
     ChannelList channels_updated = 27;
+    LeaveServerResponse leave_server = 28;
+    MemberLeft member_left = 29;
   }
 }

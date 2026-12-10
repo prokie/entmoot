@@ -104,6 +104,12 @@ impl Attachments {
         }
     }
 
+    /// Stops every task, as dropping it would.
+    pub(crate) fn stop_all(&mut self) {
+        self.tasks.abort_all();
+        self.uploads.clear();
+    }
+
     fn spawn(&mut self, task: impl Future<Output = ()> + Send + 'static) -> AbortHandle {
         while self.tasks.try_join_next().is_some() {}
         self.uploads.retain(|_, task| !task.is_finished());

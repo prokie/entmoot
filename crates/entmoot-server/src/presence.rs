@@ -1,4 +1,5 @@
-//! Live online presence: who is connected, broadcast to every session as it changes.
+//! Live online presence: who is connected, broadcast to every session as it changes, along with
+//! members leaving the server.
 
 use std::collections::HashMap;
 
@@ -9,6 +10,18 @@ use tracing::info;
 /// Capacity of the [`OnlineRoster`] presence broadcast before slow subscribers lag.
 const PRESENCE_CHANNEL_CAPACITY: usize = 256;
 
+/// A change to the member list, broadcast to every session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberUpdate {
+    /// A member came online, went offline, joined the server or changed their profile.
+    Updated(UserInfo),
+    /// A member left the server.
+    Left {
+        /// Who left.
+        user_id: String,
+    },
+}
+
 /// One online member: how many authenticated connections they have, and the profile their most
 /// recent connection authenticated with.
 #[derive(Debug)]
@@ -18,14 +31,14 @@ struct OnlineUser {
 }
 
 /// Tracks currently connected users across active QUIC sessions (ref-counted per user ID) and
-/// broadcasts a member's [`UserInfo`] whenever their presence or profile changes.
+/// broadcasts a [`MemberUpdate`] whenever a member's presence or profile changes, or they leave.
 ///
 /// Updates are sent while the roster lock is held, so subscribers see them in the order the
 /// roster changed.
 #[derive(Debug)]
 pub struct OnlineRoster {
     online: RwLock<HashMap<String, OnlineUser>>,
-    updates: broadcast::Sender<UserInfo>,
+    updates: broadcast::Sender<MemberUpdate>,
 }
 
 impl Default for OnlineRoster {
@@ -38,11 +51,11 @@ impl Default for OnlineRoster {
 }
 
 impl OnlineRoster {
-    /// Subscribes to presence and profile updates.
+    /// Subscribes to presence, profile and membership updates.
     ///
     /// Subscribe before reading a snapshot of the roster: applying every update received
     /// afterwards to that snapshot then always ends at the current state.
-    pub fn subscribe(&self) -> broadcast::Receiver<UserInfo> {
+    pub fn subscribe(&self) -> broadcast::Receiver<MemberUpdate> {
         self.updates.subscribe()
     }
 
@@ -74,7 +87,7 @@ impl OnlineRoster {
         }
         if changed {
             // No subscribers simply means nobody else is connected.
-            let _ = self.updates.send(user);
+            let _ = self.updates.send(MemberUpdate::Updated(user));
         }
     }
 
@@ -92,8 +105,18 @@ impl OnlineRoster {
         if let Some(OnlineUser { mut info, .. }) = map.remove(user_id) {
             info!(%user_id, "user went offline");
             info.online = false;
-            let _ = self.updates.send(info);
+            let _ = self.updates.send(MemberUpdate::Updated(info));
         }
+    }
+
+    /// Broadcasts that `user_id` left the server. Their connections, which the sessions then
+    /// close, no longer count: closing them announces nothing more.
+    pub async fn member_left(&self, user_id: &str) {
+        let mut map = self.online.write().await;
+        map.remove(user_id);
+        let _ = self.updates.send(MemberUpdate::Left {
+            user_id: user_id.to_string(),
+        });
     }
 
     /// Returns true if `user_id` has at least one active authenticated connection.
@@ -114,13 +137,20 @@ mod tests {
         }
     }
 
+    fn updated(rx: &mut broadcast::Receiver<MemberUpdate>) -> UserInfo {
+        match rx.try_recv().unwrap() {
+            MemberUpdate::Updated(user) => user,
+            other => panic!("expected an update, got {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn roster_broadcasts_first_connection_last_disconnect_and_renames() {
         let roster = OnlineRoster::default();
         let mut rx = roster.subscribe();
 
         roster.mark_online(member("bob", "Bob")).await;
-        let update = rx.try_recv().unwrap();
+        let update = updated(&mut rx);
         assert_eq!((update.id.as_str(), update.online), ("bob", true));
 
         // A second device with the same profile changes nothing others can see.
@@ -129,7 +159,7 @@ mod tests {
 
         // A third connection under a new name is pushed as a profile change.
         roster.mark_online(member("bob", "Robert")).await;
-        let update = rx.try_recv().unwrap();
+        let update = updated(&mut rx);
         assert_eq!(
             (update.display_name.as_str(), update.online),
             ("Robert", true)
@@ -142,7 +172,7 @@ mod tests {
 
         // The last disconnect is pushed with the latest profile.
         roster.mark_offline("bob").await;
-        let update = rx.try_recv().unwrap();
+        let update = updated(&mut rx);
         assert_eq!(
             (update.display_name.as_str(), update.online),
             ("Robert", false)
@@ -150,6 +180,28 @@ mod tests {
         assert!(!roster.is_online("bob").await);
 
         // Disconnects of users who are not online are ignored.
+        roster.mark_offline("bob").await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn members_who_left_are_not_announced_offline() {
+        let roster = OnlineRoster::default();
+        roster.mark_online(member("bob", "Bob")).await;
+        roster.mark_online(member("bob", "Bob")).await;
+        let mut rx = roster.subscribe();
+
+        roster.member_left("bob").await;
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            MemberUpdate::Left {
+                user_id: "bob".to_string()
+            }
+        );
+        assert!(!roster.is_online("bob").await);
+
+        // Their connections closing afterwards would otherwise bring them back as offline.
+        roster.mark_offline("bob").await;
         roster.mark_offline("bob").await;
         assert!(rx.try_recv().is_err());
     }

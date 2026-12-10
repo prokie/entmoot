@@ -145,6 +145,13 @@ impl ClientConfig {
             self.servers.push(server);
         }
     }
+
+    /// Removes the saved server at `(host, port)`, returning whether there was one.
+    pub fn remove_server(&mut self, host: &str, port: u16) -> bool {
+        let before = self.servers.len();
+        self.servers.retain(|s| !(s.host == host && s.port == port));
+        self.servers.len() != before
+    }
 }
 
 /// Manages OS-standard config (`config.toml`) and private Ed25519 identity (`identity.pem`) paths.
@@ -300,6 +307,16 @@ mod tests {
         });
         assert_eq!(cfg.servers.len(), 1);
         assert_eq!(cfg.servers[0].name, "Fangorn Updated");
+
+        cfg.upsert_server(SavedServer {
+            name: "Isengard".into(),
+            host: "127.0.0.1".into(),
+            port: 4434,
+            fingerprint: None,
+        });
+        assert!(cfg.remove_server("127.0.0.1", 4434));
+        assert!(!cfg.remove_server("127.0.0.1", 4434));
+        assert_eq!(cfg.servers.len(), 1);
 
         store.save_config(&cfg).unwrap();
         let reloaded = store.load_config().unwrap();

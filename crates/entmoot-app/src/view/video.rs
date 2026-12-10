@@ -204,7 +204,7 @@ impl EntmootApp {
 
     /// Full-bleed video stage rendered inside the separate popout window.
     pub(super) fn view_popout_window(&self) -> Element<'_, Message> {
-        let Some(conn) = &self.connected else {
+        let Some(conn) = self.voice_server() else {
             return container(
                 text("Not connected to a voice channel.")
                     .size(14)
@@ -638,7 +638,7 @@ impl EntmootApp {
         if fs.window != window_id {
             return None;
         }
-        let conn = self.connected.as_ref()?;
+        let conn = self.voice_server()?;
         let slot = self.find_video_slot(fs.track_id)?;
         let owner = self
             .track_owner_label(conn, fs.track_id)

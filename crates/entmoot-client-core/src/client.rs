@@ -17,13 +17,14 @@ use entmoot_proto::wire::{
     AuthErrorCode, ChannelInfo, ChannelKind, ChatEvent, ChatMessage, ClientAuth,
     ClientCapabilities, ClientEnvelope, ClientHello, CreateChannelRequest, CreateInviteRequest,
     CreateInviteResponse, DeleteChannelRequest, DeleteMessageRequest, EditMessageRequest,
-    JoinVoiceRequest, JoinVoiceResponse, LeaveVoiceRequest, ListChannelsRequest,
-    ListMessagesRequest, ListUsersRequest, MarkReadRequest, NewAttachment, Ping, ReactionSummary,
-    ReadStateInfo, RequestKeyframe, Role, SendMessageRequest, ServerAuthResponse, ServerChallenge,
-    ServerEnvelope, SetVoiceStateRequest, StartVideoStreamRequest, StopVideoStreamRequest,
-    SubscribeVideoRequest, ToggleReactionRequest, UnsubscribeVideoRequest, UpdateChannelRequest,
-    UserInfo, VideoStreamInfo, VoiceChannelParticipants, VoiceRoomEvent, client_envelope,
-    server_auth_response, server_envelope,
+    JoinVoiceRequest, JoinVoiceResponse, LeaveServerRequest, LeaveVoiceRequest,
+    ListChannelsRequest, ListMessagesRequest, ListUsersRequest, MarkReadRequest, NewAttachment,
+    Ping, ReactionSummary, ReadStateInfo, RequestKeyframe, Role, SendMessageRequest,
+    ServerAuthResponse, ServerChallenge, ServerEnvelope, SetVoiceStateRequest,
+    StartVideoStreamRequest, StopVideoStreamRequest, SubscribeVideoRequest, ToggleReactionRequest,
+    UnsubscribeVideoRequest, UpdateChannelRequest, UserInfo, VideoStreamInfo,
+    VoiceChannelParticipants, VoiceRoomEvent, client_envelope, server_auth_response,
+    server_envelope,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -45,6 +46,12 @@ pub enum ServerEvent {
     VoiceChannelParticipants(VoiceChannelParticipants),
     /// A member came online, went offline, joined the server or changed their profile.
     UserUpdated(UserInfo),
+    /// A member left the server. When that is our own user (who left on another connection), the
+    /// server closes this connection soon.
+    MemberLeft {
+        /// Who left.
+        user_id: String,
+    },
     /// A channel was created, changed or deleted; the complete new channel list.
     ChannelsUpdated(Vec<ChannelInfo>),
 }
@@ -481,6 +488,16 @@ impl ClientSession {
                                         warn!("client event queue full; dropped UserUpdated");
                                     }
                                 }
+                                Some(server_envelope::Payload::MemberLeft(left)) => {
+                                    if event_tx
+                                        .try_send(ServerEvent::MemberLeft {
+                                            user_id: left.user_id,
+                                        })
+                                        .is_err()
+                                    {
+                                        warn!("client event queue full; dropped MemberLeft");
+                                    }
+                                }
                                 Some(server_envelope::Payload::ChannelsUpdated(list)) => {
                                     if event_tx
                                         .try_send(ServerEvent::ChannelsUpdated(list.channels))
@@ -680,6 +697,20 @@ impl ClientSession {
             server_envelope::Payload::DeleteChannel(_) => Ok(()),
             other => Err(ClientError::UnexpectedResponse(format!(
                 "expected DeleteChannelResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Leaves the server: we stop being a member, and need a new invite to come back. The server
+    /// closes the connection shortly after; call [`Self::close`].
+    pub async fn leave_server(&mut self) -> Result<(), ClientError> {
+        match self
+            .request(client_envelope::Payload::LeaveServer(LeaveServerRequest {}))
+            .await?
+        {
+            server_envelope::Payload::LeaveServer(_) => Ok(()),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected LeaveServerResponse, got {other:?}"
             ))),
         }
     }

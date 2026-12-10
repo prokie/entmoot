@@ -359,6 +359,14 @@ impl ChatStore {
         }
     }
 
+    /// Drops the loaded messages, and an edit or reaction picker on one of them, so channels
+    /// load afresh. Read markers, unread counts, drafts and the reply target stay.
+    pub fn forget_messages(&mut self) {
+        self.channels.clear();
+        self.editing = None;
+        self.reaction_picker_for = None;
+    }
+
     /// Drops everything kept for channels `keep` rejects (deleted channels), including a reply
     /// or edit in progress there.
     pub fn retain_channels(&mut self, keep: impl Fn(&str) -> bool) {

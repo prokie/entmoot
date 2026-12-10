@@ -106,6 +106,10 @@ enum Message {
     ConnectSubmitted,
     ConnectSavedServer(usize),
     DisconnectPressed,
+    /// Opens (`true`) or closes the dialog confirming that we leave the viewed server.
+    ShowLeaveServer(bool),
+    /// Leaves the viewed server, as confirmed in its dialog.
+    ConfirmLeaveServer,
     SelectTextChannel(String),
     ShowVoiceStage,
     ToggleMembersDrawer,
@@ -271,6 +275,8 @@ struct ConnectedServerState {
     latest_invite: Option<String>,
     /// Channel create / settings dialog, while open.
     channel_dialog: Option<ChannelDialog>,
+    /// Whether the dialog confirming that we leave this server is open.
+    confirm_leave: bool,
     /// Files uploading for each channel's next message.
     uploads: PendingUploads,
     /// Decoded thumbnails of the selected channel, and the full image in the viewer.
@@ -292,6 +298,16 @@ impl ConnectedServerState {
             Role::try_from(self.self_user.role),
             Ok(Role::Admin | Role::Owner)
         )
+    }
+
+    /// Whether we are the server's only owner, who may not leave it.
+    fn is_last_owner(&self) -> bool {
+        let owner = Role::Owner as i32;
+        self.self_user.role == owner
+            && !self
+                .users
+                .iter()
+                .any(|u| u.role == owner && u.id != self.self_user.id)
     }
 
     /// Drops what is kept for channels no longer in `channels`, closes the dialog of a deleted
@@ -368,6 +384,19 @@ impl ConnectedServerState {
         self.screen_share = LocalVideoState::Idle;
         self.webcam = LocalVideoState::Idle;
     }
+
+    /// Drops what only the viewed server keeps, as this one goes to the background: the core
+    /// stops its uploads, image loads and saves, and its chat is reloaded when we come back.
+    fn set_aside(&mut self) {
+        self.chat.forget_messages();
+        self.uploads = PendingUploads::default();
+        self.images = ImageCache::default();
+        self.saves.clear();
+        self.image_viewer = None;
+        self.channel_dialog = None;
+        self.confirm_leave = false;
+        self.files_hovering = false;
+    }
 }
 
 /// Which video track is currently fullscreen, and which window is hosting it.
@@ -390,6 +419,9 @@ struct EntmootApp {
     saved_servers: Vec<SavedServer>,
     connecting_target: Option<String>,
     connected: Option<ConnectedServerState>,
+    /// The server of a voice call that continues while `connected` is another server, as it
+    /// was when we left it.
+    background: Option<ConnectedServerState>,
     show_join_panel: bool,
     show_audio_settings: bool,
     self_muted: bool,
@@ -443,6 +475,7 @@ impl EntmootApp {
                 saved_servers: Vec::new(),
                 connecting_target: None,
                 connected: None,
+                background: None,
                 show_join_panel: true,
                 show_audio_settings: false,
                 self_muted: false,
@@ -487,7 +520,7 @@ impl EntmootApp {
     }
 
     fn popout_window_title(&self) -> String {
-        let Some(conn) = &self.connected else {
+        let Some(conn) = self.voice_server() else {
             return "Entmoot — Video".to_string();
         };
         let channel = conn
@@ -528,7 +561,7 @@ impl EntmootApp {
         let dialog_open = self
             .connected
             .as_ref()
-            .is_some_and(|c| c.channel_dialog.is_some());
+            .is_some_and(|c| c.channel_dialog.is_some() || c.confirm_leave);
         if self.input_mode == SavedInputMode::PushToTalk || self.fullscreen.is_some() || dialog_open
         {
             subs.push(keyboard::listen().map(Message::KeyboardEvent));
@@ -554,6 +587,18 @@ impl EntmootApp {
         {
             tracing::warn!("client actor channel closed; command undelivered");
         }
+    }
+
+    /// The server voice and video updates are about: the background server while there is
+    /// one, or else the viewed one.
+    fn voice_server(&self) -> Option<&ConnectedServerState> {
+        self.background.as_ref().or(self.connected.as_ref())
+    }
+
+    /// The server voice and video updates are about: the background server while there is
+    /// one, or else the viewed one.
+    fn voice_server_mut(&mut self) -> Option<&mut ConnectedServerState> {
+        self.background.as_mut().or(self.connected.as_mut())
     }
 
     fn visible_text_channel_id(&self) -> Option<String> {
@@ -588,7 +633,7 @@ impl EntmootApp {
     /// Ordered `(track_id, kind)` list of every active video tile: watched remote streams first,
     /// then live local screen share and webcam previews.
     fn active_video_tracks(&self) -> Vec<(u32, VideoStreamKind)> {
-        let Some(conn) = self.connected.as_ref() else {
+        let Some(conn) = self.voice_server() else {
             return Vec::new();
         };
         let mut out = Vec::with_capacity(conn.watched_streams.len() + 2);
@@ -611,7 +656,7 @@ impl EntmootApp {
 
     /// Returns the frame slot for any active video tile (`watched_streams` or local preview).
     fn find_video_slot(&self, track_id: u32) -> Option<VideoFrameSlot> {
-        let conn = self.connected.as_ref()?;
+        let conn = self.voice_server()?;
         if let Some((_, slot)) = conn.watched_streams.iter().find(|(id, _)| *id == track_id) {
             return Some(slot.clone());
         }
@@ -722,7 +767,8 @@ impl EntmootApp {
                         ..
                     }
                 ) && let Some(conn) = self.connected.as_mut()
-                    && conn.channel_dialog.take().is_some()
+                    && (conn.channel_dialog.take().is_some()
+                        || std::mem::take(&mut conn.confirm_leave))
                 {
                     return Task::none();
                 }
@@ -754,17 +800,8 @@ impl EntmootApp {
                 if self.show_audio_settings {
                     self.send_cmd(ClientCommand::RefreshDevices);
                     self.send_cmd(ClientCommand::RefreshVideoSources);
-                } else if let Some(ch_id) = self.visible_text_channel_id() {
-                    let mark = self
-                        .connected
-                        .as_mut()
-                        .and_then(|c| c.chat.mark_channel_visible(&ch_id));
-                    if let Some((channel_id, last_read_message_id)) = mark {
-                        self.send_cmd(ClientCommand::MarkRead {
-                            channel_id,
-                            last_read_message_id,
-                        });
-                    }
+                } else {
+                    self.mark_visible_channel_read();
                 }
             }
             Message::DisplayNameChanged(v) => {
@@ -793,7 +830,17 @@ impl EntmootApp {
                 self.error_banner = None;
                 self.status_toast = None;
                 self.show_audio_settings = false;
-                if let Some(srv) = self.saved_servers.get(idx) {
+                let Some(srv) = self.saved_servers.get(idx) else {
+                    return Task::none();
+                };
+                if self
+                    .connected
+                    .as_ref()
+                    .is_some_and(|c| c.host == srv.host && c.port == srv.port)
+                {
+                    self.show_join_panel = false;
+                    self.mark_visible_channel_read();
+                } else {
                     self.send_cmd(ClientCommand::Connect {
                         uri: srv.to_reconnect_uri(),
                         display_name: self.display_name_input.clone(),
@@ -802,6 +849,19 @@ impl EntmootApp {
             }
             Message::DisconnectPressed => {
                 self.send_cmd(ClientCommand::Disconnect);
+            }
+            Message::ShowLeaveServer(open) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.confirm_leave = open;
+                }
+            }
+            Message::ConfirmLeaveServer => {
+                if let Some(conn) = self.connected.as_mut()
+                    && std::mem::take(&mut conn.confirm_leave)
+                    && !conn.is_last_owner()
+                {
+                    self.send_cmd(ClientCommand::LeaveServer);
+                }
             }
             Message::SelectTextChannel(id) => {
                 self.show_join_panel = false;
@@ -847,7 +907,18 @@ impl EntmootApp {
                 }
             }
             Message::ShowVoiceStage => {
-                if let Some(conn) = self.connected.as_mut()
+                if let Some(conn) = self.background.as_mut() {
+                    // Back to the call's server, on its stage.
+                    conn.active_stage = ActiveStage::VoiceStage;
+                    let (host, port) = (conn.host.clone(), conn.port);
+                    if let Some(idx) = self
+                        .saved_servers
+                        .iter()
+                        .position(|s| s.host == host && s.port == port)
+                    {
+                        return self.handle_message(Message::ConnectSavedServer(idx));
+                    }
+                } else if let Some(conn) = self.connected.as_mut()
                     && conn.active_voice_channel.is_some()
                 {
                     conn.active_stage = ActiveStage::VoiceStage;
@@ -1143,7 +1214,7 @@ impl EntmootApp {
                 self.send_cmd(ClientCommand::LeaveVoice);
             }
             Message::StartScreenShare => {
-                let start = self.connected.as_mut().is_some_and(|conn| {
+                let start = self.voice_server_mut().is_some_and(|conn| {
                     let idle = conn.active_voice_channel.is_some()
                         && matches!(conn.screen_share, LocalVideoState::Idle);
                     if idle {
@@ -1159,7 +1230,7 @@ impl EntmootApp {
                 self.send_cmd(ClientCommand::StopScreenShare);
             }
             Message::StartWebcam => {
-                let start = self.connected.as_mut().is_some_and(|conn| {
+                let start = self.voice_server_mut().is_some_and(|conn| {
                     let idle = conn.active_voice_channel.is_some()
                         && matches!(conn.webcam, LocalVideoState::Idle);
                     if idle {
@@ -1502,9 +1573,52 @@ impl EntmootApp {
                 self.show_join_panel = false;
                 self.show_audio_settings = false;
                 self.saved_servers = saved_servers;
+                let previous = self.connected.take();
+                if let Some(mut conn) = self
+                    .background
+                    .take_if(|c| c.host == host && c.port == port)
+                {
+                    // Back to the server of our call, as we left it.
+                    conn.server_name = server_name;
+                    conn.fingerprint = server_fingerprint;
+                    conn.self_user = self_user;
+                    conn.channels = channels;
+                    conn.users = users;
+                    conn.voice_channel_participants = voice_channels
+                        .into_iter()
+                        .map(|c| (c.channel_id, c.participants))
+                        .collect();
+                    let (load, _) = conn.forget_deleted_channels();
+                    let load = load.or_else(|| {
+                        conn.selected_text_channel
+                            .clone()
+                            .filter(|id| conn.chat.begin_initial_load(id))
+                    });
+                    self.connected = Some(conn);
+                    if let Some(channel_id) = load {
+                        self.send_cmd(ClientCommand::LoadMessages {
+                            channel_id,
+                            before_message_id: None,
+                            limit: MESSAGE_PAGE_LIMIT,
+                        });
+                    }
+                    self.sync_images();
+                    // Keeps the error that brought us back, if any.
+                    return Task::none();
+                }
                 self.error_banner = None;
-                self.telemetry = VoiceTelemetrySnapshot::default();
-                self.rates.clear();
+                match previous {
+                    // Our call continues while we look at another server.
+                    Some(mut prev) if prev.active_voice_channel.is_some() => {
+                        prev.set_aside();
+                        self.background = Some(prev);
+                    }
+                    _ if self.background.is_none() => {
+                        self.telemetry = VoiceTelemetrySnapshot::default();
+                        self.rates.clear();
+                    }
+                    _ => {}
+                }
                 let first_text = channels
                     .iter()
                     .find(|c| c.kind == ChannelKind::ChannelText as i32)
@@ -1542,6 +1656,7 @@ impl EntmootApp {
                     webcam: LocalVideoState::Idle,
                     latest_invite: None,
                     channel_dialog: None,
+                    confirm_leave: false,
                     uploads: PendingUploads::default(),
                     images: ImageCache::default(),
                     saves: HashMap::new(),
@@ -1562,15 +1677,25 @@ impl EntmootApp {
                 self.connecting_target = None;
                 self.connected = None;
                 self.show_join_panel = true;
-                self.track_volumes.clear();
-                self.track_mutes.clear();
-                self.telemetry = VoiceTelemetrySnapshot::default();
-                self.video_telemetry = VideoTelemetrySnapshot::default();
-                self.rates.clear();
-                self.video_stage.reset();
+                // A call on a background server continues.
+                if self.background.is_none() {
+                    self.track_volumes.clear();
+                    self.track_mutes.clear();
+                    self.telemetry = VoiceTelemetrySnapshot::default();
+                    self.video_telemetry = VideoTelemetrySnapshot::default();
+                    self.rates.clear();
+                    self.video_stage.reset();
+                }
                 if let Some(msg) = reason {
                     self.error_banner = Some(msg);
                 }
+            }
+            ClientUpdate::LeftServer {
+                server_name,
+                saved_servers,
+            } => {
+                self.saved_servers = saved_servers;
+                self.status_toast = Some(format!("You left {server_name}."));
             }
             ClientUpdate::ChannelsUpdated(channels) => {
                 let Some(conn) = self.connected.as_mut() else {
@@ -1609,6 +1734,11 @@ impl EntmootApp {
             ClientUpdate::UsersUpdated(users) => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.users = users;
+                }
+            }
+            ClientUpdate::MemberLeft { user_id } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.users.retain(|u| u.id != user_id);
                 }
             }
             ClientUpdate::UserUpdated(user) => {
@@ -1652,12 +1782,12 @@ impl EntmootApp {
                 self.video_stage.reset();
             }
             ClientUpdate::VoiceBitrateChanged(kbps) => {
-                if let Some(conn) = self.connected.as_mut() {
+                if let Some(conn) = self.voice_server_mut() {
                     conn.voice_bitrate_kbps = kbps;
                 }
             }
             ClientUpdate::VoiceParticipantsUpdated(participants) => {
-                if let Some(conn) = self.connected.as_mut() {
+                if let Some(conn) = self.voice_server_mut() {
                     conn.voice_participants = participants;
                 }
             }
@@ -1675,13 +1805,16 @@ impl EntmootApp {
                 }
             }
             ClientUpdate::ActiveSpeakersUpdated(speakers) => {
-                if let Some(conn) = self.connected.as_mut() {
+                if let Some(conn) = self.voice_server_mut() {
                     conn.active_speakers = speakers;
                 }
             }
             ClientUpdate::VoiceLeft => {
                 let mut mark_read = None;
-                if let Some(conn) = self.connected.as_mut() {
+                // A background server is kept only for its call.
+                if self.background.take().is_none()
+                    && let Some(conn) = self.connected.as_mut()
+                {
                     conn.active_voice_channel = None;
                     conn.assigned_track_id = None;
                     conn.voice_participants.clear();
@@ -1717,7 +1850,7 @@ impl EntmootApp {
                 self.telemetry = snap;
             }
             ClientUpdate::VideoStreamsUpdated(streams) => {
-                if let Some(conn) = self.connected.as_mut() {
+                if let Some(conn) = self.voice_server_mut() {
                     conn.video_streams = streams;
                 }
             }
@@ -1756,7 +1889,7 @@ impl EntmootApp {
                 backend_label,
                 preview,
             } => {
-                if let Some(conn) = self.connected.as_mut() {
+                if let Some(conn) = self.voice_server_mut() {
                     conn.screen_share = LocalVideoState::Live {
                         info,
                         backend_label,
@@ -1765,7 +1898,7 @@ impl EntmootApp {
                 }
             }
             ClientUpdate::ScreenShareCancelled | ClientUpdate::ScreenShareStopped => {
-                if let Some(conn) = self.connected.as_mut() {
+                if let Some(conn) = self.voice_server_mut() {
                     conn.screen_share = LocalVideoState::Idle;
                 }
                 self.rates.forget(Counter::PublishFrames);
@@ -1777,7 +1910,7 @@ impl EntmootApp {
                 backend_label,
                 preview,
             } => {
-                if let Some(conn) = self.connected.as_mut() {
+                if let Some(conn) = self.voice_server_mut() {
                     conn.webcam = LocalVideoState::Live {
                         info,
                         backend_label,
@@ -1786,7 +1919,7 @@ impl EntmootApp {
                 }
             }
             ClientUpdate::WebcamCancelled | ClientUpdate::WebcamStopped => {
-                if let Some(conn) = self.connected.as_mut() {
+                if let Some(conn) = self.voice_server_mut() {
                     conn.webcam = LocalVideoState::Idle;
                 }
                 self.rates.forget(Counter::WebcamFrames);
@@ -1797,7 +1930,7 @@ impl EntmootApp {
                 track_id,
                 frame_slot,
             } => {
-                if let Some(conn) = self.connected.as_mut() {
+                if let Some(conn) = self.voice_server_mut() {
                     match conn
                         .watched_streams
                         .iter_mut()
@@ -1809,7 +1942,7 @@ impl EntmootApp {
                 }
             }
             ClientUpdate::VideoStreamUnwatched { track_id } => {
-                if let Some(conn) = self.connected.as_mut() {
+                if let Some(conn) = self.voice_server_mut() {
                     conn.watched_streams.retain(|(id, _)| *id != track_id);
                 }
                 self.rates.forget(Counter::WatchFrames(track_id));
@@ -1923,6 +2056,8 @@ impl EntmootApp {
                 self.connecting_target = None;
                 if let Some(conn) = self.connected.as_mut() {
                     conn.chat.clear_loading_flags();
+                }
+                if let Some(conn) = self.voice_server_mut() {
                     // A failed share or camera start is reported only as an error.
                     if matches!(conn.screen_share, LocalVideoState::Starting) {
                         conn.screen_share = LocalVideoState::Idle;
@@ -1950,6 +2085,23 @@ impl EntmootApp {
         }
     }
 
+    /// Marks the visible text channel read, as far as it is loaded.
+    fn mark_visible_channel_read(&mut self) {
+        let Some(ch_id) = self.visible_text_channel_id() else {
+            return;
+        };
+        let mark = self
+            .connected
+            .as_mut()
+            .and_then(|c| c.chat.mark_channel_visible(&ch_id));
+        if let Some((channel_id, last_read_message_id)) = mark {
+            self.send_cmd(ClientCommand::MarkRead {
+                channel_id,
+                last_read_message_id,
+            });
+        }
+    }
+
     /// Asks the core for the images the view needs, and drops the others.
     fn sync_images(&mut self) {
         let Some(conn) = self.connected.as_mut() else {
@@ -1967,8 +2119,7 @@ impl EntmootApp {
         }
         // The SFU's view also works while deafened, when no remote audio reaches the mixer.
         let sfu_speaking = self
-            .connected
-            .as_ref()
+            .voice_server()
             .is_some_and(|conn| conn.active_speakers.contains(&participant.user_id));
         sfu_speaking
             || self
@@ -2253,6 +2404,225 @@ mod tests {
         assert_eq!(app.popout_window, None);
         assert_eq!(app.video_stage, VideoStageState::default());
         assert_eq!(app.fullscreen, None);
+    }
+
+    /// Connected to a server at `host` with a text and a voice channel.
+    fn connected_to(host: &str) -> Message {
+        let channel = |id: &str, kind: ChannelKind| ChannelInfo {
+            id: id.into(),
+            name: id.into(),
+            kind: kind as i32,
+            ..ChannelInfo::default()
+        };
+        core_update(ClientUpdate::Connected {
+            server_name: format!("Server {host}"),
+            host: host.into(),
+            port: 4433,
+            server_fingerprint: CertFingerprint::from_bytes([0; 32]),
+            self_user: UserInfo::default(),
+            channels: vec![
+                channel("general", ChannelKind::ChannelText),
+                channel("lounge", ChannelKind::ChannelVoice),
+            ],
+            users: Vec::new(),
+            read_states: Vec::new(),
+            voice_channels: Vec::new(),
+            saved_servers: ["10.0.0.1", "10.0.0.2"]
+                .map(|host| SavedServer {
+                    name: host.into(),
+                    host: host.into(),
+                    port: 4433,
+                    fingerprint: None,
+                })
+                .to_vec(),
+        })
+    }
+
+    fn joined_lounge() -> Message {
+        core_update(ClientUpdate::VoiceJoined {
+            channel_id: "lounge".into(),
+            assigned_track_id: 1,
+            participants: Vec::new(),
+            active_streams: Vec::new(),
+            active_speakers: Vec::new(),
+            bitrate_kbps: 64,
+        })
+    }
+
+    fn loads(sent: &[ClientCommand]) -> Vec<&str> {
+        sent.iter()
+            .filter_map(|cmd| match cmd {
+                ClientCommand::LoadMessages { channel_id, .. } => Some(channel_id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_voice_call_continues_while_another_server_is_viewed() {
+        let (mut app, _) = EntmootApp::boot();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let _ = app.update(connected_to("10.0.0.1"));
+        let _ = app.update(joined_lounge());
+        let _ = app.update(watching(7));
+        let _ = app.update(Message::OpenPopoutWindow);
+        sent_commands(&mut rx);
+
+        let _ = app.update(connected_to("10.0.0.2"));
+        let viewed = app.connected.as_ref().unwrap();
+        assert_eq!(viewed.host, "10.0.0.2");
+        assert_eq!(viewed.active_voice_channel, None);
+        let call = app.background.as_ref().unwrap();
+        assert_eq!(call.active_voice_channel.as_deref(), Some("lounge"));
+        assert!(app.popout_window.is_some(), "the call's streams play on");
+        assert_eq!(
+            app.active_video_tracks(),
+            [(7, VideoStreamKind::VideoStreamScreen)]
+        );
+        let _ = app.view(app.main_window);
+
+        // Updates about the call go to its server.
+        let _ = app.update(core_update(ClientUpdate::VoiceParticipantsUpdated(vec![
+            VoiceParticipant {
+                user_id: "friend".into(),
+                ..VoiceParticipant::default()
+            },
+        ])));
+        assert_eq!(app.background.as_ref().unwrap().voice_participants.len(), 1);
+        assert!(
+            app.connected
+                .as_ref()
+                .unwrap()
+                .voice_participants
+                .is_empty()
+        );
+        sent_commands(&mut rx);
+
+        // The voice bar's Stage button goes back to the call's server.
+        let _ = app.update(Message::ShowVoiceStage);
+        let sent = sent_commands(&mut rx);
+        assert!(
+            matches!(sent.as_slice(), [ClientCommand::Connect { uri, .. }] if uri.host == "10.0.0.1"),
+            "{sent:?}"
+        );
+        let _ = app.update(connected_to("10.0.0.1"));
+        assert!(app.background.is_none());
+        let conn = app.connected.as_ref().unwrap();
+        assert_eq!(conn.host, "10.0.0.1");
+        assert_eq!(conn.active_voice_channel.as_deref(), Some("lounge"));
+        assert_eq!(conn.voice_participants.len(), 1);
+        assert_eq!(conn.active_stage, ActiveStage::VoiceStage);
+        assert_eq!(conn.watched_streams.len(), 1);
+        assert_eq!(
+            loads(&sent_commands(&mut rx)),
+            ["general"],
+            "chat missed while away is reloaded"
+        );
+    }
+
+    #[test]
+    fn leaving_a_server_asks_first_and_forgets_it() {
+        let (mut app, _) = EntmootApp::boot();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let _ = app.update(connected_to("10.0.0.1"));
+        let member = |id: &str, role: Role| UserInfo {
+            id: id.into(),
+            role: role as i32,
+            ..UserInfo::default()
+        };
+        let _ = app.update(core_update(ClientUpdate::UsersUpdated(vec![
+            member("bob", Role::Member),
+            member("carol", Role::Owner),
+        ])));
+        let _ = app.update(core_update(ClientUpdate::MemberLeft {
+            user_id: "bob".into(),
+        }));
+        let users = &app.connected.as_ref().unwrap().users;
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].id, "carol");
+        sent_commands(&mut rx);
+
+        // Esc closes the dialog without leaving.
+        let _ = app.update(Message::ShowLeaveServer(true));
+        let _ = app.view(app.main_window);
+        let escape = Key::Named(keyboard::key::Named::Escape);
+        let _ = app.update(Message::KeyboardEvent(keyboard::Event::KeyPressed {
+            key: escape.clone(),
+            modified_key: escape,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }));
+        assert!(!app.connected.as_ref().unwrap().confirm_leave);
+
+        // The only owner cannot leave; with another owner, we can.
+        let conn = app.connected.as_mut().unwrap();
+        conn.self_user.role = Role::Owner as i32;
+        conn.users.clear();
+        assert!(conn.is_last_owner());
+        let _ = app.update(Message::ShowLeaveServer(true));
+        let _ = app.view(app.main_window);
+        let _ = app.update(Message::ConfirmLeaveServer);
+        assert!(sent_commands(&mut rx).is_empty());
+        let conn = app.connected.as_mut().unwrap();
+        conn.users.push(member("carol", Role::Owner));
+        assert!(!conn.is_last_owner());
+        let _ = app.update(Message::ShowLeaveServer(true));
+        let _ = app.update(Message::ConfirmLeaveServer);
+        let sent = sent_commands(&mut rx);
+        assert!(
+            matches!(sent.as_slice(), [ClientCommand::LeaveServer]),
+            "{sent:?}"
+        );
+        assert!(!app.connected.as_ref().unwrap().confirm_leave);
+
+        let _ = app.update(core_update(ClientUpdate::Disconnected { reason: None }));
+        let _ = app.update(core_update(ClientUpdate::LeftServer {
+            server_name: "Server 10.0.0.1".into(),
+            saved_servers: app.saved_servers[1..].to_vec(),
+        }));
+        assert!(app.connected.is_none());
+        assert!(app.show_join_panel);
+        let hosts: Vec<&str> = app.saved_servers.iter().map(|s| s.host.as_str()).collect();
+        assert_eq!(hosts, ["10.0.0.2"]);
+        assert_eq!(
+            app.status_toast.as_deref(),
+            Some("You left Server 10.0.0.1.")
+        );
+    }
+
+    #[test]
+    fn the_background_server_is_dropped_when_its_call_ends() {
+        let (mut app, _) = EntmootApp::boot();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let _ = app.update(connected_to("10.0.0.1"));
+        let _ = app.update(joined_lounge());
+        let _ = app.update(watching(7));
+        let _ = app.update(connected_to("10.0.0.2"));
+
+        // Losing the viewed server leaves the call alone.
+        let _ = app.update(core_update(ClientUpdate::Disconnected { reason: None }));
+        assert!(app.connected.is_none());
+        assert!(app.background.is_some());
+        assert_eq!(app.active_video_tracks().len(), 1);
+
+        let _ = app.update(connected_to("10.0.0.2"));
+        let _ = app.update(core_update(ClientUpdate::VoiceLeft));
+        assert!(app.background.is_none());
+        assert_eq!(app.connected.as_ref().unwrap().host, "10.0.0.2");
+        assert!(app.active_video_tracks().is_empty());
+        sent_commands(&mut rx);
+
+        // Clicking the viewed server does not reconnect to it.
+        let _ = app.update(Message::ShowJoinView);
+        let _ = app.update(Message::ConnectSavedServer(1));
+        assert!(!app.show_join_panel);
+        assert!(sent_commands(&mut rx).is_empty());
     }
 
     fn sent_commands(rx: &mut mpsc::UnboundedReceiver<ClientCommand>) -> Vec<ClientCommand> {

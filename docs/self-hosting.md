@@ -70,6 +70,8 @@ From the command line, `invite create` takes `--role member|admin|owner`, `--max
 
 Each link carries the server's certificate fingerprint. The app saves the server with that fingerprint and refuses to connect if it ever changes. After the first join, everyone reconnects from **Saved servers**.
 
+Anyone can leave with **Leave Server** under the server's name. They need a new invite to come back, and their messages stay. The last owner can't leave, so give someone else an owner invite first.
+
 ## 5. Install the app
 
 - **Windows:** download `entmoot-<version>-windows-x64.zip` from the [releases page](https://github.com/prokie/entmoot/releases), unzip it anywhere and run `entmoot-app.exe`. The app isn't code-signed yet, so Windows SmartScreen asks first: click **More info**, then **Run anyway**.

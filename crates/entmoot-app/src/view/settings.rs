@@ -74,7 +74,7 @@ impl EntmootApp {
 
     /// Says when the joined voice channel's cap lowers the bitrate picked above.
     pub(crate) fn view_bitrate_cap_note(&self) -> Option<Element<'_, Message>> {
-        let capped_channel = self.connected.as_ref().and_then(|conn| {
+        let capped_channel = self.voice_server().and_then(|conn| {
             let channel_id = conn.active_voice_channel.as_deref()?;
             let channel = conn.channels.iter().find(|c| c.id == channel_id)?;
             (conn.voice_bitrate_kbps < self.bitrate_kbps)

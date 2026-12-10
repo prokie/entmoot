@@ -76,5 +76,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [ ] Store the Ed25519 identity in the OS keyring or an encrypted keyfile (it is a plain 0600 PEM today).
 - [ ] Optional 24-word recovery backup for the identity key.
 - [ ] Automatic ACME (Let's Encrypt) certificates for domain-hosted servers (loading cert files already works).
+- [x] Leave a server (`LeaveServer`): the member drops out of the member list and the client's saved servers, and needs a new invite to come back, which restores the same user. Their messages stay (`users.left_at_ms`). The last owner cannot leave. The server closes the leaver's other connections.
+- [ ] Remove a saved server without connecting to it (e.g. one that no longer exists).
 - [ ] Full-text message search (SQLite FTS5).
 - [ ] Granular Discord-style channel permission bitmasks on top of the Owner/Admin/Member roles.

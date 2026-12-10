@@ -66,6 +66,21 @@ pub enum ChatDbError {
     Internal(String),
 }
 
+/// Why [`Database::leave_server`] failed.
+#[derive(Debug)]
+pub enum LeaveServerError {
+    /// The member is the server's last owner, who cannot leave.
+    LastOwner,
+    /// Underlying SQLite failure.
+    Sqlx(sqlx::Error),
+}
+
+impl From<sqlx::Error> for LeaveServerError {
+    fn from(value: sqlx::Error) -> Self {
+        Self::Sqlx(value)
+    }
+}
+
 impl From<sqlx::Error> for ChatDbError {
     fn from(value: sqlx::Error) -> Self {
         Self::Sqlx(value)
@@ -213,10 +228,12 @@ impl Database {
         Ok(None)
     }
 
+    /// Finds the member with this Ed25519 public key. People who left the server are not
+    /// members.
     pub async fn find_user_by_pubkey(&self, pubkey: &[u8]) -> anyhow::Result<Option<UserRow>> {
         let row = sqlx::query(
             "SELECT id, public_key, display_name, role, created_at_ms \
-             FROM users WHERE public_key = ?1",
+             FROM users WHERE public_key = ?1 AND left_at_ms IS NULL",
         )
         .bind(pubkey)
         .fetch_optional(&self.pool)
@@ -238,10 +255,11 @@ impl Database {
         Ok(())
     }
 
+    /// Lists the server's members, leaving out people who left.
     pub async fn list_users(&self) -> anyhow::Result<Vec<UserRow>> {
         let rows = sqlx::query(
             "SELECT id, public_key, display_name, role, created_at_ms \
-             FROM users ORDER BY role DESC, display_name ASC",
+             FROM users WHERE left_at_ms IS NULL ORDER BY role DESC, display_name ASC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -419,7 +437,45 @@ impl Database {
         })
     }
 
+    /// Stops `user_id` from being a member and drops their read markers. Their messages and
+    /// reactions stay. Leaving again does nothing.
+    pub async fn leave_server(&self, user_id: &str) -> Result<(), LeaveServerError> {
+        let mut tx = self.pool.begin().await?;
+        // One statement, so two owners leaving at once cannot both see the other one stay.
+        let left = sqlx::query(
+            "UPDATE users SET left_at_ms = ?1 \
+             WHERE id = ?2 AND left_at_ms IS NULL AND (role != ?3 OR EXISTS ( \
+                 SELECT 1 FROM users o \
+                 WHERE o.role = ?3 AND o.left_at_ms IS NULL AND o.id != ?2))",
+        )
+        .bind(unix_now_ms())
+        .bind(user_id)
+        .bind(Role::Owner as i32)
+        .execute(&mut *tx)
+        .await?;
+        if left.rows_affected() == 0 {
+            let still_member: Option<String> =
+                sqlx::query_scalar("SELECT id FROM users WHERE id = ?1 AND left_at_ms IS NULL")
+                    .bind(user_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            return match still_member {
+                Some(_) => Err(LeaveServerError::LastOwner),
+                None => Ok(()),
+            };
+        }
+        sqlx::query("DELETE FROM read_states WHERE user_id = ?1")
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Atomically validates and consumes an invite code and registers the new Ed25519 identity.
+    ///
+    /// Someone who left the server and comes back gets their old user ID, so their messages are
+    /// theirs again, with the invite's role and the new display name.
     pub async fn register_user_with_invite(
         &self,
         pubkey: &[u8],
@@ -464,27 +520,36 @@ impl Database {
             return Ok(Err(AuthErrorCode::AuthErrorInviteExhausted));
         }
 
-        let user_id = Ulid::generate().to_string();
-        sqlx::query(
+        // A member registering again (two connections redeeming invites at once) is left as is,
+        // and returns no row.
+        let registered = sqlx::query(
             "INSERT INTO users (id, public_key, display_name, role, created_at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+             VALUES (?1, ?2, ?3, ?4, ?5) \
+             ON CONFLICT (public_key) DO UPDATE SET \
+                 display_name = excluded.display_name, role = excluded.role, left_at_ms = NULL \
+             WHERE users.left_at_ms IS NOT NULL \
+             RETURNING id, created_at_ms",
         )
-        .bind(&user_id)
+        .bind(Ulid::generate().to_string())
         .bind(pubkey)
         .bind(display_name)
         .bind(invite.role as i32)
         .bind(now_ms)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
+        let Some(registered) = registered else {
+            // Dropping the transaction gives the invite its use back.
+            return Ok(Err(AuthErrorCode::AuthErrorInternal));
+        };
 
         tx.commit().await?;
 
         Ok(Ok(UserRow {
-            id: user_id,
+            id: registered.get("id"),
             public_key: pubkey.to_vec(),
             display_name: display_name.to_string(),
             role: invite.role,
-            created_at_ms: now_ms,
+            created_at_ms: registered.get("created_at_ms"),
         }))
     }
 
@@ -1110,6 +1175,92 @@ mod tests {
 
         // Once users exist, ensure_defaults does not mint another owner invite.
         assert!(db.ensure_defaults().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn members_leave_keeping_their_messages_and_rejoin_with_an_invite() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("entmoot.db"))
+            .await
+            .unwrap();
+        let bootstrap = db.ensure_defaults().await.unwrap().unwrap();
+        let owner = db
+            .register_user_with_invite(&[1u8; 32], "Owner", &bootstrap.code)
+            .await
+            .unwrap()
+            .unwrap();
+        let invite = db.create_invite(Role::Admin, None, 0, 0).await.unwrap();
+        let bob = db
+            .register_user_with_invite(&[2u8; 32], "Bob", &invite.code)
+            .await
+            .unwrap()
+            .unwrap();
+        let general = db.list_channels().await.unwrap().remove(0);
+        let msg = db
+            .create_message(&general.id, &bob.id, "bye", None, &[])
+            .await
+            .unwrap();
+        db.mark_read(&bob.id, &general.id, &msg.id).await.unwrap();
+
+        // The last owner cannot leave.
+        assert!(matches!(
+            db.leave_server(&owner.id).await,
+            Err(LeaveServerError::LastOwner)
+        ));
+
+        db.leave_server(&bob.id).await.unwrap();
+        db.leave_server(&bob.id).await.unwrap();
+        let members: Vec<String> = db
+            .list_users()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|u| u.id)
+            .collect();
+        assert_eq!(members, std::slice::from_ref(&owner.id));
+        assert!(db.find_user_by_pubkey(&[2u8; 32]).await.unwrap().is_none());
+        assert!(db.list_read_states(&bob.id).await.unwrap().is_empty());
+        let (messages, _) = db.list_messages(&general.id, None, 10).await.unwrap();
+        assert_eq!(messages[0].author_name, "Bob");
+
+        // Coming back takes an invite and gives back the same user, in the invite's role.
+        let invite = db.create_invite(Role::Member, None, 1, 0).await.unwrap();
+        let back = db
+            .register_user_with_invite(&[2u8; 32], "Robert", &invite.code)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(back.id, bob.id);
+        assert_eq!(back.created_at_ms, bob.created_at_ms);
+        let found = db.find_user_by_pubkey(&[2u8; 32]).await.unwrap().unwrap();
+        assert_eq!(
+            (found.id, found.display_name.as_str(), found.role),
+            (bob.id.clone(), "Robert", Role::Member)
+        );
+
+        // A member registering again changes nothing and leaves the invite unused.
+        let invite = db.create_invite(Role::Owner, None, 1, 0).await.unwrap();
+        assert_eq!(
+            db.register_user_with_invite(&[2u8; 32], "Bob", &invite.code)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            AuthErrorCode::AuthErrorInternal
+        );
+        let found = db.find_user_by_pubkey(&[2u8; 32]).await.unwrap().unwrap();
+        assert_eq!(found.role, Role::Member);
+
+        // With a second owner, the first may leave; then the second is the last one.
+        let co_owner = db
+            .register_user_with_invite(&[3u8; 32], "Co", &invite.code)
+            .await
+            .unwrap()
+            .unwrap();
+        db.leave_server(&owner.id).await.unwrap();
+        assert!(matches!(
+            db.leave_server(&co_owner.id).await,
+            Err(LeaveServerError::LastOwner)
+        ));
     }
 
     fn names(channels: &[ChannelRow], kind: ChannelKind) -> Vec<&str> {
