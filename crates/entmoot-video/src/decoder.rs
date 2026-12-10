@@ -3,6 +3,7 @@
 
 use std::ffi::{CString, c_int};
 use std::ptr;
+use std::sync::OnceLock;
 
 use entmoot_proto::media::VideoCodecId;
 use tracing::{debug, info, warn};
@@ -166,6 +167,12 @@ impl FfmpegVideoDecoder {
         }
 
         for &(backend, dev_type, dev_path) in hw_candidates {
+            if codec == VideoCodecId::Av1
+                && hw_av1_cache(backend).and_then(|c| c.get().copied()) == Some(false)
+            {
+                continue;
+            }
+
             let Ok(dev) = AvBufferRef::create_hw_device(dev_type, dev_path)
                 .or_else(|_| AvBufferRef::create_hw_device(dev_type, None))
             else {
@@ -173,37 +180,87 @@ impl FfmpegVideoDecoder {
                 continue;
             };
 
-            let mut ctx = AvCodecContext::alloc(codec_ptr)?;
-            ctx.as_mut().hw_device_ctx = dev.clone_raw_ref()?;
-            // Use single-threaded low-delay mode for hardware decode to keep frame latency at 0.
-            ctx.as_mut().thread_count = 1;
-            ctx.as_mut().flags |= raw::AV_CODEC_FLAG_LOW_DELAY as c_int;
-
-            // SAFETY: `ctx` and `codec_ptr` are valid.
-            let rc = unsafe { raw::avcodec_open2(ctx.as_ptr(), codec_ptr, ptr::null_mut()) };
-            if rc < 0 {
-                debug!(?codec, %backend, "avcodec_open2 failed for HW decoder");
-                continue;
+            if codec == VideoCodecId::Av1
+                && let Some(cache) = hw_av1_cache(backend)
+            {
+                let supported = *cache.get_or_init(|| {
+                    let ok = Self::probe_hw_av1_decode(codec_ptr, backend, &dev);
+                    if !ok {
+                        debug!(
+                            %backend,
+                            "hardware AV1 decode unsupported on this GPU; falling back"
+                        );
+                    }
+                    ok
+                });
+                if !supported {
+                    continue;
+                }
             }
 
-            return Ok(Self {
-                codec,
-                backend,
-                ffmpeg_name: native_name.to_string(),
-                ctx,
-                _hw_device_ctx: Some(dev),
-                packet: AvPacket::alloc()?,
-                raw_frame: AvFrame::alloc()?,
-                sw_frame: AvFrame::alloc()?,
-                sws: SwsConverter::new(),
-                display_override: None,
-                last_decoded_size: None,
-                pending_reopen: false,
-                unrecognized_options: Vec::new(),
-            });
+            match Self::open_with_hw_device(codec, native_name, codec_ptr, backend, dev) {
+                Ok(dec) => return Ok(dec),
+                Err(e) => {
+                    debug!(?codec, %backend, error = %e, "avcodec_open2 failed for HW decoder");
+                }
+            }
         }
 
         Err(VideoError::NoDecoderAvailable(codec))
+    }
+
+    fn open_with_hw_device(
+        codec: VideoCodecId,
+        native_name: &str,
+        codec_ptr: *const raw::AVCodec,
+        backend: DecoderBackendKind,
+        dev: AvBufferRef,
+    ) -> Result<Self, VideoError> {
+        let mut ctx = AvCodecContext::alloc(codec_ptr)?;
+        ctx.as_mut().hw_device_ctx = dev.clone_raw_ref()?;
+        // Use single-threaded low-delay mode for hardware decode to keep frame latency at 0.
+        ctx.as_mut().thread_count = 1;
+        ctx.as_mut().flags |= raw::AV_CODEC_FLAG_LOW_DELAY as c_int;
+
+        // SAFETY: `ctx` and `codec_ptr` are valid.
+        let rc = unsafe { raw::avcodec_open2(ctx.as_ptr(), codec_ptr, ptr::null_mut()) };
+        check_av(rc, "avcodec_open2(hw decoder)")?;
+
+        Ok(Self {
+            codec,
+            backend,
+            ffmpeg_name: native_name.to_string(),
+            ctx,
+            _hw_device_ctx: Some(dev),
+            packet: AvPacket::alloc()?,
+            raw_frame: AvFrame::alloc()?,
+            sw_frame: AvFrame::alloc()?,
+            sws: SwsConverter::new(),
+            display_override: None,
+            last_decoded_size: None,
+            pending_reopen: false,
+            unrecognized_options: Vec::new(),
+        })
+    }
+
+    /// Verifies that `backend` can actually decode an AV1 bitstream on this GPU.
+    ///
+    /// Uses a disposable decoder so the real decoder starts with an uninitialized frame pool.
+    fn probe_hw_av1_decode(
+        codec_ptr: *const raw::AVCodec,
+        backend: DecoderBackendKind,
+        dev: &AvBufferRef,
+    ) -> bool {
+        let Ok(dev_ref) = dev.clone_raw_ref().and_then(AvBufferRef::from_raw) else {
+            return false;
+        };
+        let Ok(mut dec) =
+            Self::open_with_hw_device(VideoCodecId::Av1, "av1", codec_ptr, backend, dev_ref)
+        else {
+            return false;
+        };
+        let mut out = Vec::new();
+        dec.decode(AV1_PROBE_KEYFRAME, 0, &mut out).is_ok() && !out.is_empty()
     }
 
     fn open_software(codec: VideoCodecId) -> Result<Self, VideoError> {
@@ -549,4 +606,54 @@ fn extract_as_nv12(
 
     debug_assert_eq!(out.format, PixelFormat::Nv12);
     Ok(out)
+}
+
+/// Minimal 8-bit 4:2:0 Main Profile 320×184 AV1 keyframe OBU (TD + Sequence Header + Frame).
+///
+/// FFmpeg's built-in `av1` hwaccel decoder has no software fallback and defers GPU capability
+/// checks until the first frame arrives: `avcodec_open2` succeeds on GPUs without AV1 decode
+/// (e.g. NVIDIA Pascal/Turing), then fails with `ENOSYS` on packet 0. Probing with this frame
+/// once per hardware backend lets [`FfmpegVideoDecoder::open`] fall back to `libdav1d`.
+const AV1_PROBE_KEYFRAME: &[u8] = &[
+    0x12, 0x00, 0x0a, 0x0e, 0x00, 0x00, 0x00, 0x04, 0x3c, 0xfe, 0xcc, 0x6a, 0xf9, 0x10, 0x20, 0x20,
+    0x10, 0x40, 0x32, 0x15, 0x10, 0x00, 0x83, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x28, 0xd1,
+    0xd5, 0x1b, 0x00, 0xe5, 0x6a, 0x19, 0x17, 0x53, 0xc4,
+];
+
+fn hw_av1_cache(backend: DecoderBackendKind) -> Option<&'static OnceLock<bool>> {
+    static CUDA: OnceLock<bool> = OnceLock::new();
+    static VAAPI: OnceLock<bool> = OnceLock::new();
+    static D3D11VA: OnceLock<bool> = OnceLock::new();
+    static QSV: OnceLock<bool> = OnceLock::new();
+    match backend {
+        DecoderBackendKind::Cuda => Some(&CUDA),
+        DecoderBackendKind::Vaapi => Some(&VAAPI),
+        DecoderBackendKind::D3d11va => Some(&D3D11VA),
+        DecoderBackendKind::Qsv => Some(&QSV),
+        DecoderBackendKind::Software => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn av1_decoder_with_prefer_hardware_decodes_keyframe_or_falls_back_to_software() {
+        let Ok(mut dec) = FfmpegVideoDecoder::open(VideoCodecId::Av1, true) else {
+            return;
+        };
+        dec.set_display_dimensions(320, 180);
+        let mut decoded = Vec::new();
+        dec.decode(AV1_PROBE_KEYFRAME, 0, &mut decoded)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "opened AV1 decoder ({}) failed on a valid keyframe: {e}",
+                    dec.backend_label()
+                )
+            });
+        assert_eq!(decoded.len(), 1);
+        assert_eq!((decoded[0].width, decoded[0].height), (320, 180));
+        assert_eq!(decoded[0].format, PixelFormat::Nv12);
+    }
 }

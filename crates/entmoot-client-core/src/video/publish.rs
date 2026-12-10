@@ -1266,10 +1266,13 @@ mod tests {
         };
         let capture = |pts| Arc::new(VideoFrame::new_bgra(2560, 1440, pts));
 
-        assert!(feed.offer(&capture(1)));
+        let first_frame = capture(1);
+        let throttled_frame = capture(2);
+        assert!(feed.offer(&first_frame));
+        // Throttled: too soon after the previous frame (check before waiting on the worker,
+        // whose 1440p conversion + sleep can exceed `PREVIEW_MIN_INTERVAL` in debug builds).
+        assert!(!feed.offer(&throttled_frame));
         assert_eq!(wait_for_generation(1), 1);
-        // Throttled: too soon after the previous frame.
-        assert!(!feed.offer(&capture(2)));
         let first = slot.latest().expect("preview frame");
         assert_eq!((first.width, first.height, first.pts_us), (1280, 720, 1));
         assert_eq!(first.frame.planes.len(), 2);

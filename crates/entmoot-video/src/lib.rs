@@ -630,4 +630,160 @@ mod tests {
         assert_eq!(decoded[0].format, PixelFormat::Nv12);
         assert_eq!((decoded[0].width, decoded[0].height), (320, 180));
     }
+
+    #[test]
+    fn hardware_encoder_mid_stream_pli_live_bitrate_and_444_roundtrip() {
+        let _hw_guard = HW_VIDEO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        for codec in [VideoCodecId::H264, VideoCodecId::Hevc, VideoCodecId::Av1] {
+            let cfg = VideoEncoderConfig {
+                codec,
+                width: 640,
+                height: 360,
+                fps_num: 60,
+                bitrate_kbps: 1_000,
+                gop_secs: 2,
+                chroma_444: false,
+                prefer_hardware: true,
+            };
+            let Ok(mut enc) = FfmpegVideoEncoder::open(cfg) else {
+                continue;
+            };
+            if !enc.is_hardware() {
+                continue;
+            }
+            assert!(enc.unrecognized_options().is_empty());
+
+            // 1. Every `encode()` call emits a packet immediately (0-frame lag), and a forced
+            //    PLI keyframe is self-contained so a brand-new decoder can join mid-stream.
+            let mut pli_packets = Vec::new();
+            for i in 0..8u32 {
+                if i == 5 {
+                    enc.request_keyframe();
+                }
+                let mut frame_pkts = Vec::new();
+                enc.encode(&synthetic_bgra_frame(640, 360, i), &mut frame_pkts)
+                    .unwrap();
+                assert_eq!(
+                    frame_pkts.len(),
+                    1,
+                    "{codec:?} ({}) frame {i} must emit 1 packet with 0-frame lag (got {})",
+                    enc.backend_label(),
+                    frame_pkts.len()
+                );
+                if i == 0 || i == 5 {
+                    assert!(
+                        frame_pkts[0].is_keyframe,
+                        "{codec:?} ({}) frame {i} must be a keyframe",
+                        enc.backend_label()
+                    );
+                }
+                if i >= 5 {
+                    pli_packets.extend(frame_pkts);
+                }
+            }
+
+            let Ok(mut fresh_dec) = FfmpegVideoDecoder::open(codec, true) else {
+                continue;
+            };
+            fresh_dec.set_display_dimensions(640, 360);
+            let mut decoded = Vec::new();
+            for (j, pkt) in pli_packets.iter().enumerate() {
+                let before = decoded.len();
+                fresh_dec
+                    .decode(&pkt.data, pkt.pts_us, &mut decoded)
+                    .unwrap();
+                assert_eq!(
+                    decoded.len(),
+                    before + 1,
+                    "{codec:?} ({}) mid-stream packet {j} must decode with 0-frame lag",
+                    fresh_dec.backend_label()
+                );
+                let src = synthetic_bgra_frame(640, 360, (5 + j) as u32);
+                let err = mean_luma_error(&src, decoded.last().unwrap());
+                assert!(
+                    err < 12.0,
+                    "{codec:?} ({}) mid-stream frame {j} luma error too high ({err:.1})",
+                    fresh_dec.backend_label()
+                );
+            }
+
+            // Decoder `reset()` followed by a fresh PLI keyframe recovers cleanly.
+            fresh_dec.reset();
+            enc.request_keyframe();
+            let mut reset_pkts = Vec::new();
+            let reset_src = synthetic_bgra_frame(640, 360, 8);
+            enc.encode(&reset_src, &mut reset_pkts).unwrap();
+            assert_eq!(reset_pkts.len(), 1);
+            assert!(reset_pkts[0].is_keyframe);
+            decoded.clear();
+            fresh_dec
+                .decode(&reset_pkts[0].data, reset_pkts[0].pts_us, &mut decoded)
+                .unwrap();
+            assert_eq!(decoded.len(), 1);
+            assert!(mean_luma_error(&reset_src, &decoded[0]) < 12.0);
+
+            // 2. Runtime bitrate change actually raises encoded bitrate (including NVENC in-place
+            //    reconfiguration without reopening).
+            let mut low_bytes = 0usize;
+            for i in 9..39u32 {
+                let mut pkts = Vec::new();
+                enc.encode(&synthetic_bgra_frame(640, 360, i), &mut pkts)
+                    .unwrap();
+                low_bytes += pkts.iter().map(|p| p.data.len()).sum::<usize>();
+            }
+            enc.set_bitrate_kbps(8_000).unwrap();
+            let mut high_bytes = 0usize;
+            for i in 39..69u32 {
+                let mut pkts = Vec::new();
+                enc.encode(&synthetic_bgra_frame(640, 360, i), &mut pkts)
+                    .unwrap();
+                high_bytes += pkts.iter().map(|p| p.data.len()).sum::<usize>();
+            }
+            assert!(
+                high_bytes > low_bytes * 2,
+                "{codec:?} ({}) set_bitrate_kbps(8000) did not raise bitrate (low={low_bytes} B, high={high_bytes} B)",
+                enc.backend_label()
+            );
+
+            // 3. 4:4:4 "Sharp Text" mode roundtrips cleanly through the hardware-preferred path.
+            let cfg_444 = VideoEncoderConfig {
+                codec,
+                width: 320,
+                height: 180,
+                fps_num: 60,
+                bitrate_kbps: 4_000,
+                gop_secs: 2,
+                chroma_444: true,
+                prefer_hardware: true,
+            };
+            if let Ok(mut enc444) = FfmpegVideoEncoder::open(cfg_444)
+                && let Ok(mut dec444) = FfmpegVideoDecoder::open(codec, true)
+            {
+                dec444.set_display_dimensions(320, 180);
+                let mut pkts = Vec::new();
+                for i in 0..4u32 {
+                    enc444
+                        .encode(&synthetic_bgra_frame(320, 180, i), &mut pkts)
+                        .unwrap();
+                }
+                enc444.flush(&mut pkts).unwrap();
+                assert!(!pkts.is_empty());
+                let mut out444 = Vec::new();
+                for (j, pkt) in pkts.iter().enumerate() {
+                    let before = out444.len();
+                    dec444.decode(&pkt.data, pkt.pts_us, &mut out444).unwrap();
+                    assert_eq!(out444.len(), before + 1);
+                    let src = synthetic_bgra_frame(320, 180, j as u32);
+                    let err = mean_luma_error(&src, out444.last().unwrap());
+                    assert!(
+                        err < 12.0,
+                        "{codec:?} 4:4:4 ({} -> {}) frame {j} luma error too high ({err:.1})",
+                        enc444.backend_label(),
+                        dec444.backend_label()
+                    );
+                }
+            }
+        }
+    }
 }

@@ -905,6 +905,10 @@ fn configure_backend_options(
             opts.set("tune", "ull");
             opts.set("rc", "cbr");
             opts.set("zerolatency", "1");
+            // FFmpeg's NVENC wrapper defaults `output_delay` to >0 frames even with
+            // `zerolatency=1`, holding packets until later frames arrive (breaking static-screen
+            // PLI re-encodes and adding latency). `delay=0` flushes each encoded frame at once.
+            opts.set("delay", "0");
             opts.set("forced-idr", "1");
             if ffmpeg_name != "av1_nvenc" {
                 opts.set("aud", "1");
