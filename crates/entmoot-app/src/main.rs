@@ -13,6 +13,7 @@
 mod attachments;
 mod channel_dialog;
 mod chat;
+mod icon;
 mod logging;
 mod stats;
 mod theme;
@@ -23,6 +24,7 @@ mod view;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use attachments::{ImageCache, PendingUploads, SaveState, inline_image};
@@ -31,10 +33,12 @@ use chat::{
     ChatApplyOutcome, ChatStore, EditTarget, MESSAGE_PAGE_LIMIT, MarkdownJob, ParsedMarkdown,
     ReplyTarget,
 };
-use entmoot_audio::{AudioDeviceInfo, MicTestSnapshot, NoiseSuppressionMode, VoiceDspConfig};
+use entmoot_audio::{
+    AudioDeviceInfo, MicTestSnapshot, NoiseSuppressionMode, SoundEffect, VoiceDspConfig,
+};
 use entmoot_client_core::{
     ClientCommand, ClientProfileStore, ClientUpdate, PttKey, PttStatus, SavedInputMode,
-    SavedServer, ScreenShareConfig, StreamQuality, UploadId, VideoFrameSlot,
+    SavedServer, ScreenShareConfig, StreamQuality, UpdateStatus, UploadId, VideoFrameSlot,
     VideoTelemetrySnapshot, VoiceTelemetrySnapshot, WebcamDeviceInfo, WebcamShareConfig,
     run_client_actor,
 };
@@ -63,14 +67,39 @@ const POPOUT_WINDOW_SIZE: Size = Size::new(960.0, 600.0);
 /// Minimum logical size of the video popout window (allows compact PiP resizing).
 const POPOUT_MIN_SIZE: Size = Size::new(360.0, 240.0);
 
+#[cfg(target_os = "linux")]
+fn window_platform_settings() -> window::settings::PlatformSpecific {
+    window::settings::PlatformSpecific {
+        application_id: "entmoot".to_string(),
+        ..window::settings::PlatformSpecific::default()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn window_platform_settings() -> window::settings::PlatformSpecific {
+    window::settings::PlatformSpecific::default()
+}
+
+/// Set when the user restarts to finish an update: once the UI has closed, `main` starts the
+/// updated app.
+static RESTART_AFTER_EXIT: AtomicBool = AtomicBool::new(false);
+
 fn main() -> iced::Result {
     logging::init(&profile_store().log_dir());
 
-    iced::daemon(EntmootApp::boot, EntmootApp::update, EntmootApp::view)
+    let result = iced::daemon(EntmootApp::boot, EntmootApp::update, EntmootApp::view)
         .title(EntmootApp::title)
         .theme(Theme::Dark)
         .subscription(EntmootApp::subscription)
-        .run()
+        .run();
+
+    if RESTART_AFTER_EXIT.load(Ordering::Relaxed) {
+        match entmoot_client_core::update::relaunch() {
+            Ok(()) => tracing::info!("started the updated app"),
+            Err(e) => tracing::warn!(error = %e, "failed to start the updated app"),
+        }
+    }
+    result
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,6 +218,14 @@ enum Message {
     SelectCaptureDevice(DeviceOption),
     SelectPlaybackDevice(DeviceOption),
     SelectWebcamDevice(DeviceOption),
+    /// Turns local notification sounds on or off.
+    ToggleSoundsEnabled,
+    /// Moves the notification sound volume slider; saved on release.
+    SoundVolumeDragged(f32),
+    /// Releases the notification sound volume slider, saving it and playing a preview cue.
+    SoundVolumeReleased,
+    /// Plays a sample notification sound from Settings.
+    PreviewSound(SoundEffect),
     /// Saves new resolution, framerate and bitrate settings for screen shares or the camera.
     SetStreamQuality(VideoStreamKind, StreamQuality),
     /// Moves a stream bitrate slider; saved when it is released.
@@ -197,6 +234,18 @@ enum Message {
     StreamBitrateReleased(VideoStreamKind),
     /// Shows or hides each stream's format, encoder, frame rates, bitrate and timings.
     ToggleStreamInfo,
+    /// Looks for a new release now.
+    CheckForUpdates,
+    /// Turns the automatic update checks on or off.
+    ToggleCheckForUpdates,
+    /// Downloads and installs the update the last check found.
+    InstallUpdate,
+    /// Closes the app and starts the updated one.
+    RestartToUpdate,
+    /// Hides the update banner until there is news about another update.
+    DismissUpdateBanner,
+    /// Copies the link to an update's release page.
+    CopyReleaseLink(String),
     RefreshDevicesPressed,
     ToggleMicTest,
     TrackVolumeChanged {
@@ -451,6 +500,8 @@ struct EntmootApp {
     popout_window: Option<window::Id>,
     /// Whether the popout window is pinned always-on-top.
     popout_on_top: bool,
+    /// Cached Entmoot app icon handle for in-app branding headers.
+    brand_icon: Option<iced::widget::image::Handle>,
     cmd_tx: Option<mpsc::UnboundedSender<ClientCommand>>,
     display_name_input: String,
     invite_uri_input: String,
@@ -479,12 +530,22 @@ struct EntmootApp {
     capture_device_id: Option<String>,
     playback_device_id: Option<String>,
     webcam_device_id: Option<String>,
+    /// Whether local notification sounds play for voice and chat events.
+    sounds_enabled: bool,
+    /// Linear notification sound volume (`0.0..=1.0`).
+    sound_volume: f32,
     /// Resolution, framerate and bitrate for screen shares.
     screen_quality: StreamQuality,
     /// Resolution, framerate and bitrate for the camera.
     webcam_quality: StreamQuality,
     /// Whether the sharing line, the stream list and video tiles show stream details.
     show_stream_info: bool,
+    /// What the core knows about app updates.
+    update_status: UpdateStatus,
+    /// The user put off the update banner ("Later"), until there is news about another update.
+    update_banner_dismissed: bool,
+    /// Look for a new release at startup and every 12 hours.
+    check_for_updates: bool,
     /// Whether the next screen share can skip the OS source picker (see
     /// [`ClientUpdate::ScreenShareSourceRemembered`]).
     screen_source_remembered: bool,
@@ -511,6 +572,8 @@ impl EntmootApp {
         let (main_window, open_main) = window::open(window::Settings {
             size: MAIN_WINDOW_SIZE,
             position: window::Position::Centered,
+            icon: icon::window_icon(),
+            platform_specific: window_platform_settings(),
             ..window::Settings::default()
         });
         (
@@ -518,6 +581,7 @@ impl EntmootApp {
                 main_window,
                 popout_window: None,
                 popout_on_top: false,
+                brand_icon: icon::brand_handle(),
                 cmd_tx: None,
                 display_name_input: String::new(),
                 invite_uri_input: String::new(),
@@ -543,9 +607,14 @@ impl EntmootApp {
                 capture_device_id: None,
                 playback_device_id: None,
                 webcam_device_id: None,
+                sounds_enabled: true,
+                sound_volume: 0.75,
                 screen_quality: StreamQuality::SCREEN_DEFAULT,
                 webcam_quality: StreamQuality::WEBCAM_DEFAULT,
                 show_stream_info: false,
+                update_status: UpdateStatus::Unknown,
+                update_banner_dismissed: false,
+                check_for_updates: true,
                 screen_source_remembered: false,
                 mic_test_running: false,
                 mic_test_snapshot: MicTestSnapshot::default(),
@@ -799,6 +868,8 @@ impl EntmootApp {
             size: POPOUT_WINDOW_SIZE,
             min_size: Some(POPOUT_MIN_SIZE),
             resizable: true,
+            icon: icon::window_icon(),
+            platform_specific: window_platform_settings(),
             ..window::Settings::default()
         });
         self.popout_window = Some(id);
@@ -1504,6 +1575,25 @@ impl EntmootApp {
                 self.webcam_device_id = opt.id.clone();
                 self.send_cmd(ClientCommand::SetWebcamDevice(opt.id));
             }
+            Message::ToggleSoundsEnabled => {
+                self.sounds_enabled = !self.sounds_enabled;
+                self.send_cmd(ClientCommand::SetSoundsEnabled(self.sounds_enabled));
+                if self.sounds_enabled {
+                    self.send_cmd(ClientCommand::PreviewSound(SoundEffect::Unmute));
+                }
+            }
+            Message::SoundVolumeDragged(volume) => {
+                self.sound_volume = volume.clamp(0.0, 1.0);
+            }
+            Message::SoundVolumeReleased => {
+                self.send_cmd(ClientCommand::SetSoundVolume(self.sound_volume));
+                if self.sounds_enabled {
+                    self.send_cmd(ClientCommand::PreviewSound(SoundEffect::MessageReceived));
+                }
+            }
+            Message::PreviewSound(effect) => {
+                self.send_cmd(ClientCommand::PreviewSound(effect));
+            }
             Message::SetStreamQuality(kind, quality) => {
                 *self.stream_quality_mut(kind) = quality;
                 self.send_cmd(ClientCommand::SetStreamQuality { kind, quality });
@@ -1518,6 +1608,25 @@ impl EntmootApp {
             Message::ToggleStreamInfo => {
                 self.show_stream_info = !self.show_stream_info;
                 self.send_cmd(ClientCommand::SetShowStreamInfo(self.show_stream_info));
+            }
+            Message::CheckForUpdates => self.send_cmd(ClientCommand::CheckForUpdates),
+            Message::ToggleCheckForUpdates => {
+                self.check_for_updates = !self.check_for_updates;
+                self.send_cmd(ClientCommand::SetCheckForUpdates(self.check_for_updates));
+            }
+            Message::InstallUpdate => {
+                self.update_banner_dismissed = false;
+                self.send_cmd(ClientCommand::InstallUpdate);
+            }
+            Message::RestartToUpdate => {
+                tracing::info!("closing to restart into the updated app");
+                RESTART_AFTER_EXIT.store(true, Ordering::Relaxed);
+                return iced::exit();
+            }
+            Message::DismissUpdateBanner => self.update_banner_dismissed = true,
+            Message::CopyReleaseLink(url) => {
+                self.status_toast = Some("Release link copied to clipboard".into());
+                return clipboard::write(url);
             }
             Message::RefreshDevicesPressed => {
                 self.send_cmd(ClientCommand::RefreshDevices);
@@ -1661,6 +1770,12 @@ impl EntmootApp {
 
     fn apply_core_update(&mut self, update: ClientUpdate) -> Task<Message> {
         match update {
+            ClientUpdate::UpdateStatus(status) => {
+                if update_news(&self.update_status, &status) {
+                    self.update_banner_dismissed = false;
+                }
+                self.update_status = status;
+            }
             ClientUpdate::ProfileLoaded {
                 config,
                 public_key_short,
@@ -1674,6 +1789,8 @@ impl EntmootApp {
                 self.capture_device_id = config.capture_device_id;
                 self.playback_device_id = config.playback_device_id;
                 self.webcam_device_id = config.webcam_device_id;
+                self.sounds_enabled = config.sounds_enabled;
+                self.sound_volume = config.sound_volume.clamp(0.0, 1.0);
                 self.screen_quality = config
                     .screen_share_quality
                     .sanitized(VideoStreamKind::VideoStreamScreen);
@@ -1681,6 +1798,7 @@ impl EntmootApp {
                     .webcam_quality
                     .sanitized(VideoStreamKind::VideoStreamWebcam);
                 self.show_stream_info = config.show_stream_info;
+                self.check_for_updates = config.check_for_updates;
                 self.screen_source_remembered = config.screen_share_restore_token.is_some();
                 self.saved_servers = config.servers;
                 self.public_key_short = public_key_short;
@@ -2334,6 +2452,32 @@ impl EntmootApp {
     }
 }
 
+/// Whether `new` says something the user hasn't put off yet: another version, or that an update
+/// finished or failed installing.
+fn update_news(old: &UpdateStatus, new: &UpdateStatus) -> bool {
+    let version = |status: &UpdateStatus| match status {
+        UpdateStatus::Available(u)
+        | UpdateStatus::Installing(u)
+        | UpdateStatus::Ready(u)
+        | UpdateStatus::Downloading { update: u, .. }
+        | UpdateStatus::Failed {
+            update: Some(u), ..
+        } => Some(u.version.clone()),
+        _ => None,
+    };
+    let finished = |status: &UpdateStatus| {
+        matches!(
+            status,
+            UpdateStatus::Ready(_)
+                | UpdateStatus::Failed {
+                    update: Some(_),
+                    ..
+                }
+        )
+    };
+    version(new).is_some() && (version(old) != version(new) || (finished(new) && old != new))
+}
+
 /// The profile at `ENTMOOT_PROFILE_DIR`, else the named profile `ENTMOOT_PROFILE`, else the
 /// OS-standard one.
 ///
@@ -2444,6 +2588,36 @@ mod tests {
             track_id,
             frame_slot: VideoFrameSlot::default(),
         })
+    }
+
+    #[test]
+    fn a_put_off_update_banner_returns_only_with_news() {
+        let (mut app, _) = EntmootApp::boot();
+        let update = |version: &str| entmoot_client_core::AvailableUpdate {
+            version: version.into(),
+            page_url: format!("https://github.com/prokie/entmoot/releases/tag/v{version}"),
+            installable: true,
+        };
+        let status = |status| core_update(ClientUpdate::UpdateStatus(status));
+        let shown = |app: &EntmootApp| app.view_update_banner().is_some();
+
+        let _ = app.update(status(UpdateStatus::Available(update("0.2.0"))));
+        assert!(shown(&app));
+        let _ = app.update(Message::DismissUpdateBanner);
+        assert!(!shown(&app));
+
+        // The next background check finds the same release.
+        let _ = app.update(status(UpdateStatus::Available(update("0.2.0"))));
+        assert!(!shown(&app));
+
+        let _ = app.update(status(UpdateStatus::Available(update("0.3.0"))));
+        assert!(shown(&app), "a newer release");
+
+        let _ = app.update(Message::InstallUpdate);
+        let _ = app.update(status(UpdateStatus::Ready(update("0.3.0"))));
+        let _ = app.update(Message::DismissUpdateBanner);
+        assert!(!shown(&app));
+        assert!(matches!(app.update_status, UpdateStatus::Ready(_)));
     }
 
     #[test]

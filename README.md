@@ -92,6 +92,8 @@ git tag v0.1.0 && git push origin v0.1.0
 
 The `Release` workflow builds `entmoot-<version>-windows-x64.zip` (app, server, FFmpeg and MSVC runtime DLLs) and a static `entmoot-server-<version>-linux-x64.tar.gz`, and attaches them to a draft GitHub release with notes from `git cliff`. Publish the draft by hand. Running the workflow manually builds the files without a release.
 
+The Windows app from this workflow updates itself. It checks the latest published release at startup and every 12 hours (drafts and pre-releases are never offered), and on **Update** it downloads `entmoot-<version>-windows-x64.zip`, checks it against the release's `SHA256SUMS.txt` and replaces its files, which take effect on restart. Keep those file names. Other builds only say that a new release exists.
+
 ## Test
 
 ```sh

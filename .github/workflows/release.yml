@@ -69,6 +69,9 @@ jobs:
           key: release-windows-x64
 
       - name: Build
+        env:
+          # The package the app ships in, so it can install this package from later releases.
+          ENTMOOT_RELEASE_PACKAGE: windows-x64
         run: cargo build --release --locked -p entmoot-app -p entmoot-server
 
       - name: Package

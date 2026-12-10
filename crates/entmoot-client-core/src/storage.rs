@@ -89,6 +89,12 @@ pub struct ClientConfig {
     /// Show each stream's format, encoder, frame rates, bitrate and timings in the UI. Off by
     /// default for a cleaner view.
     pub show_stream_info: bool,
+    /// Look for a new release at startup and every 12 hours.
+    pub check_for_updates: bool,
+    /// Play local notification sounds for voice call and chat events.
+    pub sounds_enabled: bool,
+    /// Linear playback volume for notification sounds (`0.0..=1.0`, default `0.75`).
+    pub sound_volume: f32,
     /// Selected microphone gating mode (`VoiceActivity`, `PushToTalk`, or `OpenMic`).
     pub input_mode: SavedInputMode,
     /// VAD gate open threshold in dBFS (`-65.0..=-10.0`, default `-40.0`).
@@ -121,6 +127,9 @@ impl Default for ClientConfig {
             screen_share_quality: StreamQuality::SCREEN_DEFAULT,
             webcam_quality: StreamQuality::WEBCAM_DEFAULT,
             show_stream_info: false,
+            check_for_updates: true,
+            sounds_enabled: true,
+            sound_volume: 0.75,
             input_mode: SavedInputMode::default(),
             vad_threshold_dbfs: -40.0,
             ptt_key: PttKey::default(),
@@ -246,6 +255,11 @@ impl ClientProfileStore {
         self.cache_dir.join("images")
     }
 
+    /// Directory for downloaded app updates, which can be deleted at any time.
+    pub fn update_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("updates")
+    }
+
     /// Path to the persisted PKCS#8 PEM Ed25519 private key file.
     pub fn identity_path(&self) -> PathBuf {
         self.data_dir.join("identity.pem")
@@ -347,6 +361,9 @@ mod tests {
         assert_eq!(old.screen_share_quality, StreamQuality::SCREEN_DEFAULT);
         assert_eq!(old.webcam_quality, StreamQuality::WEBCAM_DEFAULT);
         assert!(!old.show_stream_info, "stream information starts hidden");
+        assert!(old.check_for_updates, "update checks start on");
+        assert!(old.sounds_enabled, "notification sounds start on");
+        assert!((old.sound_volume - 0.75).abs() < 1e-6);
 
         // A table missing some values still parses instead of resetting the whole config.
         let partial: ClientConfig =

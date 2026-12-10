@@ -69,6 +69,8 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [x] Server packaging: static musl `entmoot-server` Docker image, `docker-compose.yml` and a hardened systemd unit (`deploy/`); graceful shutdown on SIGTERM.
 - [x] Release workflow: on a `v*` tag, a portable Windows zip (app + server + FFmpeg and MSVC runtime DLLs) and a static Linux server tarball, attached to a draft release. Not yet run on GitHub.
 - [x] App log file (`<data dir>/logs/entmoot-app.log`, previous run kept) with logged panics; Windows release builds have no console window.
+- [x] Self-update: the app checks the latest GitHub release at startup and every 12 hours (Settings → Updates turns that off), shows a banner, and the Windows package from the release workflow installs the new zip in place after checking it against `SHA256SUMS.txt`, then restarts on request. Running files are renamed aside and deleted on the next start. Other builds link to the release page.
+- [ ] Signed updates: sign release packages with a key kept offline and embedded in the app, so a compromised GitHub account or release can't push an update. Today an update is trusted like a manual download (HTTPS and the release's checksums).
 - [ ] Packaging, still open: Linux app (AppImage or Flatpak, which must bundle or match FFmpeg 6.1+), Windows installer and code signing (SmartScreen warns today), a published Docker image.
 - [x] Docs: self-hosting guide (`docs/self-hosting.md`).
 - [ ] Docs: protocol spec and ADRs (`docs/`).

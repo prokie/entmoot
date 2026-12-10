@@ -14,6 +14,7 @@ pub mod io;
 pub mod jitter;
 pub mod mic_test;
 pub mod mixer;
+pub mod sounds;
 pub mod vad;
 
 pub use backend::{NativeAudioBackend, default_backend};
@@ -34,4 +35,5 @@ pub use mic_test::{LocalMicTest, LocalMicTestHandle, MicTestError, MicTestSnapsh
 pub use mixer::{
     AudioMixer, MAX_TRACK_VOLUME, SPEAKING_RMS_THRESHOLD, SoftLimiter, TrackActivity, TrackControl,
 };
+pub use sounds::{SoundEffect, SoundPlayer};
 pub use vad::{GateDecision, InputMode, VoiceActivityGate};

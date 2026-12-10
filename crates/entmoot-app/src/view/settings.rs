@@ -1,6 +1,6 @@
-//! Settings screen: devices, voice, mic test and stream quality.
+//! Settings screen: devices, voice, mic test, stream quality and updates.
 
-use entmoot_audio::{AudioDeviceKind, NoiseSuppressionMode};
+use entmoot_audio::{AudioDeviceKind, NoiseSuppressionMode, SoundEffect};
 use entmoot_client_core::{PttKey, PttStatus, SavedInputMode, StreamQuality};
 use entmoot_proto::wire::VideoStreamKind;
 use iced::widget::{
@@ -474,6 +474,72 @@ impl EntmootApp {
         .width(Length::Fill)
         .style(theme::card_style);
 
+        let sounds_card = container(
+            column![
+                row![
+                    column![
+                        text("Notification Sounds")
+                            .size(16)
+                            .color(theme::TEXT_PRIMARY),
+                        text("Play audio cues when joining or leaving voice calls, muting, deafening, and sending or receiving messages.")
+                            .size(12)
+                            .color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(
+                        text(if self.sounds_enabled { "On" } else { "Off" }).size(12),
+                    )
+                    .padding([5, 12])
+                    .style(theme::toggle_button(false, self.sounds_enabled))
+                    .on_press(Message::ToggleSoundsEnabled),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    text("Volume").size(12).color(theme::TEXT_MUTED).width(60),
+                    slider(
+                        0.0_f32..=1.0_f32,
+                        self.sound_volume,
+                        Message::SoundVolumeDragged,
+                    )
+                    .step(0.05_f32)
+                    .on_release(Message::SoundVolumeReleased),
+                    text(format!("{:.0}%", self.sound_volume * 100.0))
+                        .size(12)
+                        .color(theme::TEXT_PRIMARY)
+                        .width(42),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    text("Preview:").size(12).color(theme::TEXT_MUTED),
+                    button(text("Voice Join").size(12))
+                        .padding([4, 9])
+                        .style(theme::toggle_button(false, false))
+                        .on_press(Message::PreviewSound(SoundEffect::VoiceJoin)),
+                    button(text("Voice Leave").size(12))
+                        .padding([4, 9])
+                        .style(theme::toggle_button(false, false))
+                        .on_press(Message::PreviewSound(SoundEffect::VoiceLeave)),
+                    button(text("Message").size(12))
+                        .padding([4, 9])
+                        .style(theme::toggle_button(false, false))
+                        .on_press(Message::PreviewSound(SoundEffect::MessageReceived)),
+                    button(text("Sent").size(12))
+                        .padding([4, 9])
+                        .style(theme::toggle_button(false, false))
+                        .on_press(Message::PreviewSound(SoundEffect::MessageSent)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(theme::card_style);
+
         let streaming_card = container(
             column![
                 text("Streaming").size(16).color(theme::TEXT_PRIMARY),
@@ -521,7 +587,9 @@ impl EntmootApp {
             gating_card,
             dsp_card,
             mic_test_card,
+            sounds_card,
             streaming_card,
+            self.view_update_settings(),
         ]
         .spacing(14)
         .max_width(760)

@@ -7,11 +7,12 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use entmoot_audio::{
     AudioAppSource, AudioBackend, AudioDeviceInfo, AudioProfile, FrameDurationMode, InputMode,
-    LocalMicTest, MicTestSnapshot, StreamConfig, VoiceDspConfig, default_backend,
+    LocalMicTest, MicTestSnapshot, SoundEffect, SoundPlayer, StreamConfig, VoiceDspConfig,
+    default_backend,
 };
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
@@ -19,7 +20,7 @@ use entmoot_proto::media::VideoCodecId;
 use entmoot_proto::wire::{
     AuthErrorCode, ChannelInfo, ChannelKind, ChatEvent, ChatMessage, NewAttachment, ReadStateInfo,
     Role, StartVideoStreamRequest, UserInfo, VideoStreamInfo, VideoStreamKind,
-    VoiceChannelParticipants, VoiceParticipant, voice_room_event,
+    VoiceChannelParticipants, VoiceParticipant, chat_event, voice_room_event,
 };
 use entmoot_video::{
     CaptureConfig, CaptureError, CaptureTargetInfo, FfmpegVideoEncoder, VideoCapabilities,
@@ -39,6 +40,7 @@ use crate::client::{ChannelChanges, ClientError, ClientSession, ServerEvent};
 use crate::identity::ClientIdentity;
 use crate::ptt::{GlobalPttListener, PttKey, PttStatus};
 use crate::storage::{ClientConfig, ClientProfileStore, SavedInputMode, SavedServer};
+use crate::update::{self, UpdateStatus, Updater};
 use crate::video::{
     AttachedStreamAudio, ScreenShareConfig, StreamQuality, VideoFrameSlot, VideoPublishEngine,
     VideoPublishStartParams, VideoTelemetrySnapshot, VideoViewerManager, WebcamShareConfig,
@@ -99,6 +101,12 @@ pub enum ClientCommand {
     SetCaptureDevice(Option<String>),
     /// Select OS speaker/headset device (`None` = system default) and restart active audio if needed.
     SetPlaybackDevice(Option<String>),
+    /// Enable or disable local notification sounds for voice and chat events, and persist it.
+    SetSoundsEnabled(bool),
+    /// Adjust local notification sound volume (`0.0..=1.0`) and persist it.
+    SetSoundVolume(f32),
+    /// Play a notification sound cue immediately at the configured volume (e.g. from Settings).
+    PreviewSound(SoundEffect),
     /// Re-enumerate available PipeWire / WASAPI audio input and output devices.
     RefreshDevices,
     /// Start local mic -> DSP -> VAD/PTT -> Opus -> speaker loopback test in Settings.
@@ -250,6 +258,14 @@ pub enum ClientCommand {
     },
     /// Save whether the UI shows each stream's format, encoder, frame rates, bitrate and timings.
     SetShowStreamInfo(bool),
+    /// Look for a new release now, answered with [`ClientUpdate::UpdateStatus`].
+    CheckForUpdates,
+    /// Save whether to look for a new release at startup and every 12 hours. Turning it on
+    /// checks at once.
+    SetCheckForUpdates(bool),
+    /// Download and install the release the last check found, if this build can install it.
+    /// The new version runs from the next start.
+    InstallUpdate,
     /// Open OS webcam capture and begin publishing a live webcam video stream.
     StartWebcam(WebcamShareConfig),
     /// Stop the local user's active webcam stream.
@@ -280,6 +296,8 @@ pub enum ClientCommand {
 /// State transitions and live snapshots emitted by the headless client actor to the UI.
 #[derive(Debug, Clone)]
 pub enum ClientUpdate {
+    /// What is known about app updates changed.
+    UpdateStatus(UpdateStatus),
     /// Initial persisted config and Ed25519 identity loaded on startup.
     ProfileLoaded {
         /// Loaded client preferences and saved servers.
@@ -1067,6 +1085,13 @@ pub async fn run_client_actor(
     let video_capabilities = tokio::task::spawn_blocking(probe_capabilities)
         .await
         .unwrap_or_default();
+    let (updater, mut update_event_rx) = Updater::new(store.update_cache_dir());
+    update::spawn_cleanup();
+
+    let sound_player = SoundPlayer::new(
+        Arc::new(default_backend()),
+        config.playback_device_id.clone(),
+    );
 
     let mut actor = ActorState {
         store,
@@ -1074,6 +1099,8 @@ pub async fn run_client_actor(
         config,
         servers: Servers::default(),
         mic_test: None,
+        sound_player,
+        last_deafen_cue: None,
         ptt_listener: None,
         ptt_event_tx,
         video_pli_tx,
@@ -1089,6 +1116,7 @@ pub async fn run_client_actor(
         stream_ducking_enabled: true,
         stream_ducking_gain: 0.35,
         audio_reconnecting: false,
+        updater,
         update_tx,
     };
 
@@ -1106,6 +1134,11 @@ pub async fn run_client_actor(
 
     let mut telemetry_tick = tokio::time::interval(Duration::from_millis(50));
     telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut update_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + update::FIRST_CHECK_DELAY,
+        update::CHECK_INTERVAL,
+    );
+    update_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         actor.close_idle_background().await;
@@ -1143,6 +1176,20 @@ pub async fn run_client_actor(
             maybe_done = reconnect_rx.recv() => {
                 if let Some(done) = maybe_done {
                     actor.finish_reconnect(done).await;
+                }
+            }
+            _ = update_tick.tick() => {
+                if actor.config.check_for_updates
+                    && let Some(status) = actor.updater.check(false)
+                {
+                    actor.update_tx.emit(ClientUpdate::UpdateStatus(status)).await;
+                }
+            }
+            maybe_event = update_event_rx.recv() => {
+                if let Some(event) = maybe_event
+                    && let Some(status) = actor.updater.handle(event)
+                {
+                    actor.update_tx.emit(ClientUpdate::UpdateStatus(status)).await;
                 }
             }
             maybe_event = next_server_event(actor.servers.viewed.as_mut()) => {
@@ -1196,6 +1243,7 @@ pub async fn run_client_actor(
 
     // Clean shutdown when UI exits.
     actor.ptt_listener = None;
+    actor.sound_player.stop();
     if let Some(test) = actor.mic_test.take() {
         test.stop();
     }
@@ -1236,6 +1284,10 @@ struct ActorState {
     config: ClientConfig,
     servers: Servers,
     mic_test: Option<LocalMicTest>,
+    sound_player: SoundPlayer,
+    /// When a deafen/undeafen cue last played, to avoid stacking an unmute cue on top of
+    /// undeafen when unmuting automatically clears deafen.
+    last_deafen_cue: Option<Instant>,
     ptt_listener: Option<GlobalPttListener>,
     ptt_event_tx: mpsc::Sender<bool>,
     video_pli_tx: mpsc::UnboundedSender<u32>,
@@ -1254,10 +1306,18 @@ struct ActorState {
     /// Whether the voice engine was reopening a microphone or speakers at the last telemetry
     /// tick; the device list is refreshed when that changes.
     audio_reconnecting: bool,
+    /// App update checks and installs.
+    updater: Updater,
     update_tx: UpdateSender,
 }
 
 impl ActorState {
+    fn play_sound(&self, effect: SoundEffect) {
+        if self.config.sounds_enabled {
+            self.sound_player.play(effect, self.config.sound_volume);
+        }
+    }
+
     fn voice_profile(&self, bitrate_kbps: u32) -> AudioProfile {
         if self.config.stereo_voice {
             AudioProfile::VoiceStereo { bitrate_kbps }
@@ -1534,7 +1594,7 @@ impl ActorState {
                 // Reconnecting closes the viewed server first. Another viewed server stays
                 // connected until this one is, and is then set aside.
                 if let Some(prev) = self.servers.viewed.take_if(|c| is_target(c)) {
-                    self.close_connection(prev).await;
+                    self.close_connection(prev, true).await;
                 }
 
                 let target = uri.socket_host_port();
@@ -1591,7 +1651,7 @@ impl ActorState {
 
             ClientCommand::Disconnect => {
                 if let Some(conn) = self.servers.viewed.take() {
-                    self.close_connection(conn).await;
+                    self.close_connection(conn, true).await;
                 }
                 if let Some(r) = self.servers.viewed_reconnect.take() {
                     info!(server = %r.server_name, "stopped reconnecting to the server");
@@ -1631,7 +1691,7 @@ impl ActorState {
                         server = conn.session.server_name(),
                         "leaving voice on the background server to join another"
                     );
-                    self.close_connection(conn).await;
+                    self.close_connection(conn, false).await;
                 }
                 if let Some(r) = self.servers.background_reconnect.take() {
                     info!(
@@ -1644,24 +1704,46 @@ impl ActorState {
             }
 
             ClientCommand::LeaveVoice => {
+                let mut had_voice = false;
                 if let Some(conn) = self.servers.voice_server_mut() {
                     if let Some(voice) = conn.voice.take() {
                         voice.shutdown();
+                        had_voice = true;
                     }
                     let _ = conn.session.leave_voice().await;
                 }
                 // A call being reconnected ends too.
                 if let Some(r) = self.servers.background_reconnect.take() {
                     info!(server = %r.server_name, "left voice; stopped reconnecting to its server");
+                    had_voice = true;
                 }
-                if let Some(r) = self.servers.viewed_reconnect.as_mut() {
-                    r.voice_channel_id = None;
+                if let Some(r) = self.servers.viewed_reconnect.as_mut()
+                    && r.voice_channel_id.take().is_some()
+                {
+                    had_voice = true;
+                }
+                if had_voice {
+                    self.play_sound(SoundEffect::VoiceLeave);
                 }
                 self.update_tx.emit(ClientUpdate::VoiceLeft).await;
             }
 
             ClientCommand::SetSelfMuted(muted) => {
+                let changed = self.self_muted != muted;
                 self.self_muted = muted;
+                if changed {
+                    let just_undeafened = !muted
+                        && self
+                            .last_deafen_cue
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(100));
+                    if !just_undeafened {
+                        self.play_sound(if muted {
+                            SoundEffect::Mute
+                        } else {
+                            SoundEffect::Unmute
+                        });
+                    }
+                }
                 if let Some(conn) = self.servers.voice_server_mut()
                     && let Some(voice) = conn.voice.as_mut()
                 {
@@ -1689,9 +1771,18 @@ impl ActorState {
             }
 
             ClientCommand::SetSelfDeafened(deafened) => {
+                let changed = self.self_deafened != deafened;
                 self.self_deafened = deafened;
                 if self.self_deafened {
                     self.self_muted = true;
+                }
+                if changed {
+                    self.last_deafen_cue = Some(Instant::now());
+                    self.play_sound(if deafened {
+                        SoundEffect::Deafen
+                    } else {
+                        SoundEffect::Undeafen
+                    });
                 }
                 if let Some(conn) = self.servers.voice_server_mut()
                     && let Some(voice) = conn.voice.as_mut()
@@ -1776,7 +1867,32 @@ impl ActorState {
             ClientCommand::SetPlaybackDevice(device_id) => {
                 self.config.playback_device_id = device_id;
                 let _ = self.store.save_config(&self.config);
+                self.sound_player
+                    .set_device(self.config.playback_device_id.clone());
                 self.restart_active_audio_streams().await;
+            }
+
+            ClientCommand::SetSoundsEnabled(enabled) => {
+                self.config.sounds_enabled = enabled;
+                if let Err(e) = self.store.save_config(&self.config) {
+                    warn!(error = %e, "failed to persist client config");
+                }
+                info!(enabled, "saved notification sounds setting");
+            }
+
+            ClientCommand::SetSoundVolume(volume) => {
+                self.config.sound_volume = volume.clamp(0.0, 1.0);
+                if let Err(e) = self.store.save_config(&self.config) {
+                    warn!(error = %e, "failed to persist client config");
+                }
+                debug!(
+                    volume = self.config.sound_volume,
+                    "saved notification sound volume"
+                );
+            }
+
+            ClientCommand::PreviewSound(effect) => {
+                self.sound_player.play(effect, self.config.sound_volume);
             }
 
             ClientCommand::RefreshDevices => {
@@ -1945,14 +2061,17 @@ impl ActorState {
                 let Some(conn) = self.servers.viewed.as_mut() else {
                     return;
                 };
-                if let Err(e) = conn
+                match conn
                     .session
                     .send_message_with_attachments(channel_id, content, reply_to_id, attachments)
                     .await
                 {
-                    self.update_tx
-                        .emit(ClientUpdate::Error(format!("Send message failed: {e}")))
-                        .await;
+                    Ok(_) => self.play_sound(SoundEffect::MessageSent),
+                    Err(e) => {
+                        self.update_tx
+                            .emit(ClientUpdate::Error(format!("Send message failed: {e}")))
+                            .await;
+                    }
                 }
             }
 
@@ -2110,6 +2229,35 @@ impl ActorState {
                 debug!(show, "saved stream information visibility");
             }
 
+            ClientCommand::CheckForUpdates => {
+                if let Some(status) = self.updater.check(true) {
+                    self.update_tx
+                        .emit(ClientUpdate::UpdateStatus(status))
+                        .await;
+                }
+            }
+
+            ClientCommand::SetCheckForUpdates(enabled) => {
+                self.config.check_for_updates = enabled;
+                if let Err(e) = self.store.save_config(&self.config) {
+                    warn!(error = %e, "failed to persist client config");
+                }
+                info!(enabled, "saved automatic update checks");
+                if enabled && let Some(status) = self.updater.check(false) {
+                    self.update_tx
+                        .emit(ClientUpdate::UpdateStatus(status))
+                        .await;
+                }
+            }
+
+            ClientCommand::InstallUpdate => {
+                if let Some(status) = self.updater.install() {
+                    self.update_tx
+                        .emit(ClientUpdate::UpdateStatus(status))
+                        .await;
+                }
+            }
+
             ClientCommand::StartWebcam(config) => {
                 self.begin_start_webcam(config).await;
             }
@@ -2240,12 +2388,12 @@ impl ActorState {
         voice
             .active_streams
             .retain(|s| s.video_track_id != info.video_track_id);
+        let streams = voice.active_streams.clone();
         self.update_tx.emit(stream.stopped()).await;
         self.update_tx
-            .emit(ClientUpdate::VideoStreamsUpdated(
-                voice.active_streams.clone(),
-            ))
+            .emit(ClientUpdate::VideoStreamsUpdated(streams))
             .await;
+        self.play_sound(SoundEffect::StreamStop);
     }
 
     /// Whether a capture for `stream` is starting (e.g. its OS picker is open).
@@ -2561,6 +2709,7 @@ impl ActorState {
                     self.update_tx
                         .emit(ClientUpdate::VideoStreamsUpdated(streams))
                         .await;
+                    self.play_sound(SoundEffect::StreamStart);
                 }
             }
             Err(e) => {
@@ -2603,6 +2752,18 @@ impl ActorState {
             // comes back to the background server.
             Some(ServerEvent::Chat(ev)) => {
                 if viewed {
+                    let is_incoming_message = matches!(
+                        &ev.event,
+                        Some(chat_event::Event::MessageCreated(msg))
+                            if self
+                                .servers
+                                .viewed
+                                .as_ref()
+                                .is_some_and(|c| msg.author_id != c.session.self_user().id)
+                    );
+                    if is_incoming_message {
+                        self.play_sound(SoundEffect::MessageReceived);
+                    }
                     self.update_tx.emit(ClientUpdate::ChatEvent(ev)).await;
                 }
             }
@@ -2646,7 +2807,7 @@ impl ActorState {
         {
             warn!(error = %e, "failed to persist client config");
         }
-        self.close_connection(conn).await;
+        self.close_connection(conn, true).await;
         if slot == Slot::Viewed {
             self.update_tx
                 .emit(ClientUpdate::Disconnected { reason: None })
@@ -2698,9 +2859,12 @@ impl ActorState {
     }
 
     /// Closes `conn`, ending our voice call on it, if any.
-    async fn close_connection(&self, conn: ActiveConnection) {
+    async fn close_connection(&self, conn: ActiveConnection, play_leave_sound: bool) {
         if let Some(voice) = conn.voice {
             voice.shutdown();
+            if play_leave_sound {
+                self.play_sound(SoundEffect::VoiceLeave);
+            }
             self.update_tx.emit(ClientUpdate::VoiceLeft).await;
         }
         conn.session.close().await;
@@ -2721,7 +2885,7 @@ impl ActorState {
         prev.attachments.stop_all();
         if let Some(older) = self.servers.background.replace(prev) {
             error!("voice calls on two servers; ending the older one");
-            self.close_connection(older).await;
+            self.close_connection(older, true).await;
         }
     }
 
@@ -2742,7 +2906,7 @@ impl ActorState {
             return;
         };
         if let Some(prev) = self.servers.viewed.take() {
-            self.close_connection(prev).await;
+            self.close_connection(prev, false).await;
         }
         if let Some(prev) = self.servers.viewed_reconnect.take() {
             self.set_aside_reconnect(prev);
@@ -2891,6 +3055,7 @@ impl ActorState {
                 bitrate_kbps,
             })
             .await;
+        self.play_sound(SoundEffect::VoiceJoin);
         true
     }
 
@@ -2915,6 +3080,7 @@ impl ActorState {
         // The UI keeps showing the call while we rejoin it.
         if let Some(voice) = conn.voice {
             voice.shutdown();
+            self.play_sound(SoundEffect::VoiceLeave);
         }
         conn.session.close().await;
         self.update_tx
@@ -3059,18 +3225,23 @@ impl ActorState {
         conn.voice_channels
             .retain(|v| channels.iter().any(|c| c.id == v.channel_id));
         conn.channels = channels.clone();
+        let mut left_voice = false;
         if let Some(channel_id) = conn.voice.as_ref().map(|v| v.channel_id.clone())
             && !channels.iter().any(|c| c.id == channel_id)
         {
             info!(%channel_id, "voice channel was deleted; leaving voice");
             if let Some(voice) = conn.voice.take() {
                 voice.shutdown();
+                left_voice = true;
             }
             // Normally a no-op, as the server already removed us from the room.
             if let Err(e) = conn.session.leave_voice().await {
                 debug!(error = %e, "leave after voice channel deletion failed");
             }
             self.update_tx.emit(ClientUpdate::VoiceLeft).await;
+        }
+        if left_voice {
+            self.play_sound(SoundEffect::VoiceLeave);
         }
         // Our voice channel's cap may have changed.
         self.sync_voice_bitrate().await;
@@ -3089,6 +3260,7 @@ impl ActorState {
         let Some(conn) = self.servers.get_mut(slot) else {
             return;
         };
+        let self_user_id = conn.session.self_user().id.clone();
         let Some(voice) = conn.voice.as_mut() else {
             return;
         };
@@ -3096,13 +3268,20 @@ impl ActorState {
             return;
         }
 
+        let mut cue: Option<SoundEffect> = None;
+
         match ev.event {
             Some(voice_room_event::Event::Joined(peer)) => {
+                let is_new_remote = peer.user_id != self_user_id
+                    && !voice.participants.iter().any(|p| p.user_id == peer.user_id);
                 voice.participants.retain(|p| p.user_id != peer.user_id);
                 voice.participants.push(peer);
                 voice
                     .participants
                     .sort_by(|a, b| a.display_name.cmp(&b.display_name));
+                if is_new_remote && !self.self_deafened {
+                    cue = Some(SoundEffect::PeerJoin);
+                }
                 self.update_tx
                     .emit(ClientUpdate::VoiceParticipantsUpdated(
                         voice.participants.clone(),
@@ -3110,6 +3289,8 @@ impl ActorState {
                     .await;
             }
             Some(voice_room_event::Event::LeftUserId(uid)) => {
+                let was_remote_member =
+                    uid != self_user_id && voice.participants.iter().any(|p| p.user_id == uid);
                 if let Some(leaving) = voice.participants.iter().find(|p| p.user_id == uid) {
                     let track_id = leaving.voice_track_id;
                     voice.track_volumes.remove(&track_id);
@@ -3117,6 +3298,9 @@ impl ActorState {
                     voice.engine.control().remove_track(track_id);
                 }
                 voice.participants.retain(|p| p.user_id != uid);
+                if was_remote_member && !self.self_deafened {
+                    cue = Some(SoundEffect::PeerLeave);
+                }
                 self.update_tx
                     .emit(ClientUpdate::VoiceParticipantsUpdated(
                         voice.participants.clone(),
@@ -3138,10 +3322,18 @@ impl ActorState {
                     .await;
             }
             Some(voice_room_event::Event::StreamStarted(info)) => {
+                let is_new_remote = info.owner_user_id != self_user_id
+                    && !voice
+                        .active_streams
+                        .iter()
+                        .any(|s| s.video_track_id == info.video_track_id);
                 voice
                     .active_streams
                     .retain(|s| s.video_track_id != info.video_track_id);
                 voice.active_streams.push(info);
+                if is_new_remote && !self.self_deafened {
+                    cue = Some(SoundEffect::StreamStart);
+                }
                 self.update_tx
                     .emit(ClientUpdate::VideoStreamsUpdated(
                         voice.active_streams.clone(),
@@ -3149,6 +3341,10 @@ impl ActorState {
                     .await;
             }
             Some(voice_room_event::Event::StreamStoppedTrackId(track_id)) => {
+                let was_remote = voice
+                    .active_streams
+                    .iter()
+                    .any(|s| s.video_track_id == track_id && s.owner_user_id != self_user_id);
                 voice
                     .active_streams
                     .retain(|s| s.video_track_id != track_id);
@@ -3163,6 +3359,9 @@ impl ActorState {
                 }
 
                 let stopped_own = voice.stop_own_publisher(track_id);
+                if (was_remote || stopped_own.is_some()) && !self.self_deafened {
+                    cue = Some(SoundEffect::StreamStop);
+                }
 
                 let streams = voice.active_streams.clone();
                 if unwatched {
@@ -3188,6 +3387,10 @@ impl ActorState {
                 }
             }
             None => {}
+        }
+
+        if let Some(effect) = cue {
+            self.play_sound(effect);
         }
     }
 }

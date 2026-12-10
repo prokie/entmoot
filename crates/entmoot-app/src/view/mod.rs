@@ -5,6 +5,7 @@ mod channel_dialog;
 mod chat;
 mod image_viewer;
 mod settings;
+mod update;
 mod video;
 mod voice;
 
@@ -12,8 +13,8 @@ use entmoot_client_core::SavedServer;
 use entmoot_proto::wire::{ChannelKind, VoiceParticipant};
 use iced::widget::button::Button;
 use iced::widget::{
-    Column, Row, Space, button, center, column, container, mouse_area, opaque, progress_bar, row,
-    scrollable, stack, text, text_input,
+    Column, Row, Space, button, center, column, container, image, mouse_area, opaque, progress_bar,
+    row, scrollable, stack, text, text_input,
 };
 use iced::{Alignment, Element, Length, window};
 
@@ -439,8 +440,13 @@ impl EntmootApp {
             }
             body = body.push(scrollable(text_list).height(Length::Fill));
         } else {
+            let mut brand_row = Row::new().spacing(10).align_y(Alignment::Center);
+            if let Some(handle) = &self.brand_icon {
+                brand_row = brand_row.push(image(handle.clone()).width(32).height(32));
+            }
+            brand_row = brand_row.push(text("Entmoot").size(20).color(theme::TEXT_PRIMARY));
             body = body
-                .push(text("Entmoot").size(20).color(theme::TEXT_PRIMARY))
+                .push(brand_row)
                 .push(
                     text("Self-hosted high-bitrate voice & streaming")
                         .size(12)
@@ -615,6 +621,11 @@ impl EntmootApp {
             );
         }
 
+        if let Some(update) = self.view_update_banner() {
+            has_banners = true;
+            banners = banners.push(update);
+        }
+
         if let Some(toast) = &self.status_toast {
             has_banners = true;
             banners = banners.push(text(toast).size(12).color(theme::SPEAKING_GREEN));
@@ -703,15 +714,26 @@ impl EntmootApp {
             connect_btn = connect_btn.on_press(Message::ConnectSubmitted);
         }
 
+        let mut join_header = Row::new().spacing(12).align_y(Alignment::Center);
+        if let Some(handle) = &self.brand_icon {
+            join_header = join_header.push(image(handle.clone()).width(40).height(40));
+        }
+        join_header = join_header.push(
+            column![
+                text("Join a Self-Hosted Entmoot Server")
+                    .size(22)
+                    .color(theme::TEXT_PRIMARY),
+                text(
+                    "Paste an entmoot:// invite URI (with TOFU TLS fingerprint) or pick a saved server."
+                )
+                .size(13)
+                .color(theme::TEXT_MUTED),
+            ]
+            .spacing(2),
+        );
+
         let mut card = column![
-            text("Join a Self-Hosted Entmoot Server")
-                .size(22)
-                .color(theme::TEXT_PRIMARY),
-            text(
-                "Paste an entmoot:// invite URI (with TOFU TLS fingerprint) or pick a saved server."
-            )
-            .size(13)
-            .color(theme::TEXT_MUTED),
+            join_header,
             Space::new().height(8),
             text("Display Name").size(12).color(theme::TEXT_MUTED),
             text_input("Your display name", &self.display_name_input)

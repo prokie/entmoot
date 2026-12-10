@@ -11,6 +11,7 @@ pub mod identity;
 pub mod ptt;
 pub mod runtime;
 pub mod storage;
+pub mod update;
 pub mod video;
 pub mod voice;
 
@@ -27,6 +28,7 @@ pub use identity::{ClientIdentity, IdentityError};
 pub use ptt::{GlobalPttListener, PttKey, PttStatus};
 pub use runtime::{ClientCommand, ClientUpdate, run_client_actor};
 pub use storage::{ClientConfig, ClientProfileStore, SavedInputMode, SavedServer, StorageError};
+pub use update::{AvailableUpdate, CURRENT_VERSION, UpdateStatus};
 pub use video::{
     AttachedStreamAudio, DecodedVideoFrame, ScreenShareConfig, StreamQuality, VideoEngineError,
     VideoFrameSlot, VideoPublishControl, VideoPublishEngine, VideoPublishStartParams,
