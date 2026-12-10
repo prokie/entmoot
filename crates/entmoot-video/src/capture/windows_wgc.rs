@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use tracing::{info, warn};
-use windows::Foundation::TypedEventHandler;
+use tracing::{debug, info, warn};
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem,
 };
@@ -202,6 +202,7 @@ pub fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStream, C
     let thread_stop = Arc::clone(&stop_flag);
     let target_clone = target.clone();
     let include_cursor = cfg.include_cursor;
+    let target_fps = cfg.target_fps.clamp(1, 240);
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(u32, u32), String>>(1);
 
@@ -211,6 +212,7 @@ pub fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStream, C
             run_wgc_loop(
                 target_clone,
                 include_cursor,
+                target_fps,
                 thread_slot,
                 thread_stop,
                 ready_tx,
@@ -250,9 +252,23 @@ pub fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStream, C
     ))
 }
 
+/// Shortest gap WGC leaves between frames for a `target_fps` share, in 100 ns ticks.
+///
+/// WGC holds capture to 60 fps unless told otherwise, and only delivers a frame at a display
+/// refresh. A limit of exactly one target frame time would wait for the refresh after it (a
+/// 120 fps share on a 144 Hz display would get every other refresh, 72 fps), so the limit is half
+/// a frame time and the publisher's frame pacer picks frames from what arrives.
+fn min_update_interval(target_fps: u32) -> TimeSpan {
+    const TICKS_PER_SECOND: i64 = 10_000_000;
+    TimeSpan {
+        duration: (TICKS_PER_SECOND / (2 * i64::from(target_fps.max(1)))).max(10_000),
+    }
+}
+
 fn run_wgc_loop(
     target: CaptureTargetInfo,
     include_cursor: bool,
+    target_fps: u32,
     slot: LatestCaptureSlot,
     stop_flag: Arc<AtomicBool>,
     ready_tx: mpsc::SyncSender<Result<(u32, u32), String>>,
@@ -325,6 +341,10 @@ fn run_wgc_loop(
             .map_err(|e| format!("CreateCaptureSession failed: {e}"))?;
         let _ = session.SetIsCursorCaptureEnabled(include_cursor);
         let _ = session.SetIsBorderRequired(false);
+        // Windows before 11 24H2 (build 26100) has no such setting and stays at its 60 fps.
+        if let Err(e) = session.SetMinUpdateInterval(min_update_interval(target_fps)) {
+            debug!(target_fps, error = %e, "WGC frame rate limit cannot be raised on this Windows");
+        }
 
         let started_at = Instant::now();
         let cb_slot = slot.clone();
@@ -496,14 +516,16 @@ fn copy_frame_to_slot(
     let row_bytes = w as usize * 4;
     let src_pitch = mapped.RowPitch as usize;
     if src_pitch >= row_bytes && !mapped.pData.is_null() {
-        let mut bgra = vec![0u8; row_bytes * h as usize];
+        // Filled row by row rather than zeroed first: a 1440p frame is 14.7 MB, and this runs
+        // for every captured frame.
+        let mut bgra = Vec::with_capacity(row_bytes * h as usize);
         for y in 0..h as usize {
             // SAFETY: The mapped staging texture holds `desc.Height >= h` rows of `src_pitch`
             // bytes, and `row_bytes <= src_pitch`.
             let src_row = unsafe {
                 std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * src_pitch), row_bytes)
             };
-            bgra[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(src_row);
+            bgra.extend_from_slice(src_row);
         }
         slot.push(VideoFrame {
             width: w,

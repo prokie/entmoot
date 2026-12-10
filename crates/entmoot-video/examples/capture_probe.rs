@@ -3,12 +3,13 @@
 //!
 //! ```text
 //! cargo run -p entmoot-video --example capture_probe -- list
-//! cargo run -p entmoot-video --example capture_probe -- [TARGET_ID] [SECONDS] [BMP_PATH]
+//! cargo run -p entmoot-video --example capture_probe -- [--fps N] [TARGET_ID] [SECONDS] [BMP_PATH]
 //! ```
 //!
 //! `TARGET_ID` comes from `list` (Windows); omit it or pass `-` for the first monitor, or the
-//! portal picker on Linux. Every size change is logged, and the last BGRA frame is saved to
-//! `BMP_PATH` when given.
+//! portal picker on Linux. `--fps` sets the frame rate asked of the backend (default 60); frames
+//! still only arrive when the screen changes. Every size change is logged, and the last BGRA
+//! frame is saved to `BMP_PATH` when given.
 
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let mut target_fps = CaptureConfig::default().target_fps;
+    if let Some(i) = args.iter().position(|a| a == "--fps") {
+        let value = args.get(i + 1).ok_or("--fps needs a number")?;
+        target_fps = value.parse()?;
+        args.drain(i..i + 2);
+    }
     if args.first().map(String::as_str) == Some("list") {
         for t in list_capture_targets()? {
             println!(
@@ -43,6 +50,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let stream = start_screen_capture(CaptureConfig {
         source_id,
+        target_fps,
         ..CaptureConfig::default()
     })
     .await?;
@@ -50,6 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!(
         width = info.width,
         height = info.height,
+        target_fps,
         label = %info.source_label,
         pid = ?info.process_id,
         "capture started"
