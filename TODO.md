@@ -46,7 +46,8 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [x] Minimal stream UI in `entmoot-app`: Share Screen / Stop Sharing, the voice channel's stream list with Watch / Stop Watching, and a video tile with stats per watched stream.
 - [x] Fullscreen for a watched stream: the Fullscreen button or a double-click on the tile; Esc, a double-click or Exit Fullscreen leaves, and so does the stream ending.
 - [x] Self-preview of your own share: capture frames downscaled to at most 720p at about 30 fps on a separate worker, converted only while the preview is on screen.
-- [ ] Stream UI polish: monitor/window picker on Windows (the app always shares the first monitor, without audio), app-audio picker (sources without a window title show as `Process <pid>`), quality preset picker and custom bitrate slider, and an include-audio toggle when watching (always on today).
+- [ ] Stream UI polish: monitor/window picker on Windows (the app always shares the first monitor, without audio), app-audio picker (sources without a window title show as `Process <pid>`), and an include-audio toggle when watching (always on today).
+- [x] Stream quality settings: Settings has a Streaming card with resolution (720p to 4K or the source's own size for screen shares, 720p or 1080p for the camera), framerate and bitrate, saved in `config.toml`. Picking a resolution or framerate sets a matching bitrate. A bitrate change reaches a live stream at once; resolution and framerate apply from its next start.
 - [ ] Sync stream audio to video PTS on the viewer.
 - [x] Save the ScreenCast portal restore token (`screen_share_restore_token` in `config.toml`), so a share reuses the last shared screen or window without the source picker. Change Source shows the picker again.
 - [x] Handle captured window resizes: the WGC frame pool is recreated, and the publisher reopens the encoder at the new size once it has been stable for 250 ms (viewers' decoders follow).
@@ -60,6 +61,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 
 ## Phase 5 — Webcams, Polish & Release
 - [x] Webcam capture (Media Foundation on Windows, PipeWire Camera portal / V4L2 on Linux). Linux backend not yet compiled/tested on Linux.
+- [ ] Cleaner UI by default: stream information (format, encoder, frame rates, bitrate and timings on the sharing line, the stream list and video tiles) is hidden unless turned on in settings.
 - [x] Multi-tile video grid: balanced Grid and Spotlight + horizontal Filmstrip layouts across watched streams and local previews, plus a resizable popout window (with Always-on-Top and per-window fullscreen).
 - [ ] Optional dual-layer simulcast (source + 720p30), with per-viewer layer selection in the SFU.
 - [ ] Enforce the server egress cap (`max_egress_mbps` exists in config but is unused).

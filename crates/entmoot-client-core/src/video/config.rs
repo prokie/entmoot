@@ -1,8 +1,130 @@
 //! Share settings and codec/capability conversions between `entmoot-video` and the wire.
 
+use std::ops::RangeInclusive;
+
 use entmoot_proto::media::VideoCodecId;
-use entmoot_proto::wire::{ClientCapabilities, VideoCodec, VoiceParticipant};
+use entmoot_proto::wire::{ClientCapabilities, VideoCodec, VideoStreamKind, VoiceParticipant};
 use entmoot_video::VideoCapabilities;
+use serde::{Deserialize, Serialize};
+
+/// Resolution, framerate and bitrate the user picked for one kind of outgoing stream (screen
+/// share or camera), saved in `config.toml` and applied when the stream starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamQuality {
+    /// Height of the 16:9 box the video is scaled down to fit, never up (`0` = the source's own
+    /// size; screen shares only).
+    pub max_height: u32,
+    /// Target framerate.
+    pub fps: u32,
+    /// Target video bitrate in kbps.
+    pub bitrate_kbps: u32,
+}
+
+impl Default for StreamQuality {
+    fn default() -> Self {
+        Self::SCREEN_DEFAULT
+    }
+}
+
+impl StreamQuality {
+    /// Screen share default: 1080p60 at 12 Mbps.
+    pub const SCREEN_DEFAULT: Self = Self {
+        max_height: 1080,
+        fps: 60,
+        bitrate_kbps: 12_000,
+    };
+
+    /// Camera default: 720p30 at 2.5 Mbps.
+    pub const WEBCAM_DEFAULT: Self = Self {
+        max_height: 720,
+        fps: 30,
+        bitrate_kbps: 2_500,
+    };
+
+    /// The default quality for `kind`.
+    pub fn default_for(kind: VideoStreamKind) -> Self {
+        match kind {
+            VideoStreamKind::VideoStreamScreen => Self::SCREEN_DEFAULT,
+            VideoStreamKind::VideoStreamWebcam => Self::WEBCAM_DEFAULT,
+        }
+    }
+
+    /// Bitrates in kbps a `kind` stream can be set to.
+    pub fn bitrate_range_kbps(kind: VideoStreamKind) -> RangeInclusive<u32> {
+        match kind {
+            VideoStreamKind::VideoStreamScreen => 1_000..=50_000,
+            VideoStreamKind::VideoStreamWebcam => 300..=8_000,
+        }
+    }
+
+    /// `max_height` and `fps` with the bitrate recommended for them.
+    pub fn recommended(kind: VideoStreamKind, max_height: u32, fps: u32) -> Self {
+        let q = Self {
+            max_height,
+            fps,
+            bitrate_kbps: 0,
+        }
+        .sanitized(kind);
+        // Bitrate at the kind's base framerate, then scaled: doubling the framerate costs about
+        // half again as much, since consecutive frames differ less.
+        let (base_kbps, base_fps, step) = match kind {
+            VideoStreamKind::VideoStreamScreen => {
+                let kbps = match q.max_height {
+                    1..=720 => 6_000,
+                    721..=1080 => 12_000,
+                    // The source's own size is unknown here, so it gets the 1440p bitrate.
+                    0 | 1081..=1440 => 22_000,
+                    _ => 35_000,
+                };
+                (kbps, 60, 500)
+            }
+            VideoStreamKind::VideoStreamWebcam => {
+                let kbps = match q.max_height {
+                    0..=480 => 1_200,
+                    481..=720 => 2_500,
+                    _ => 4_000,
+                };
+                (kbps, 30, 250)
+            }
+        };
+        let scaled = base_kbps * (base_fps + q.fps) / (2 * base_fps);
+        Self {
+            bitrate_kbps: (scaled + step / 2) / step * step,
+            ..q
+        }
+        .sanitized(kind)
+    }
+
+    /// Clamps every value (for example from a hand-edited `config.toml`) into what a `kind`
+    /// stream accepts.
+    pub fn sanitized(self, kind: VideoStreamKind) -> Self {
+        let range = Self::bitrate_range_kbps(kind);
+        let (max_height, fps) = match kind {
+            VideoStreamKind::VideoStreamScreen => (
+                if self.max_height == 0 {
+                    0
+                } else {
+                    self.max_height.clamp(240, 4320)
+                },
+                self.fps.clamp(1, 240),
+            ),
+            VideoStreamKind::VideoStreamWebcam => {
+                (self.max_height.clamp(240, 2160), self.fps.clamp(1, 60))
+            }
+        };
+        Self {
+            max_height,
+            fps,
+            bitrate_kbps: self.bitrate_kbps.clamp(*range.start(), *range.end()),
+        }
+    }
+
+    /// Width of the 16:9 box for [`Self::max_height`], rounded down to even.
+    fn max_width(self) -> u32 {
+        (self.max_height * 16 / 9) & !1
+    }
+}
 
 /// Resolution, framerate, bitrate, and audio settings for publishing a screen/game stream.
 #[derive(Debug, Clone)]
@@ -44,6 +166,18 @@ impl Default for ScreenShareConfig {
 }
 
 impl ScreenShareConfig {
+    /// The default config with `quality`'s resolution, framerate and bitrate.
+    pub fn with_quality(quality: StreamQuality) -> Self {
+        let q = quality.sanitized(VideoStreamKind::VideoStreamScreen);
+        Self {
+            target_width: q.max_width(),
+            target_height: q.max_height,
+            fps_num: q.fps,
+            bitrate_kbps: q.bitrate_kbps,
+            ..Self::default()
+        }
+    }
+
     /// `1080p60 @ 12 Mbps` preset (ideal general-purpose stream quality).
     pub fn preset_1080p60() -> Self {
         Self {
@@ -126,6 +260,18 @@ impl Default for WebcamShareConfig {
 }
 
 impl WebcamShareConfig {
+    /// The default config with `quality`'s resolution, framerate and bitrate.
+    pub fn with_quality(quality: StreamQuality) -> Self {
+        let q = quality.sanitized(VideoStreamKind::VideoStreamWebcam);
+        Self {
+            target_width: q.max_width(),
+            target_height: q.max_height,
+            fps_num: q.fps,
+            bitrate_kbps: q.bitrate_kbps,
+            ..Self::default()
+        }
+    }
+
     /// `720p30 @ 2.5 Mbps` preset (crisp default webcam quality).
     pub fn preset_720p30() -> Self {
         Self {
@@ -269,6 +415,80 @@ pub fn negotiate_codec_for_participants(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SCREEN: VideoStreamKind = VideoStreamKind::VideoStreamScreen;
+    const WEBCAM: VideoStreamKind = VideoStreamKind::VideoStreamWebcam;
+
+    #[test]
+    fn recommended_stream_bitrates_match_the_presets() {
+        // The defaults are the recommendations for their resolution and framerate.
+        assert_eq!(
+            StreamQuality::recommended(SCREEN, 1080, 60),
+            StreamQuality::SCREEN_DEFAULT
+        );
+        assert_eq!(
+            StreamQuality::recommended(WEBCAM, 720, 30),
+            StreamQuality::WEBCAM_DEFAULT
+        );
+        let kbps = |kind, height, fps| StreamQuality::recommended(kind, height, fps).bitrate_kbps;
+        assert_eq!(kbps(SCREEN, 1440, 60), 22_000);
+        assert_eq!(kbps(SCREEN, 2160, 60), 35_000);
+        assert_eq!(kbps(SCREEN, 1080, 30), 9_000);
+        assert_eq!(kbps(SCREEN, 720, 15), 4_000);
+        assert_eq!(kbps(WEBCAM, 1080, 30), 4_000);
+        assert_eq!(kbps(WEBCAM, 1080, 60), 6_000);
+        // 4K120 would be 52.5 Mbps, above the highest bitrate offered.
+        assert_eq!(kbps(SCREEN, 2160, 120), 50_000);
+        // Out-of-range input is clamped before it is used.
+        assert_eq!(
+            StreamQuality::recommended(WEBCAM, 0, u32::MAX),
+            StreamQuality::recommended(WEBCAM, 240, 60)
+        );
+    }
+
+    #[test]
+    fn stream_quality_is_clamped_per_kind() {
+        let wild = StreamQuality {
+            max_height: 0,
+            fps: 1_000,
+            bitrate_kbps: 1,
+        };
+        assert_eq!(
+            wild.sanitized(SCREEN),
+            StreamQuality {
+                max_height: 0,
+                fps: 240,
+                bitrate_kbps: 1_000,
+            }
+        );
+        // A camera has no "source size", so 0 becomes the smallest height.
+        assert_eq!(
+            wild.sanitized(WEBCAM),
+            StreamQuality {
+                max_height: 240,
+                fps: 60,
+                bitrate_kbps: 300,
+            }
+        );
+    }
+
+    #[test]
+    fn share_configs_take_the_saved_stream_quality() {
+        let screen = ScreenShareConfig::with_quality(StreamQuality {
+            max_height: 1440,
+            fps: 30,
+            bitrate_kbps: 15_000,
+        });
+        assert_eq!((screen.target_width, screen.target_height), (2560, 1440));
+        assert_eq!((screen.fps_num, screen.bitrate_kbps), (30, 15_000));
+
+        let source = ScreenShareConfig::with_quality(StreamQuality::recommended(SCREEN, 0, 60));
+        assert_eq!((source.target_width, source.target_height), (0, 0));
+
+        let webcam = WebcamShareConfig::with_quality(StreamQuality::WEBCAM_DEFAULT);
+        assert_eq!((webcam.target_width, webcam.target_height), (1280, 720));
+        assert_eq!((webcam.fps_num, webcam.bitrate_kbps), (30, 2_500));
+    }
 
     #[test]
     fn compute_encode_dimensions_preserves_aspect_and_avoids_upscaling() {

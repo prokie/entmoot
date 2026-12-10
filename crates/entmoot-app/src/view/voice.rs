@@ -113,7 +113,7 @@ impl EntmootApp {
                 ))
                 .on_press(Message::ToggleAgc),
             Space::new().width(Length::Fill),
-            button(text("Audio Settings").size(12))
+            button(text("Settings").size(12))
                 .padding([4, 10])
                 .style(theme::toggle_button(false, false))
                 .on_press(Message::ToggleAudioSettings),

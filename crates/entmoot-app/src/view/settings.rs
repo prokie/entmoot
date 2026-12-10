@@ -1,7 +1,8 @@
-//! Audio, device and webcam settings screen.
+//! Settings screen: devices, voice, mic test and stream quality.
 
 use entmoot_audio::{AudioDeviceKind, NoiseSuppressionMode};
-use entmoot_client_core::{PttKey, PttStatus, SavedInputMode};
+use entmoot_client_core::{PttKey, PttStatus, SavedInputMode, StreamQuality};
+use entmoot_proto::wire::VideoStreamKind;
 use iced::widget::{
     Row, Space, button, column, container, pick_list, progress_bar, row, slider, text,
 };
@@ -70,6 +71,90 @@ impl EntmootApp {
                 id: Some(id.to_string()),
                 label: format!("{id} (disconnected)"),
             })
+    }
+
+    /// Resolution, framerate and bitrate pickers for screen shares or the camera.
+    fn view_stream_quality(&self, kind: VideoStreamKind) -> Element<'_, Message> {
+        let quality = self.stream_quality(kind);
+        let (title, heights, framerates): (&str, &[u32], &[u32]) = match kind {
+            VideoStreamKind::VideoStreamScreen => (
+                "Screen Share",
+                &[720, 1080, 1440, 2160, 0],
+                &[15, 30, 60, 120],
+            ),
+            VideoStreamKind::VideoStreamWebcam => ("Camera", &[720, 1080], &[15, 30, 60]),
+        };
+        let label = |s: &'static str| text(s).size(12).color(theme::TEXT_MUTED).width(80);
+
+        let mut resolution_row = Row::new()
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .push(label("Resolution"));
+        for &height in heights {
+            let name = match height {
+                0 => "Source".to_string(),
+                2160 => "4K".to_string(),
+                h => format!("{h}p"),
+            };
+            resolution_row = resolution_row.push(
+                button(text(name).size(12))
+                    .padding([4, 9])
+                    .style(theme::toggle_button(false, quality.max_height == height))
+                    .on_press(Message::SetStreamQuality(
+                        kind,
+                        StreamQuality::recommended(kind, height, quality.fps),
+                    )),
+            );
+        }
+
+        let mut framerate_row = Row::new()
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .push(label("Framerate"));
+        for &fps in framerates {
+            framerate_row = framerate_row.push(
+                button(text(format!("{fps} fps")).size(12))
+                    .padding([4, 9])
+                    .style(theme::toggle_button(false, quality.fps == fps))
+                    .on_press(Message::SetStreamQuality(
+                        kind,
+                        StreamQuality::recommended(kind, quality.max_height, fps),
+                    )),
+            );
+        }
+
+        let step = match kind {
+            VideoStreamKind::VideoStreamScreen => 500u32,
+            VideoStreamKind::VideoStreamWebcam => 100,
+        };
+        let bitrate_row = row![
+            label("Bitrate"),
+            slider(
+                StreamQuality::bitrate_range_kbps(kind),
+                quality.bitrate_kbps,
+                move |kbps| Message::StreamBitrateDragged(kind, kbps),
+            )
+            .step(step)
+            .on_release(Message::StreamBitrateReleased(kind)),
+            text(format!(
+                "{:.1} Mbps",
+                f64::from(quality.bitrate_kbps) / 1000.0
+            ))
+            .size(12)
+            .color(theme::TEXT_PRIMARY)
+            .width(70),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        column![
+            text(title).size(13).color(theme::TEXT_PRIMARY),
+            resolution_row,
+            framerate_row,
+            bitrate_row,
+        ]
+        .spacing(8)
+        .into()
     }
 
     /// Says when the joined voice channel's cap lowers the bitrate picked above.
@@ -389,11 +474,28 @@ impl EntmootApp {
         .width(Length::Fill)
         .style(theme::card_style);
 
+        let streaming_card = container(
+            column![
+                text("Streaming").size(16).color(theme::TEXT_PRIMARY),
+                self.view_stream_quality(VideoStreamKind::VideoStreamScreen),
+                self.view_stream_quality(VideoStreamKind::VideoStreamWebcam),
+                text(
+                    "Picking a resolution or framerate also sets a matching bitrate. A bitrate \
+                     change reaches a live stream at once; resolution and framerate apply the \
+                     next time it starts.",
+                )
+                .size(12)
+                .color(theme::TEXT_MUTED),
+            ]
+            .spacing(14),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(theme::card_style);
+
         column![
             row![
-                text("Audio & Voice Settings")
-                    .size(22)
-                    .color(theme::TEXT_PRIMARY),
+                text("Settings").size(22).color(theme::TEXT_PRIMARY),
                 Space::new().width(Length::Fill),
                 button(text("Done").size(13))
                     .padding([6, 14])
@@ -405,6 +507,7 @@ impl EntmootApp {
             gating_card,
             dsp_card,
             mic_test_card,
+            streaming_card,
         ]
         .spacing(14)
         .max_width(760)

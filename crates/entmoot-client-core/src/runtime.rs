@@ -40,7 +40,7 @@ use crate::identity::ClientIdentity;
 use crate::ptt::{GlobalPttListener, PttKey, PttStatus};
 use crate::storage::{ClientConfig, ClientProfileStore, SavedInputMode, SavedServer};
 use crate::video::{
-    AttachedStreamAudio, ScreenShareConfig, VideoFrameSlot, VideoPublishEngine,
+    AttachedStreamAudio, ScreenShareConfig, StreamQuality, VideoFrameSlot, VideoPublishEngine,
     VideoPublishStartParams, VideoTelemetrySnapshot, VideoViewerManager, WebcamShareConfig,
     capabilities_to_proto, compute_encode_dimensions, negotiate_codec_for_participants,
     participant_decoder_codecs, proto_codec_from_video,
@@ -239,6 +239,15 @@ pub enum ClientCommand {
     StopScreenShare,
     /// Adjust live target video bitrate in kbps for the active outgoing screen share.
     SetScreenShareBitrateKbps(u32),
+    /// Save the resolution, framerate and bitrate for screen shares or the camera. A live stream
+    /// of that kind switches to the new bitrate at once; resolution and framerate apply from its
+    /// next start.
+    SetStreamQuality {
+        /// Which outgoing stream the settings are for.
+        kind: VideoStreamKind,
+        /// The new settings.
+        quality: StreamQuality,
+    },
     /// Open OS webcam capture and begin publishing a live webcam video stream.
     StartWebcam(WebcamShareConfig),
     /// Stop the local user's active webcam stream.
@@ -2061,6 +2070,34 @@ impl ActorState {
                 {
                     publisher.control().set_bitrate_kbps(kbps);
                 }
+            }
+
+            ClientCommand::SetStreamQuality { kind, quality } => {
+                let quality = quality.sanitized(kind);
+                match kind {
+                    VideoStreamKind::VideoStreamScreen => {
+                        self.config.screen_share_quality = quality
+                    }
+                    VideoStreamKind::VideoStreamWebcam => self.config.webcam_quality = quality,
+                }
+                if let Err(e) = self.store.save_config(&self.config) {
+                    warn!(error = %e, "failed to persist client config");
+                }
+                let live = self.servers.voice().and_then(|voice| match kind {
+                    VideoStreamKind::VideoStreamScreen => voice.screen_publisher.as_ref(),
+                    VideoStreamKind::VideoStreamWebcam => voice.webcam_publisher.as_ref(),
+                });
+                if let Some((_, publisher)) = live {
+                    publisher.control().set_bitrate_kbps(quality.bitrate_kbps);
+                }
+                info!(
+                    ?kind,
+                    max_height = quality.max_height,
+                    fps = quality.fps,
+                    bitrate_kbps = quality.bitrate_kbps,
+                    live = live.is_some(),
+                    "saved stream quality settings"
+                );
             }
 
             ClientCommand::StartWebcam(config) => {

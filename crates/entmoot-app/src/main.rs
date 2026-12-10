@@ -34,8 +34,9 @@ use chat::{
 use entmoot_audio::{AudioDeviceInfo, MicTestSnapshot, NoiseSuppressionMode, VoiceDspConfig};
 use entmoot_client_core::{
     ClientCommand, ClientProfileStore, ClientUpdate, PttKey, PttStatus, SavedInputMode,
-    SavedServer, ScreenShareConfig, UploadId, VideoFrameSlot, VideoTelemetrySnapshot,
-    VoiceTelemetrySnapshot, WebcamDeviceInfo, WebcamShareConfig, run_client_actor,
+    SavedServer, ScreenShareConfig, StreamQuality, UploadId, VideoFrameSlot,
+    VideoTelemetrySnapshot, VoiceTelemetrySnapshot, WebcamDeviceInfo, WebcamShareConfig,
+    run_client_actor,
 };
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
@@ -188,6 +189,12 @@ enum Message {
     SelectCaptureDevice(DeviceOption),
     SelectPlaybackDevice(DeviceOption),
     SelectWebcamDevice(DeviceOption),
+    /// Saves new resolution, framerate and bitrate settings for screen shares or the camera.
+    SetStreamQuality(VideoStreamKind, StreamQuality),
+    /// Moves a stream bitrate slider; saved when it is released.
+    StreamBitrateDragged(VideoStreamKind, u32),
+    /// Releases a stream bitrate slider, saving the bitrate it was moved to.
+    StreamBitrateReleased(VideoStreamKind),
     RefreshDevicesPressed,
     ToggleMicTest,
     TrackVolumeChanged {
@@ -470,6 +477,10 @@ struct EntmootApp {
     capture_device_id: Option<String>,
     playback_device_id: Option<String>,
     webcam_device_id: Option<String>,
+    /// Resolution, framerate and bitrate for screen shares.
+    screen_quality: StreamQuality,
+    /// Resolution, framerate and bitrate for the camera.
+    webcam_quality: StreamQuality,
     /// Whether the next screen share can skip the OS source picker (see
     /// [`ClientUpdate::ScreenShareSourceRemembered`]).
     screen_source_remembered: bool,
@@ -528,6 +539,8 @@ impl EntmootApp {
                 capture_device_id: None,
                 playback_device_id: None,
                 webcam_device_id: None,
+                screen_quality: StreamQuality::SCREEN_DEFAULT,
+                webcam_quality: StreamQuality::WEBCAM_DEFAULT,
                 screen_source_remembered: false,
                 mic_test_running: false,
                 mic_test_snapshot: MicTestSnapshot::default(),
@@ -623,6 +636,21 @@ impl EntmootApp {
             && tx.send(cmd).is_err()
         {
             tracing::warn!("client actor channel closed; command undelivered");
+        }
+    }
+
+    /// The saved resolution, framerate and bitrate for screen shares or the camera.
+    fn stream_quality(&self, kind: VideoStreamKind) -> StreamQuality {
+        match kind {
+            VideoStreamKind::VideoStreamScreen => self.screen_quality,
+            VideoStreamKind::VideoStreamWebcam => self.webcam_quality,
+        }
+    }
+
+    fn stream_quality_mut(&mut self, kind: VideoStreamKind) -> &mut StreamQuality {
+        match kind {
+            VideoStreamKind::VideoStreamScreen => &mut self.screen_quality,
+            VideoStreamKind::VideoStreamWebcam => &mut self.webcam_quality,
         }
     }
 
@@ -1311,7 +1339,7 @@ impl EntmootApp {
                 if start {
                     self.send_cmd(ClientCommand::StartScreenShare(ScreenShareConfig {
                         choose_new_source: new_source,
-                        ..ScreenShareConfig::default()
+                        ..ScreenShareConfig::with_quality(self.screen_quality)
                     }));
                 }
             }
@@ -1330,7 +1358,7 @@ impl EntmootApp {
                 if start {
                     self.send_cmd(ClientCommand::StartWebcam(WebcamShareConfig {
                         device_id: self.webcam_device_id.clone(),
-                        ..WebcamShareConfig::default()
+                        ..WebcamShareConfig::with_quality(self.webcam_quality)
                     }));
                 }
             }
@@ -1470,6 +1498,17 @@ impl EntmootApp {
             Message::SelectWebcamDevice(opt) => {
                 self.webcam_device_id = opt.id.clone();
                 self.send_cmd(ClientCommand::SetWebcamDevice(opt.id));
+            }
+            Message::SetStreamQuality(kind, quality) => {
+                *self.stream_quality_mut(kind) = quality;
+                self.send_cmd(ClientCommand::SetStreamQuality { kind, quality });
+            }
+            Message::StreamBitrateDragged(kind, kbps) => {
+                self.stream_quality_mut(kind).bitrate_kbps = kbps;
+            }
+            Message::StreamBitrateReleased(kind) => {
+                let quality = self.stream_quality(kind);
+                self.send_cmd(ClientCommand::SetStreamQuality { kind, quality });
             }
             Message::RefreshDevicesPressed => {
                 self.send_cmd(ClientCommand::RefreshDevices);
@@ -1626,6 +1665,12 @@ impl EntmootApp {
                 self.capture_device_id = config.capture_device_id;
                 self.playback_device_id = config.playback_device_id;
                 self.webcam_device_id = config.webcam_device_id;
+                self.screen_quality = config
+                    .screen_share_quality
+                    .sanitized(VideoStreamKind::VideoStreamScreen);
+                self.webcam_quality = config
+                    .webcam_quality
+                    .sanitized(VideoStreamKind::VideoStreamWebcam);
                 self.screen_source_remembered = config.screen_share_restore_token.is_some();
                 self.saved_servers = config.servers;
                 self.public_key_short = public_key_short;

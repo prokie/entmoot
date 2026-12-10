@@ -11,6 +11,7 @@ use thiserror::Error;
 
 use crate::identity::{ClientIdentity, IdentityError};
 use crate::ptt::PttKey;
+use crate::video::StreamQuality;
 
 /// Errors produced when loading or saving client profiles or identity keys.
 #[derive(Debug, Error)]
@@ -81,6 +82,10 @@ pub struct ClientConfig {
     /// next share reuses it without the portal's source picker. The portal hands out a new token
     /// with every share, and each token works once.
     pub screen_share_restore_token: Option<String>,
+    /// Resolution, framerate and bitrate for screen shares.
+    pub screen_share_quality: StreamQuality,
+    /// Resolution, framerate and bitrate for the camera.
+    pub webcam_quality: StreamQuality,
     /// Selected microphone gating mode (`VoiceActivity`, `PushToTalk`, or `OpenMic`).
     pub input_mode: SavedInputMode,
     /// VAD gate open threshold in dBFS (`-65.0..=-10.0`, default `-40.0`).
@@ -110,6 +115,8 @@ impl Default for ClientConfig {
             playback_device_id: None,
             webcam_device_id: None,
             screen_share_restore_token: None,
+            screen_share_quality: StreamQuality::SCREEN_DEFAULT,
+            webcam_quality: StreamQuality::WEBCAM_DEFAULT,
             input_mode: SavedInputMode::default(),
             vad_threshold_dbfs: -40.0,
             ptt_key: PttKey::default(),
@@ -327,6 +334,31 @@ mod tests {
         let reloaded = store.load_config().unwrap();
         assert_eq!(reloaded.display_name, "Treebeard");
         assert_eq!(reloaded.servers, cfg.servers);
+    }
+
+    #[test]
+    fn stream_quality_loads_from_older_and_partial_configs() {
+        // A config saved before stream quality settings existed gets the defaults.
+        let old: ClientConfig = toml::from_str("display_name = \"Treebeard\"").unwrap();
+        assert_eq!(old.screen_share_quality, StreamQuality::SCREEN_DEFAULT);
+        assert_eq!(old.webcam_quality, StreamQuality::WEBCAM_DEFAULT);
+
+        // A table missing some values still parses instead of resetting the whole config.
+        let partial: ClientConfig =
+            toml::from_str("display_name = \"Treebeard\"\n[webcam_quality]\nfps = 15\n").unwrap();
+        assert_eq!(partial.display_name, "Treebeard");
+        assert_eq!(partial.webcam_quality.fps, 15);
+
+        let cfg = ClientConfig {
+            screen_share_quality: StreamQuality {
+                max_height: 1440,
+                fps: 120,
+                bitrate_kbps: 30_000,
+            },
+            ..ClientConfig::default()
+        };
+        let reloaded: ClientConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(reloaded.screen_share_quality, cfg.screen_share_quality);
     }
 
     #[test]

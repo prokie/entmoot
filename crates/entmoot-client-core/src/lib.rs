@@ -28,11 +28,12 @@ pub use ptt::{GlobalPttListener, PttKey, PttStatus};
 pub use runtime::{ClientCommand, ClientUpdate, run_client_actor};
 pub use storage::{ClientConfig, ClientProfileStore, SavedInputMode, SavedServer, StorageError};
 pub use video::{
-    AttachedStreamAudio, DecodedVideoFrame, ScreenShareConfig, VideoEngineError, VideoFrameSlot,
-    VideoPublishControl, VideoPublishEngine, VideoPublishStartParams, VideoPublishTelemetry,
-    VideoTelemetrySnapshot, VideoViewerManager, VideoViewerTelemetry, WebcamShareConfig,
-    capabilities_to_proto, compute_encode_dimensions, negotiate_codec_for_participants,
-    participant_decoder_codecs, proto_codec_from_video, video_codec_from_proto,
+    AttachedStreamAudio, DecodedVideoFrame, ScreenShareConfig, StreamQuality, VideoEngineError,
+    VideoFrameSlot, VideoPublishControl, VideoPublishEngine, VideoPublishStartParams,
+    VideoPublishTelemetry, VideoTelemetrySnapshot, VideoViewerManager, VideoViewerTelemetry,
+    WebcamShareConfig, capabilities_to_proto, compute_encode_dimensions,
+    negotiate_codec_for_participants, participant_decoder_codecs, proto_codec_from_video,
+    video_codec_from_proto,
 };
 pub use voice::{
     RemoteTrackTelemetry, VoiceCallEngine, VoiceControlHandle, VoiceEngineConfig, VoiceEngineError,
