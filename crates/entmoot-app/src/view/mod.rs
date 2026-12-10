@@ -8,6 +8,7 @@ mod settings;
 mod video;
 mod voice;
 
+use entmoot_client_core::SavedServer;
 use entmoot_proto::wire::{ChannelKind, VoiceParticipant};
 use iced::widget::button::Button;
 use iced::widget::{
@@ -50,6 +51,13 @@ impl EntmootApp {
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
+        if let Some(srv) = &self.confirm_remove_saved {
+            return modal(
+                shell,
+                Self::view_remove_saved_server_dialog(srv),
+                Message::CancelRemoveSavedServer,
+            );
+        }
         match &self.connected {
             Some(conn) if let Some(dialog) = &conn.channel_dialog => modal(
                 shell,
@@ -107,6 +115,42 @@ impl EntmootApp {
             ]
             .spacing(8),
         );
+        container(body)
+            .padding(22)
+            .width(Length::Fill)
+            .max_width(420)
+            .style(theme::card_style)
+            .into()
+    }
+
+    /// Asks to confirm that we remove the saved server `srv`.
+    fn view_remove_saved_server_dialog(srv: &SavedServer) -> Element<'_, Message> {
+        let body = column![
+            text(format!("Remove {}?", srv.name))
+                .size(20)
+                .color(theme::TEXT_PRIMARY),
+            text(format!(
+                "It is removed from your servers. You stay a member: to come back, connect to \
+                 {}:{} again.",
+                srv.host, srv.port
+            ))
+            .size(13)
+            .color(theme::TEXT_MUTED),
+            Space::new().height(4),
+            row![
+                Space::new().width(Length::Fill),
+                button(text("Cancel").size(13))
+                    .padding([7, 16])
+                    .style(theme::toggle_button(false, false))
+                    .on_press(Message::CancelRemoveSavedServer),
+                button(text("Remove").size(13))
+                    .padding([7, 16])
+                    .style(theme::toggle_button(true, false))
+                    .on_press(Message::ConfirmRemoveSavedServer),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10);
         container(body)
             .padding(22)
             .width(Length::Fill)
@@ -653,22 +697,28 @@ impl EntmootApp {
                 .push(Space::new().height(12))
                 .push(text("SAVED SERVERS").size(11).color(theme::TEXT_MUTED));
             for (idx, srv) in self.saved_servers.iter().enumerate() {
-                card = card.push(
-                    button(
-                        row![
-                            text(&srv.name).size(14).color(theme::TEXT_PRIMARY),
-                            Space::new().width(Length::Fill),
-                            text(format!("{}:{}", srv.host, srv.port))
-                                .size(12)
-                                .color(theme::TEXT_MUTED),
-                        ]
-                        .align_y(Alignment::Center),
-                    )
-                    .width(Length::Fill)
-                    .padding([8, 12])
-                    .style(theme::channel_button(false))
-                    .on_press(Message::ConnectSavedServer(idx)),
-                );
+                let connect = button(
+                    row![
+                        text(&srv.name).size(14).color(theme::TEXT_PRIMARY),
+                        Space::new().width(Length::Fill),
+                        text(format!("{}:{}", srv.host, srv.port))
+                            .size(12)
+                            .color(theme::TEXT_MUTED),
+                    ]
+                    .align_y(Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(theme::channel_button(false))
+                .on_press(Message::ConnectSavedServer(idx));
+                // A connected server is left with Leave Server instead.
+                let mut remove = button(text("✕").size(13))
+                    .padding([4, 8])
+                    .style(theme::subtle_action_button);
+                if !self.is_connected_to(srv) {
+                    remove = remove.on_press(Message::ShowRemoveSavedServer(idx));
+                }
+                card = card.push(row![connect, remove].spacing(4).align_y(Alignment::Center));
             }
         }
 

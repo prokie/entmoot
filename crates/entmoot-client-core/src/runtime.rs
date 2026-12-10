@@ -60,6 +60,15 @@ pub enum ClientCommand {
     /// Leave the viewed server: we stop being a member (coming back needs a new invite), and it
     /// is removed from the saved servers. Answered with [`ClientUpdate::LeftServer`].
     LeaveServer,
+    /// Remove a saved server without connecting to it, e.g. one that no longer exists. We stay a
+    /// member; connecting again needs its address. Refused while connected to it. Answered with
+    /// [`ClientUpdate::SavedServerRemoved`].
+    RemoveSavedServer {
+        /// The saved server's host.
+        host: String,
+        /// The saved server's UDP port.
+        port: u16,
+    },
     /// Join or switch to a voice channel and start full-duplex audio.
     JoinVoice {
         /// Target voice channel ID.
@@ -315,6 +324,13 @@ pub enum ClientUpdate {
     /// voice call.
     LeftServer {
         /// The server's name.
+        server_name: String,
+        /// The saved servers, without that one.
+        saved_servers: Vec<SavedServer>,
+    },
+    /// A saved server was removed with [`ClientCommand::RemoveSavedServer`].
+    SavedServerRemoved {
+        /// The removed server's name.
         server_name: String,
         /// The saved servers, without that one.
         saved_servers: Vec<SavedServer>,
@@ -1424,6 +1440,10 @@ impl ActorState {
                 }
             }
 
+            ClientCommand::RemoveSavedServer { host, port } => {
+                self.remove_saved_server(&host, port).await;
+            }
+
             ClientCommand::JoinVoice { channel_id } => {
                 self.stop_mic_test().await;
                 let Some(bitrate_kbps) = self.servers.viewed.as_ref().map(|conn| {
@@ -2472,6 +2492,44 @@ impl ActorState {
         if slot == Slot::Viewed {
             self.view_background().await;
         }
+    }
+
+    /// Removes the saved server at `(host, port)` unless we are connected to it.
+    async fn remove_saved_server(&mut self, host: &str, port: u16) {
+        let connected = [&self.servers.viewed, &self.servers.background]
+            .into_iter()
+            .flatten()
+            .any(|conn| conn.host == host && conn.port == port);
+        if connected {
+            warn!(%host, port, "refused to remove a saved server we are connected to");
+            self.update_tx
+                .emit(ClientUpdate::Error(
+                    "Disconnect from this server before removing it.".into(),
+                ))
+                .await;
+            return;
+        }
+        let Some(server_name) = self
+            .config
+            .servers
+            .iter()
+            .find(|s| s.host == host && s.port == port)
+            .map(|s| s.name.clone())
+        else {
+            debug!(%host, port, "no saved server to remove");
+            return;
+        };
+        self.config.remove_server(host, port);
+        if let Err(e) = self.store.save_config(&self.config) {
+            warn!(error = %e, "failed to persist client config");
+        }
+        info!(server = %server_name, %host, port, "removed saved server");
+        self.update_tx
+            .emit(ClientUpdate::SavedServerRemoved {
+                server_name,
+                saved_servers: self.config.servers.clone(),
+            })
+            .await;
     }
 
     /// Closes `conn`, ending our voice call on it, if any.

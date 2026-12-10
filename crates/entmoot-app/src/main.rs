@@ -110,6 +110,13 @@ enum Message {
     ShowLeaveServer(bool),
     /// Leaves the viewed server, as confirmed in its dialog.
     ConfirmLeaveServer,
+    /// Opens the dialog confirming that we remove the saved server at this index, without
+    /// connecting to it.
+    ShowRemoveSavedServer(usize),
+    /// Closes that dialog without removing the server.
+    CancelRemoveSavedServer,
+    /// Removes the saved server, as confirmed in its dialog.
+    ConfirmRemoveSavedServer,
     SelectTextChannel(String),
     ShowVoiceStage,
     ToggleMembersDrawer,
@@ -417,6 +424,8 @@ struct EntmootApp {
     invite_uri_input: String,
     public_key_short: String,
     saved_servers: Vec<SavedServer>,
+    /// The saved server whose removal the open dialog asks to confirm.
+    confirm_remove_saved: Option<SavedServer>,
     connecting_target: Option<String>,
     connected: Option<ConnectedServerState>,
     /// The server of a voice call that continues while `connected` is another server, as it
@@ -473,6 +482,7 @@ impl EntmootApp {
                 invite_uri_input: String::new(),
                 public_key_short: String::from("loading…"),
                 saved_servers: Vec::new(),
+                confirm_remove_saved: None,
                 connecting_target: None,
                 connected: None,
                 background: None,
@@ -587,6 +597,14 @@ impl EntmootApp {
         {
             tracing::warn!("client actor channel closed; command undelivered");
         }
+    }
+
+    /// Whether `srv` is the viewed server or the background voice call's.
+    fn is_connected_to(&self, srv: &SavedServer) -> bool {
+        [&self.connected, &self.background]
+            .into_iter()
+            .flatten()
+            .any(|c| c.host == srv.host && c.port == srv.port)
     }
 
     /// The server voice and video updates are about: the background server while there is
@@ -766,9 +784,11 @@ impl EntmootApp {
                         key: Key::Named(keyboard::key::Named::Escape),
                         ..
                     }
-                ) && let Some(conn) = self.connected.as_mut()
-                    && (conn.channel_dialog.take().is_some()
-                        || std::mem::take(&mut conn.confirm_leave))
+                ) && (self.confirm_remove_saved.take().is_some()
+                    || self.connected.as_mut().is_some_and(|conn| {
+                        conn.channel_dialog.take().is_some()
+                            || std::mem::take(&mut conn.confirm_leave)
+                    }))
                 {
                     return Task::none();
                 }
@@ -861,6 +881,24 @@ impl EntmootApp {
                     && !conn.is_last_owner()
                 {
                     self.send_cmd(ClientCommand::LeaveServer);
+                }
+            }
+            Message::ShowRemoveSavedServer(idx) => {
+                self.confirm_remove_saved = self
+                    .saved_servers
+                    .get(idx)
+                    .filter(|srv| !self.is_connected_to(srv))
+                    .cloned();
+            }
+            Message::CancelRemoveSavedServer => {
+                self.confirm_remove_saved = None;
+            }
+            Message::ConfirmRemoveSavedServer => {
+                if let Some(srv) = self.confirm_remove_saved.take() {
+                    self.send_cmd(ClientCommand::RemoveSavedServer {
+                        host: srv.host,
+                        port: srv.port,
+                    });
                 }
             }
             Message::SelectTextChannel(id) => {
@@ -1696,6 +1734,13 @@ impl EntmootApp {
             } => {
                 self.saved_servers = saved_servers;
                 self.status_toast = Some(format!("You left {server_name}."));
+            }
+            ClientUpdate::SavedServerRemoved {
+                server_name,
+                saved_servers,
+            } => {
+                self.saved_servers = saved_servers;
+                self.status_toast = Some(format!("Removed {server_name} from your servers."));
             }
             ClientUpdate::ChannelsUpdated(channels) => {
                 let Some(conn) = self.connected.as_mut() else {
@@ -2592,6 +2637,47 @@ mod tests {
         assert_eq!(
             app.status_toast.as_deref(),
             Some("You left Server 10.0.0.1.")
+        );
+    }
+
+    #[test]
+    fn a_saved_server_is_removed_without_connecting() {
+        let (mut app, _) = EntmootApp::boot();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let _ = app.update(connected_to("10.0.0.1"));
+        sent_commands(&mut rx);
+
+        // The connected server is left with Leave Server instead.
+        let _ = app.update(Message::ShowRemoveSavedServer(0));
+        assert!(app.confirm_remove_saved.is_none());
+
+        // Cancel keeps it; confirming removes it.
+        let _ = app.update(Message::ShowRemoveSavedServer(1));
+        let _ = app.view(app.main_window);
+        let _ = app.update(Message::CancelRemoveSavedServer);
+        assert!(sent_commands(&mut rx).is_empty());
+        let _ = app.update(Message::ShowRemoveSavedServer(1));
+        let _ = app.update(Message::ConfirmRemoveSavedServer);
+        let sent = sent_commands(&mut rx);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ClientCommand::RemoveSavedServer { host, port: 4433 }] if host == "10.0.0.2"
+            ),
+            "{sent:?}"
+        );
+        assert!(app.confirm_remove_saved.is_none());
+
+        let _ = app.update(core_update(ClientUpdate::SavedServerRemoved {
+            server_name: "10.0.0.2".into(),
+            saved_servers: app.saved_servers[..1].to_vec(),
+        }));
+        let hosts: Vec<&str> = app.saved_servers.iter().map(|s| s.host.as_str()).collect();
+        assert_eq!(hosts, ["10.0.0.1"]);
+        assert!(
+            app.connected.is_some(),
+            "still connected to the other server"
         );
     }
 
