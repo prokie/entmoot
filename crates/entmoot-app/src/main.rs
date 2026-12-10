@@ -234,6 +234,8 @@ enum Message {
     StreamBitrateReleased(VideoStreamKind),
     /// Shows or hides each stream's format, encoder, frame rates, bitrate and timings.
     ToggleStreamInfo,
+    /// Shows or hides voice diagnostics (packet counts, xruns, RTT, jitter) in the voice stage.
+    ToggleAudioInfo,
     /// Looks for a new release now.
     CheckForUpdates,
     /// Turns the automatic update checks on or off.
@@ -290,7 +292,6 @@ enum Message {
     ChannelDialog(ChannelDialogMsg),
     CreateInvitePressed,
     CopyInvitePressed(String),
-    RefreshPressed,
     DismissError,
 }
 
@@ -540,6 +541,8 @@ struct EntmootApp {
     webcam_quality: StreamQuality,
     /// Whether the sharing line, the stream list and video tiles show stream details.
     show_stream_info: bool,
+    /// Whether the voice stage shows audio diagnostics (packet counts, xruns, RTT, jitter).
+    show_audio_info: bool,
     /// What the core knows about app updates.
     update_status: UpdateStatus,
     /// The user put off the update banner ("Later"), until there is news about another update.
@@ -612,6 +615,7 @@ impl EntmootApp {
                 screen_quality: StreamQuality::SCREEN_DEFAULT,
                 webcam_quality: StreamQuality::WEBCAM_DEFAULT,
                 show_stream_info: false,
+                show_audio_info: false,
                 update_status: UpdateStatus::Unknown,
                 update_banner_dismissed: false,
                 check_for_updates: true,
@@ -1609,6 +1613,10 @@ impl EntmootApp {
                 self.show_stream_info = !self.show_stream_info;
                 self.send_cmd(ClientCommand::SetShowStreamInfo(self.show_stream_info));
             }
+            Message::ToggleAudioInfo => {
+                self.show_audio_info = !self.show_audio_info;
+                self.send_cmd(ClientCommand::SetShowAudioInfo(self.show_audio_info));
+            }
             Message::CheckForUpdates => self.send_cmd(ClientCommand::CheckForUpdates),
             Message::ToggleCheckForUpdates => {
                 self.check_for_updates = !self.check_for_updates;
@@ -1695,9 +1703,6 @@ impl EntmootApp {
             Message::CopyInvitePressed(uri) => {
                 self.status_toast = Some("Invite URI copied to clipboard".into());
                 return clipboard::write(uri);
-            }
-            Message::RefreshPressed => {
-                self.send_cmd(ClientCommand::RefreshState);
             }
             Message::DismissError => {
                 self.error_banner = None;
@@ -1798,6 +1803,7 @@ impl EntmootApp {
                     .webcam_quality
                     .sanitized(VideoStreamKind::VideoStreamWebcam);
                 self.show_stream_info = config.show_stream_info;
+                self.show_audio_info = config.show_audio_info;
                 self.check_for_updates = config.check_for_updates;
                 self.screen_source_remembered = config.screen_share_restore_token.is_some();
                 self.saved_servers = config.servers;

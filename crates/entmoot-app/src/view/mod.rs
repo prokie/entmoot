@@ -301,12 +301,6 @@ impl EntmootApp {
                         .on_press(Message::CreateInvitePressed),
                 )
                 .push(
-                    button(text("Refresh").size(12))
-                        .padding([4, 8])
-                        .style(theme::toggle_button(false, false))
-                        .on_press(Message::RefreshPressed),
-                )
-                .push(
                     button(text("Disconnect").size(12))
                         .padding([4, 8])
                         .style(theme::toggle_button(true, false))

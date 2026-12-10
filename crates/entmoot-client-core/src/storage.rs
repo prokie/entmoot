@@ -89,6 +89,9 @@ pub struct ClientConfig {
     /// Show each stream's format, encoder, frame rates, bitrate and timings in the UI. Off by
     /// default for a cleaner view.
     pub show_stream_info: bool,
+    /// Show voice diagnostics (packet counts, xruns, AEC ERLE, RTT, uplink loss, throughput, and
+    /// per-track jitter) in the voice stage. Off by default for a cleaner view.
+    pub show_audio_info: bool,
     /// Look for a new release at startup and every 12 hours.
     pub check_for_updates: bool,
     /// Play local notification sounds for voice call and chat events.
@@ -127,6 +130,7 @@ impl Default for ClientConfig {
             screen_share_quality: StreamQuality::SCREEN_DEFAULT,
             webcam_quality: StreamQuality::WEBCAM_DEFAULT,
             show_stream_info: false,
+            show_audio_info: false,
             check_for_updates: true,
             sounds_enabled: true,
             sound_volume: 0.75,
@@ -361,6 +365,7 @@ mod tests {
         assert_eq!(old.screen_share_quality, StreamQuality::SCREEN_DEFAULT);
         assert_eq!(old.webcam_quality, StreamQuality::WEBCAM_DEFAULT);
         assert!(!old.show_stream_info, "stream information starts hidden");
+        assert!(!old.show_audio_info, "audio information starts hidden");
         assert!(old.check_for_updates, "update checks start on");
         assert!(old.sounds_enabled, "notification sounds start on");
         assert!((old.sound_volume - 0.75).abs() < 1e-6);

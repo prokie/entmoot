@@ -399,6 +399,22 @@ impl EntmootApp {
         if let Some(note) = self.view_bitrate_cap_note() {
             dsp_col = dsp_col.push(note);
         }
+        dsp_col = dsp_col.push(
+            row![
+                button(text("Show Audio Information").size(12))
+                    .padding([5, 10])
+                    .style(theme::toggle_button(false, self.show_audio_info))
+                    .on_press(Message::ToggleAudioInfo),
+                text(
+                    "Packet counts, xruns, AEC ERLE, RTT, uplink loss, throughput and per-track \
+                     jitter in the voice stage.",
+                )
+                .size(12)
+                .color(theme::TEXT_MUTED),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
         let dsp_card = container(dsp_col)
             .padding(18)
             .width(Length::Fill)

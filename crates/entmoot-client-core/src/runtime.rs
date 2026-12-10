@@ -258,6 +258,8 @@ pub enum ClientCommand {
     },
     /// Save whether the UI shows each stream's format, encoder, frame rates, bitrate and timings.
     SetShowStreamInfo(bool),
+    /// Save whether the voice stage shows audio diagnostics (packet counts, xruns, RTT, jitter).
+    SetShowAudioInfo(bool),
     /// Look for a new release now, answered with [`ClientUpdate::UpdateStatus`].
     CheckForUpdates,
     /// Save whether to look for a new release at startup and every 12 hours. Turning it on
@@ -2227,6 +2229,14 @@ impl ActorState {
                     warn!(error = %e, "failed to persist client config");
                 }
                 debug!(show, "saved stream information visibility");
+            }
+
+            ClientCommand::SetShowAudioInfo(show) => {
+                self.config.show_audio_info = show;
+                if let Err(e) = self.store.save_config(&self.config) {
+                    warn!(error = %e, "failed to persist client config");
+                }
+                debug!(show, "saved audio information visibility");
             }
 
             ClientCommand::CheckForUpdates => {

@@ -1,10 +1,8 @@
 //! Voice stage: call controls, participants, stream directory and video stage mount.
 
 use crate::stats::{Counter, format_bitrate};
-use entmoot_audio::NoiseSuppressionMode;
-use entmoot_client_core::SavedInputMode;
 use entmoot_proto::wire::{VideoCodec, VideoStreamInfo, VideoStreamKind};
-use iced::widget::{Column, Row, Space, button, column, container, row, slider, text};
+use iced::widget::{Column, Space, button, column, container, row, slider, text};
 use iced::{Alignment, Element, Length};
 
 use crate::{ConnectedServerState, EntmootApp, LocalVideoState, Message, theme};
@@ -21,122 +19,9 @@ impl EntmootApp {
             .map(|c| c.name.as_str())
             .unwrap_or("Voice Channel");
 
-        // Bitrate & gating controls strip
-        let mut bitrate_row = Row::new()
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .push(text("Opus Bitrate:").size(12).color(theme::TEXT_MUTED));
-        for kbps in [96u32, 128, 192, 256, 320] {
-            bitrate_row = bitrate_row.push(
-                button(text(format!("{kbps}k")).size(12))
-                    .padding([4, 9])
-                    .style(theme::toggle_button(false, self.bitrate_kbps == kbps))
-                    .on_press(Message::SetBitrateKbps(kbps)),
-            );
-        }
-        bitrate_row = bitrate_row
-            .push(Space::new().width(12))
-            .push(text("Mic Gate:").size(12).color(theme::TEXT_MUTED))
-            .push(
-                button(text("VAD").size(12))
-                    .padding([4, 9])
-                    .style(theme::toggle_button(
-                        false,
-                        self.input_mode == SavedInputMode::VoiceActivity,
-                    ))
-                    .on_press(Message::SetInputMode(SavedInputMode::VoiceActivity)),
-            )
-            .push(
-                button(text("PTT").size(12))
-                    .padding([4, 9])
-                    .style(theme::toggle_button(
-                        false,
-                        self.input_mode == SavedInputMode::PushToTalk,
-                    ))
-                    .on_press(Message::SetInputMode(SavedInputMode::PushToTalk)),
-            )
-            .push(
-                button(text("Open").size(12))
-                    .padding([4, 9])
-                    .style(theme::toggle_button(
-                        false,
-                        self.input_mode == SavedInputMode::OpenMic,
-                    ))
-                    .on_press(Message::SetInputMode(SavedInputMode::OpenMic)),
-            );
-
-        let dsp_row = row![
-            text("Denoise:").size(12).color(theme::TEXT_MUTED),
-            button(text("DeepFilter").size(12))
-                .padding([4, 9])
-                .style(theme::toggle_button(
-                    false,
-                    self.dsp_config.noise_suppression == NoiseSuppressionMode::DeepFilter,
-                ))
-                .on_press(Message::SetNoiseSuppression(
-                    NoiseSuppressionMode::DeepFilter
-                )),
-            button(text("RNNoise").size(12))
-                .padding([4, 9])
-                .style(theme::toggle_button(
-                    false,
-                    self.dsp_config.noise_suppression == NoiseSuppressionMode::Neural,
-                ))
-                .on_press(Message::SetNoiseSuppression(NoiseSuppressionMode::Neural)),
-            button(text("Classic").size(12))
-                .padding([4, 9])
-                .style(theme::toggle_button(
-                    false,
-                    self.dsp_config.noise_suppression == NoiseSuppressionMode::Classic,
-                ))
-                .on_press(Message::SetNoiseSuppression(NoiseSuppressionMode::Classic)),
-            button(text("Off").size(12))
-                .padding([4, 9])
-                .style(theme::toggle_button(
-                    false,
-                    self.dsp_config.noise_suppression == NoiseSuppressionMode::Off,
-                ))
-                .on_press(Message::SetNoiseSuppression(NoiseSuppressionMode::Off)),
-            Space::new().width(12),
-            button(text("AEC3").size(12))
-                .padding([4, 9])
-                .style(theme::toggle_button(
-                    false,
-                    self.dsp_config.echo_cancellation,
-                ))
-                .on_press(Message::ToggleAec),
-            button(text("AGC2").size(12))
-                .padding([4, 9])
-                .style(theme::toggle_button(
-                    false,
-                    self.dsp_config.auto_gain_control,
-                ))
-                .on_press(Message::ToggleAgc),
-            Space::new().width(Length::Fill),
-            button(text("Settings").size(12))
-                .padding([4, 10])
-                .style(theme::toggle_button(false, false))
-                .on_press(Message::ToggleAudioSettings),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-
-        let aec_stat = self
-            .telemetry
-            .echo_return_loss_enhancement_db
-            .map(|db| format!("  •  AEC ERLE: {db:.1} dB"))
-            .unwrap_or_default();
-
-        let stats_line = text(format!(
-            "TX pkts: {}  •  RX pkts: {}  •  Capture xruns: {}  •  Playback xruns: {}{aec_stat}{}",
-            self.telemetry.packets_sent,
-            self.telemetry.packets_received,
-            self.telemetry.capture_xruns,
-            self.telemetry.playback_xruns,
-            self.path_stats(),
-        ))
-        .size(12)
-        .color(theme::TEXT_MUTED);
+        let stats_line = self
+            .audio_stats_line()
+            .map(|line| text(line).size(12).color(theme::TEXT_MUTED));
 
         let device_warning = match (
             self.telemetry.capture_reconnecting,
@@ -211,19 +96,8 @@ impl EntmootApp {
                     .align_y(Alignment::Center),
                 );
 
-                if let Some(track_tel) = self.telemetry.remote_tracks.get(&track_id) {
-                    card_col = card_col.push(
-                        text(format!(
-                            "Jitter depth: {}/{} frames  •  FEC recovered: {}  •  PLC: {}  •  Late: {}",
-                            track_tel.jitter.current_depth_frames,
-                            track_tel.jitter.target_depth_frames,
-                            track_tel.jitter.packets_fec_recovered,
-                            track_tel.jitter.packets_concealed,
-                            track_tel.jitter.packets_late,
-                        ))
-                        .size(11)
-                        .color(theme::TEXT_MUTED),
-                    );
+                if let Some(jitter_line) = self.remote_track_stats_line(track_id) {
+                    card_col = card_col.push(text(jitter_line).size(11).color(theme::TEXT_MUTED));
                 }
             }
 
@@ -235,20 +109,64 @@ impl EntmootApp {
             );
         }
 
-        column![
+        let header = row![
             text(format!("Voice — {ch_name}"))
                 .size(22)
                 .color(theme::TEXT_PRIMARY),
-            bitrate_row,
-            dsp_row,
-            stats_line,
+            Space::new().width(Length::Fill),
+            button(text("Settings").size(12))
+                .padding([4, 10])
+                .style(theme::toggle_button(false, false))
+                .on_press(Message::ToggleAudioSettings),
         ]
-        .push(device_warning)
-        .push(self.view_streams(conn))
-        .push(cards)
-        .spacing(12)
-        .width(Length::Fill)
-        .into()
+        .align_y(Alignment::Center);
+
+        column![header]
+            .push(stats_line)
+            .push(device_warning)
+            .push(self.view_streams(conn))
+            .push(cards)
+            .spacing(12)
+            .width(Length::Fill)
+            .into()
+    }
+
+    /// Voice diagnostics line (packet counts, xruns, AEC ERLE, RTT, uplink loss, throughput),
+    /// shown only when "Show Audio Information" is enabled in Settings.
+    fn audio_stats_line(&self) -> Option<String> {
+        if !self.show_audio_info {
+            return None;
+        }
+        let aec_stat = self
+            .telemetry
+            .echo_return_loss_enhancement_db
+            .map(|db| format!("  •  AEC ERLE: {db:.1} dB"))
+            .unwrap_or_default();
+        Some(format!(
+            "TX pkts: {}  •  RX pkts: {}  •  Capture xruns: {}  •  Playback xruns: {}{aec_stat}{}",
+            self.telemetry.packets_sent,
+            self.telemetry.packets_received,
+            self.telemetry.capture_xruns,
+            self.telemetry.playback_xruns,
+            self.path_stats(),
+        ))
+    }
+
+    /// Per-participant jitter/FEC/PLC diagnostics line, shown only when "Show Audio Information"
+    /// is enabled in Settings.
+    fn remote_track_stats_line(&self, track_id: u32) -> Option<String> {
+        if !self.show_audio_info {
+            return None;
+        }
+        let track_tel = self.telemetry.remote_tracks.get(&track_id)?;
+        Some(format!(
+            "Jitter depth: {}/{} frames  •  FEC recovered: {}  •  PLC: {}  •  Late: {}",
+            track_tel.jitter.current_depth_frames,
+            track_tel.jitter.target_depth_frames,
+            track_tel.jitter.packets_fec_recovered,
+            track_tel.jitter.packets_concealed,
+            track_tel.jitter.packets_late,
+        ))
     }
 
     /// RTT, uplink loss and throughput of the QUIC connection, for the voice stats line.
@@ -479,5 +397,48 @@ pub(super) fn kind_label(kind: VideoStreamKind) -> &'static str {
     match kind {
         VideoStreamKind::VideoStreamScreen => "Screen",
         VideoStreamKind::VideoStreamWebcam => "Camera",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use entmoot_audio::{JitterStats, TrackActivity};
+    use entmoot_client_core::RemoteTrackTelemetry;
+
+    use crate::{EntmootApp, Message};
+
+    #[test]
+    fn audio_details_show_only_when_turned_on() {
+        let (mut app, _) = EntmootApp::boot();
+        app.telemetry.packets_sent = 42;
+        app.telemetry.packets_received = 17;
+        app.telemetry.remote_tracks.insert(
+            5,
+            RemoteTrackTelemetry {
+                activity: TrackActivity::default(),
+                jitter: JitterStats {
+                    current_depth_frames: 2,
+                    target_depth_frames: 3,
+                    ..JitterStats::default()
+                },
+            },
+        );
+
+        assert_eq!(app.audio_stats_line(), None, "audio stats start hidden");
+        assert_eq!(
+            app.remote_track_stats_line(5),
+            None,
+            "per-track jitter stats start hidden"
+        );
+
+        let _ = app.update(Message::ToggleAudioInfo);
+        assert!(
+            app.audio_stats_line()
+                .is_some_and(|s| s.starts_with("TX pkts: 42  •  RX pkts: 17"))
+        );
+        assert!(
+            app.remote_track_stats_line(5)
+                .is_some_and(|s| s.starts_with("Jitter depth: 2/3 frames"))
+        );
     }
 }
