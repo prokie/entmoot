@@ -86,6 +86,9 @@ pub struct ClientConfig {
     pub screen_share_quality: StreamQuality,
     /// Resolution, framerate and bitrate for the camera.
     pub webcam_quality: StreamQuality,
+    /// Show each stream's format, encoder, frame rates, bitrate and timings in the UI. Off by
+    /// default for a cleaner view.
+    pub show_stream_info: bool,
     /// Selected microphone gating mode (`VoiceActivity`, `PushToTalk`, or `OpenMic`).
     pub input_mode: SavedInputMode,
     /// VAD gate open threshold in dBFS (`-65.0..=-10.0`, default `-40.0`).
@@ -117,6 +120,7 @@ impl Default for ClientConfig {
             screen_share_restore_token: None,
             screen_share_quality: StreamQuality::SCREEN_DEFAULT,
             webcam_quality: StreamQuality::WEBCAM_DEFAULT,
+            show_stream_info: false,
             input_mode: SavedInputMode::default(),
             vad_threshold_dbfs: -40.0,
             ptt_key: PttKey::default(),
@@ -342,6 +346,7 @@ mod tests {
         let old: ClientConfig = toml::from_str("display_name = \"Treebeard\"").unwrap();
         assert_eq!(old.screen_share_quality, StreamQuality::SCREEN_DEFAULT);
         assert_eq!(old.webcam_quality, StreamQuality::WEBCAM_DEFAULT);
+        assert!(!old.show_stream_info, "stream information starts hidden");
 
         // A table missing some values still parses instead of resetting the whole config.
         let partial: ClientConfig =

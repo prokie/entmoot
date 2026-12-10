@@ -61,7 +61,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 
 ## Phase 5 — Webcams, Polish & Release
 - [x] Webcam capture (Media Foundation on Windows, PipeWire Camera portal / V4L2 on Linux). Linux backend not yet compiled/tested on Linux.
-- [ ] Cleaner UI by default: stream information (format, encoder, frame rates, bitrate and timings on the sharing line, the stream list and video tiles) is hidden unless turned on in settings.
+- [x] Cleaner UI by default: stream information (format, encoder, frame rates, bitrate and timings on the sharing line, the stream list and video tiles) is hidden unless "Show Stream Information" is turned on in Settings → Streaming. A remote stream still says when it is waiting for a keyframe.
 - [x] Multi-tile video grid: balanced Grid and Spotlight + horizontal Filmstrip layouts across watched streams and local previews, plus a resizable popout window (with Always-on-Top and per-window fullscreen).
 - [ ] Optional dual-layer simulcast (source + 720p30), with per-viewer layer selection in the SFU.
 - [ ] Enforce the server egress cap (`max_egress_mbps` exists in config but is unused).

@@ -248,6 +248,8 @@ pub enum ClientCommand {
         /// The new settings.
         quality: StreamQuality,
     },
+    /// Save whether the UI shows each stream's format, encoder, frame rates, bitrate and timings.
+    SetShowStreamInfo(bool),
     /// Open OS webcam capture and begin publishing a live webcam video stream.
     StartWebcam(WebcamShareConfig),
     /// Stop the local user's active webcam stream.
@@ -2098,6 +2100,14 @@ impl ActorState {
                     live = live.is_some(),
                     "saved stream quality settings"
                 );
+            }
+
+            ClientCommand::SetShowStreamInfo(show) => {
+                self.config.show_stream_info = show;
+                if let Err(e) = self.store.save_config(&self.config) {
+                    warn!(error = %e, "failed to persist client config");
+                }
+                debug!(show, "saved stream information visibility");
             }
 
             ClientCommand::StartWebcam(config) => {

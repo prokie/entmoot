@@ -486,6 +486,20 @@ impl EntmootApp {
                 )
                 .size(12)
                 .color(theme::TEXT_MUTED),
+                row![
+                    button(text("Show Stream Information").size(12))
+                        .padding([5, 10])
+                        .style(theme::toggle_button(false, self.show_stream_info))
+                        .on_press(Message::ToggleStreamInfo),
+                    text(
+                        "Format, encoder, frame rates, bitrate and timings on your sharing \
+                         line, the stream list and video tiles.",
+                    )
+                    .size(12)
+                    .color(theme::TEXT_MUTED),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
             ]
             .spacing(14),
         )

@@ -195,6 +195,8 @@ enum Message {
     StreamBitrateDragged(VideoStreamKind, u32),
     /// Releases a stream bitrate slider, saving the bitrate it was moved to.
     StreamBitrateReleased(VideoStreamKind),
+    /// Shows or hides each stream's format, encoder, frame rates, bitrate and timings.
+    ToggleStreamInfo,
     RefreshDevicesPressed,
     ToggleMicTest,
     TrackVolumeChanged {
@@ -481,6 +483,8 @@ struct EntmootApp {
     screen_quality: StreamQuality,
     /// Resolution, framerate and bitrate for the camera.
     webcam_quality: StreamQuality,
+    /// Whether the sharing line, the stream list and video tiles show stream details.
+    show_stream_info: bool,
     /// Whether the next screen share can skip the OS source picker (see
     /// [`ClientUpdate::ScreenShareSourceRemembered`]).
     screen_source_remembered: bool,
@@ -541,6 +545,7 @@ impl EntmootApp {
                 webcam_device_id: None,
                 screen_quality: StreamQuality::SCREEN_DEFAULT,
                 webcam_quality: StreamQuality::WEBCAM_DEFAULT,
+                show_stream_info: false,
                 screen_source_remembered: false,
                 mic_test_running: false,
                 mic_test_snapshot: MicTestSnapshot::default(),
@@ -1510,6 +1515,10 @@ impl EntmootApp {
                 let quality = self.stream_quality(kind);
                 self.send_cmd(ClientCommand::SetStreamQuality { kind, quality });
             }
+            Message::ToggleStreamInfo => {
+                self.show_stream_info = !self.show_stream_info;
+                self.send_cmd(ClientCommand::SetShowStreamInfo(self.show_stream_info));
+            }
             Message::RefreshDevicesPressed => {
                 self.send_cmd(ClientCommand::RefreshDevices);
                 self.send_cmd(ClientCommand::RefreshVideoSources);
@@ -1671,6 +1680,7 @@ impl EntmootApp {
                 self.webcam_quality = config
                     .webcam_quality
                     .sanitized(VideoStreamKind::VideoStreamWebcam);
+                self.show_stream_info = config.show_stream_info;
                 self.screen_source_remembered = config.screen_share_restore_token.is_some();
                 self.saved_servers = config.servers;
                 self.public_key_short = public_key_short;
@@ -2408,7 +2418,7 @@ fn parse_markdown(job: MarkdownJob) -> Task<Message> {
 mod tests {
     use super::*;
 
-    fn connected_app() -> EntmootApp {
+    pub(crate) fn connected_app() -> EntmootApp {
         let (mut app, _) = EntmootApp::boot();
         let _ = app.update(core_update(ClientUpdate::Connected {
             server_name: "Test".into(),
@@ -2429,7 +2439,7 @@ mod tests {
         Message::CoreUpdate(Box::new(update))
     }
 
-    fn watching(track_id: u32) -> Message {
+    pub(crate) fn watching(track_id: u32) -> Message {
         core_update(ClientUpdate::VideoStreamWatching {
             track_id,
             frame_slot: VideoFrameSlot::default(),

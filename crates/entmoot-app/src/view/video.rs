@@ -1,6 +1,7 @@
 //! Multi-tile video stage views: balanced Grid, Spotlight + Filmstrip, Popout window, and
 //! Fullscreen overlay.
 
+use super::voice::kind_label;
 use crate::stats::Counter;
 use crate::video_stage::{
     FILMSTRIP_TILE_HEIGHT, FILMSTRIP_TILE_WIDTH, VIDEO_TILE_HEIGHT, VideoLayout, grid_columns,
@@ -30,19 +31,17 @@ struct ActiveVideoTile {
     owner: String,
     kind: VideoStreamKind,
     source: TileSource,
-    /// Full stats shown on wide single/spotlight headers.
-    stats: String,
+    /// Full stats shown on wide single/spotlight headers. `None` when stream information is hidden
+    /// and there is no status to show.
+    stats: Option<String>,
     /// Compact stats shown as an overlay badge on multi-column grid tiles.
-    compact_stats: String,
+    compact_stats: Option<String>,
     speaking: bool,
 }
 
 impl ActiveVideoTile {
     fn kind_tag(&self) -> &'static str {
-        match self.kind {
-            VideoStreamKind::VideoStreamScreen => "Screen",
-            VideoStreamKind::VideoStreamWebcam => "Camera",
-        }
+        kind_label(self.kind)
     }
 
     fn is_local(&self) -> bool {
@@ -74,23 +73,25 @@ impl EntmootApp {
                 })
                 .is_some_and(|p| self.is_participant_speaking(p, p.user_id == conn.self_user.id));
 
+            // Waiting for a keyframe is a status, so it shows even with stream information hidden.
             let (stats, compact_stats) = match self.video_telemetry.watching.get(&track_id) {
+                Some(t) if t.frames_decoded > 0 && !self.show_stream_info => (None, None),
                 Some(t) if t.frames_decoded > 0 => {
                     let fps = self
                         .rates
                         .rate(Counter::WatchFrames(track_id))
                         .map_or_else(|| "–".to_string(), |fps| format!("{fps:.0}"));
                     (
-                        format!(
+                        Some(format!(
                             "{}×{}  •  {}  •  {fps} fps  •  {} dropped",
                             t.width, t.height, t.backend_label, t.frames_dropped
-                        ),
-                        format!("{}×{} • {fps} fps", t.width, t.height),
+                        )),
+                        Some(format!("{}×{} • {fps} fps", t.width, t.height)),
                     )
                 }
                 _ => (
-                    "Waiting for a keyframe…".to_string(),
-                    "Waiting…".to_string(),
+                    Some("Waiting for a keyframe…".to_string()),
+                    Some("Waiting…".to_string()),
                 ),
             };
 
@@ -121,11 +122,15 @@ impl EntmootApp {
                 owner: self_owner.clone(),
                 kind: VideoStreamKind::VideoStreamScreen,
                 source: TileSource::LocalScreen,
-                stats: format!(
-                    "Local preview  •  {}×{}  •  {backend_label}",
-                    info.width, info.height
-                ),
-                compact_stats: format!("Preview • {}×{}", info.width, info.height),
+                stats: self.show_stream_info.then(|| {
+                    format!(
+                        "Local preview  •  {}×{}  •  {backend_label}",
+                        info.width, info.height
+                    )
+                }),
+                compact_stats: self
+                    .show_stream_info
+                    .then(|| format!("Preview • {}×{}", info.width, info.height)),
                 speaking: self_speaking,
             });
         }
@@ -142,11 +147,15 @@ impl EntmootApp {
                 owner: self_owner,
                 kind: VideoStreamKind::VideoStreamWebcam,
                 source: TileSource::LocalWebcam,
-                stats: format!(
-                    "Local preview  •  {}×{}  •  {backend_label}",
-                    info.width, info.height
-                ),
-                compact_stats: format!("Preview • {}×{}", info.width, info.height),
+                stats: self.show_stream_info.then(|| {
+                    format!(
+                        "Local preview  •  {}×{}  •  {backend_label}",
+                        info.width, info.height
+                    )
+                }),
+                compact_stats: self
+                    .show_stream_info
+                    .then(|| format!("Preview • {}×{}", info.width, info.height)),
                 speaking: self_speaking,
             });
         }
@@ -474,9 +483,13 @@ impl EntmootApp {
             text(format!("{} · {}", tile.owner, tile.kind_tag()))
                 .size(13)
                 .color(theme::TEXT_PRIMARY),
-            text(tile.stats.clone()).size(11).color(theme::TEXT_MUTED),
-            Space::new().width(Length::Fill),
         ]
+        .push(
+            tile.stats
+                .clone()
+                .map(|stats| text(stats).size(11).color(theme::TEXT_MUTED)),
+        )
+        .push(Space::new().width(Length::Fill))
         .spacing(8)
         .align_y(Alignment::Center);
 
@@ -565,22 +578,20 @@ impl EntmootApp {
         )
         .on_double_click(Message::ToggleStreamFullscreen(track_id));
 
-        let stats_pill = container(
+        let stats_pill = tile.compact_stats.clone().map(|stats| {
             container(
-                text(tile.compact_stats.clone())
-                    .size(11)
-                    .color(theme::TEXT_PRIMARY),
+                container(text(stats).size(11).color(theme::TEXT_PRIMARY))
+                    .padding([3, 7])
+                    .style(theme::video_overlay_pill_style),
             )
-            .padding([3, 7])
-            .style(theme::video_overlay_pill_style),
-        )
-        .width(Length::Fill)
-        .height(video_height)
-        .align_x(Alignment::Start)
-        .align_y(Alignment::End)
-        .padding(8);
+            .width(Length::Fill)
+            .height(video_height)
+            .align_x(Alignment::Start)
+            .align_y(Alignment::End)
+            .padding(8)
+        });
 
-        let framed = container(stack![video, stats_pill])
+        let framed = container(stack![video].push(stats_pill))
             .width(Length::Fill)
             .height(video_height)
             .style(theme::video_tile_frame_style(tile.speaking));
@@ -706,4 +717,49 @@ fn tile_stop_button<'a>(tile: &ActiveVideoTile, compact: bool) -> Option<Element
             .on_press(msg)
             .into(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{connected_app, watching};
+    use entmoot_client_core::VideoViewerTelemetry;
+
+    /// Header and grid-badge stats of the one watched stream.
+    fn tile_stats(app: &EntmootApp) -> (Option<String>, Option<String>) {
+        let tiles = app.collect_video_tiles(app.voice_server().unwrap());
+        assert_eq!(tiles.len(), 1);
+        (tiles[0].stats.clone(), tiles[0].compact_stats.clone())
+    }
+
+    #[test]
+    fn stream_details_show_only_when_turned_on() {
+        let mut app = connected_app();
+        let _ = app.update(watching(7));
+        assert_eq!(
+            tile_stats(&app).0.as_deref(),
+            Some("Waiting for a keyframe…"),
+            "a stream's status shows either way"
+        );
+
+        app.video_telemetry.watching.insert(
+            7,
+            VideoViewerTelemetry {
+                track_id: 7,
+                codec: None,
+                backend_label: "av1".into(),
+                width: 1920,
+                height: 1080,
+                frames_decoded: 1,
+                frames_dropped: 0,
+                latest_gop_id: Some(1),
+            },
+        );
+        assert_eq!(tile_stats(&app), (None, None), "details start hidden");
+
+        let _ = app.update(Message::ToggleStreamInfo);
+        let (stats, compact) = tile_stats(&app);
+        assert!(stats.is_some_and(|s| s.starts_with("1920×1080  •  av1")));
+        assert!(compact.is_some_and(|s| s.starts_with("1920×1080")));
+    }
 }

@@ -330,7 +330,7 @@ impl EntmootApp {
             .align_y(Alignment::Center),
         );
 
-        for (state, telemetry, [frames_counter, bytes_counter, captured_counter], verb) in [
+        for (state, telemetry, [frames_counter, bytes_counter, captured_counter], verb, plain) in [
             (
                 &conn.screen_share,
                 self.video_telemetry.publishing.as_ref(),
@@ -340,6 +340,7 @@ impl EntmootApp {
                     Counter::PublishCaptured,
                 ],
                 "Sharing",
+                "Sharing your screen",
             ),
             (
                 &conn.webcam,
@@ -350,6 +351,7 @@ impl EntmootApp {
                     Counter::WebcamCaptured,
                 ],
                 "Camera live",
+                "Your camera is live",
             ),
         ] {
             if let LocalVideoState::Live {
@@ -358,6 +360,10 @@ impl EntmootApp {
                 ..
             } = state
             {
+                if !self.show_stream_info {
+                    col = col.push(text(plain).size(12).color(theme::SPEAKING_GREEN));
+                    continue;
+                }
                 let stats = telemetry
                     .map(|p| {
                         let fps = self
@@ -411,9 +417,14 @@ impl EntmootApp {
             } else {
                 info.owner_display_name.clone()
             };
+            let details = if self.show_stream_info {
+                stream_format(info)
+            } else {
+                kind_label(info.kind()).to_string()
+            };
             let mut line = row![
                 text(owner).size(13).color(theme::TEXT_PRIMARY),
-                text(stream_format(info)).size(12).color(theme::TEXT_MUTED),
+                text(details).size(12).color(theme::TEXT_MUTED),
                 Space::new().width(Length::Fill),
             ]
             .spacing(10)
@@ -450,10 +461,7 @@ impl EntmootApp {
 
 /// Short label such as `Screen 1920×1080 60 fps AV1` or `Camera 1280×720 30 fps H.264`.
 fn stream_format(info: &VideoStreamInfo) -> String {
-    let kind = match info.kind() {
-        VideoStreamKind::VideoStreamScreen => "Screen",
-        VideoStreamKind::VideoStreamWebcam => "Camera",
-    };
+    let kind = kind_label(info.kind());
     let codec = match info.codec() {
         VideoCodec::Av1 => "AV1",
         VideoCodec::Hevc => "HEVC",
@@ -464,4 +472,12 @@ fn stream_format(info: &VideoStreamInfo) -> String {
         "{kind} {}×{} {} fps {codec}{chroma}",
         info.width, info.height, info.fps_num
     )
+}
+
+/// `Screen` or `Camera`.
+pub(super) fn kind_label(kind: VideoStreamKind) -> &'static str {
+    match kind {
+        VideoStreamKind::VideoStreamScreen => "Screen",
+        VideoStreamKind::VideoStreamWebcam => "Camera",
+    }
 }
