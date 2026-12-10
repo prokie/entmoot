@@ -307,9 +307,16 @@ async fn handle_incoming_video_gop_stream(
     }
 
     let raw_gop_bytes = Bytes::copy_from_slice(&raw_gop_buf);
-    let _ = sfu
+    // Rejected here means the stream ended meanwhile or a newer GOP already started: stop
+    // reading a GOP no viewer will get.
+    if sfu
         .forward_video_gop_start(&user_id, connection_id, gop_header, raw_gop_bytes)
-        .await;
+        .await
+        .rejected
+    {
+        let _ = recv.stop(1u32.into());
+        return;
+    }
 
     let mut frame_hdr_buf = [0u8; VideoFrameHeader::ENCODED_LEN];
     let mut read_chunk = [0u8; VIDEO_READ_CHUNK_BYTES];

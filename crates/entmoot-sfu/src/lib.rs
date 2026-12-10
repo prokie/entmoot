@@ -26,6 +26,9 @@ const PLI_MIN_INTERVAL: Duration = Duration::from_millis(250);
 /// Sentinel value stored in [`VideoSubscriber::dropped_gop`] when no GOP is currently skipped.
 const NO_DROPPED_GOP: u64 = u64::MAX;
 
+/// Sentinel value stored in [`ActiveVideoStream::latest_gop`] before the first GOP starts.
+const NO_GOP_STARTED: u64 = u64::MAX;
+
 /// How long a participant stays an active speaker after their last voice frame flagged
 /// [`AudioPacketHeader::FLAG_SPEECH`], bridging the short pauses between words.
 const SPEAKER_HOLD: Duration = Duration::from_millis(300);
@@ -103,7 +106,8 @@ pub enum ViewerVideoMessage {
         /// GOP identifier to finish.
         gop_id: u32,
     },
-    /// Stream stopped or viewer unsubscribed; abort/close any open stream for `track_id`.
+    /// Stream stopped, or the viewer unsubscribed or left the voice room; abort/close any open
+    /// stream for `track_id`.
     TrackEnded {
         /// SFU-assigned video track ID.
         track_id: u32,
@@ -177,7 +181,8 @@ pub struct ForwardStats {
     pub delivered: usize,
     /// Number of subscribed peers whose queue or datagram sink dropped the packet or frame.
     pub dropped: usize,
-    /// True if the packet/frame was rejected before fanout (malformed, muted, or spoofed track ID).
+    /// True if the packet/frame was rejected before fanout (malformed, muted, spoofed track ID, or
+    /// part of a GOP older than the stream's newest one).
     pub rejected: bool,
 }
 
@@ -240,12 +245,54 @@ struct VideoSubscriber {
     dropped_gop: AtomicU64,
 }
 
+impl VideoSubscriber {
+    /// Skips the rest of `gop_id` for this viewer. Never moves back to an older GOP, so a late
+    /// frame of an older GOP cannot stop the skipping of a newer one. Returns `true` if `gop_id`
+    /// was not already skipped.
+    fn mark_gop_dropped(&self, gop_id: u32) -> bool {
+        self.dropped_gop
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current == NO_DROPPED_GOP || gop_is_newer(gop_id, current as u32))
+                    .then_some(u64::from(gop_id))
+            })
+            .is_ok()
+    }
+}
+
 struct ActiveVideoStream {
     info: VideoStreamInfo,
     owner_connection_id: u64,
     subscribers: HashMap<String, VideoSubscriber>,
     /// Elapsed ms since [`SfuRegistry::started_at`] when the last PLI was forwarded (`0` = never).
     last_pli_ms: AtomicU64,
+    /// Newest GOP ID the publisher has started (`NO_GOP_STARTED` = none yet). Each GOP arrives on
+    /// its own uni-stream read by its own task, and the publisher sends newer GOPs first, so the
+    /// tail of an older GOP can arrive after a newer one started. Such stale messages are dropped.
+    latest_gop: AtomicU64,
+}
+
+impl ActiveVideoStream {
+    /// Makes `gop_id` the current GOP if it is newer than the current one. Returns `false` for a
+    /// repeated or older GOP.
+    fn try_advance_gop(&self, gop_id: u32) -> bool {
+        self.latest_gop
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current == NO_GOP_STARTED || gop_is_newer(gop_id, current as u32))
+                    .then_some(u64::from(gop_id))
+            })
+            .is_ok()
+    }
+
+    /// Whether `gop_id` is the newest GOP the publisher has started.
+    fn is_current_gop(&self, gop_id: u32) -> bool {
+        self.latest_gop.load(Ordering::Relaxed) == u64::from(gop_id)
+    }
+}
+
+/// Whether GOP `candidate` comes after `current` in wrapping `u32` serial-number order.
+fn gop_is_newer(candidate: u32, current: u32) -> bool {
+    let diff = candidate.wrapping_sub(current);
+    diff != 0 && diff < 0x8000_0000
 }
 
 #[derive(Default)]
@@ -565,6 +612,7 @@ impl SfuRegistry {
                 owner_connection_id: connection_id,
                 subscribers: HashMap::new(),
                 last_pli_ms: AtomicU64::new(0),
+                latest_gop: AtomicU64::new(NO_GOP_STARTED),
             },
         );
         if audio_track_id != 0 {
@@ -741,9 +789,7 @@ impl SfuRegistry {
         }
 
         if let Some(viewer) = room.peers.get(viewer_user_id) {
-            let _ = viewer.video_tx.try_send(ViewerVideoMessage::TrackEnded {
-                track_id: video_track_id,
-            });
+            send_track_ended(&viewer.video_tx, video_track_id);
         }
 
         info!(%viewer_user_id, %channel_id, video_track_id, "peer unsubscribed from video stream");
@@ -846,6 +892,19 @@ impl SfuRegistry {
                 ..ForwardStats::default()
             };
         }
+        if !stream.try_advance_gop(header.gop_id) {
+            debug!(
+                %sender_user_id,
+                track_id = header.track_id,
+                gop_id = header.gop_id,
+                latest_gop = stream.latest_gop.load(Ordering::Relaxed),
+                "dropped GOP that started after a newer one"
+            );
+            return ForwardStats {
+                rejected: true,
+                ..ForwardStats::default()
+            };
+        }
 
         let mut stats = ForwardStats::default();
         let mut trigger_pli = false;
@@ -863,14 +922,12 @@ impl SfuRegistry {
             }) {
                 Ok(()) => stats.delivered += 1,
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    sub.dropped_gop
-                        .store(u64::from(header.gop_id), Ordering::Relaxed);
+                    sub.mark_gop_dropped(header.gop_id);
                     trigger_pli = true;
                     stats.dropped += 1;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    sub.dropped_gop
-                        .store(u64::from(header.gop_id), Ordering::Relaxed);
+                    sub.mark_gop_dropped(header.gop_id);
                     stats.dropped += 1;
                 }
             }
@@ -919,6 +976,12 @@ impl SfuRegistry {
                 ..ForwardStats::default()
             };
         }
+        if !stream.is_current_gop(gop_id) {
+            return ForwardStats {
+                rejected: true,
+                ..ForwardStats::default()
+            };
+        }
 
         let mut stats = ForwardStats::default();
         let mut trigger_pli = false;
@@ -944,14 +1007,13 @@ impl SfuRegistry {
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     // Skip remaining P-frames of this GOP for this lagging viewer and send a
                     // rate-limited PLI so their picture recovers in ~1 RTT rather than 2 s.
-                    let prev = sub.dropped_gop.swap(gop_u64, Ordering::Relaxed);
-                    if prev != gop_u64 {
+                    if sub.mark_gop_dropped(gop_id) {
                         trigger_pli = true;
                     }
                     stats.dropped += 1;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
-                    sub.dropped_gop.store(gop_u64, Ordering::Relaxed);
+                    sub.mark_gop_dropped(gop_id);
                     stats.dropped += 1;
                 }
             }
@@ -990,6 +1052,12 @@ impl SfuRegistry {
         if stream.info.owner_user_id != sender_user_id
             || stream.owner_connection_id != connection_id
         {
+            return ForwardStats {
+                rejected: true,
+                ..ForwardStats::default()
+            };
+        }
+        if !stream.is_current_gop(gop_id) {
             return ForwardStats {
                 rejected: true,
                 ..ForwardStats::default()
@@ -1246,9 +1314,7 @@ fn teardown_video_stream(room: &mut VoiceRoom, channel_id: &str, video_track_id:
         if let Some(peer) = room.peers.get(viewer_id)
             && peer.connection_id == sub.connection_id
         {
-            let _ = peer.video_tx.try_send(ViewerVideoMessage::TrackEnded {
-                track_id: video_track_id,
-            });
+            send_track_ended(&peer.video_tx, video_track_id);
         }
     }
 
@@ -1267,9 +1333,16 @@ fn teardown_video_stream(room: &mut VoiceRoom, channel_id: &str, video_track_id:
 
 fn remove_peer_from_room(rooms: &mut HashMap<String, VoiceRoom>, channel_id: &str, user_id: &str) {
     let remove_room = if let Some(room) = rooms.get_mut(channel_id) {
-        // 1. Unsubscribe leaving peer from all other streams.
-        for stream in room.streams.values_mut() {
-            stream.subscribers.remove(user_id);
+        // 1. Unsubscribe leaving peer from all other streams and close the GOP streams their
+        //    connection's egress still holds open for them.
+        let leaving = room.peers.get(user_id);
+        for (&track_id, stream) in &mut room.streams {
+            if let Some(sub) = stream.subscribers.remove(user_id)
+                && let Some(peer) = leaving
+                && peer.connection_id == sub.connection_id
+            {
+                send_track_ended(&peer.video_tx, track_id);
+            }
         }
 
         // 2. Stop all video streams published by this peer and notify remaining members.
@@ -1343,6 +1416,22 @@ fn broadcast_active_speakers(room: &VoiceRoom, channel_id: &str) {
     };
     for peer in room.peers.values() {
         send_room_event(&peer.events_tx, &peer.user_id, event.clone());
+    }
+}
+
+/// Tells a viewer's egress task to close its open GOP stream for `track_id`.
+///
+/// Track IDs are never reused, so nothing else would ever close that stream. When the queue is
+/// full the message waits for room on a spawned task instead of being dropped; once waiting, it
+/// gets the next free slot before any later `try_send`.
+fn send_track_ended(tx: &mpsc::Sender<ViewerVideoMessage>, track_id: u32) {
+    if let Err(mpsc::error::TrySendError::Full(msg)) =
+        tx.try_send(ViewerVideoMessage::TrackEnded { track_id })
+    {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let _ = tx.send(msg).await;
+        });
     }
 }
 
@@ -2079,6 +2168,206 @@ mod tests {
         assert!(matches!(
             bob_vrx.try_recv().unwrap(),
             ViewerVideoMessage::TrackEnded { track_id } if track_id == stream.video_track_id
+        ));
+    }
+
+    fn screen_params() -> StartVideoStreamParams {
+        StartVideoStreamParams {
+            kind: VideoStreamKind::VideoStreamScreen,
+            codec: VideoCodec::Av1,
+            width: 1920,
+            height: 1080,
+            fps_num: 60,
+            chroma_444: false,
+            with_audio: false,
+        }
+    }
+
+    fn gop_header(track_id: u32, gop_id: u32) -> VideoGopHeader {
+        VideoGopHeader {
+            codec: VideoCodecId::Av1,
+            layer_id: 0,
+            flags: VideoGopHeader::FLAG_SCREEN_SHARE,
+            track_id,
+            gop_id,
+            width: 1920,
+            height: 1080,
+            fps_num: 60,
+        }
+    }
+
+    async fn forward_frame(sfu: &SfuRegistry, track_id: u32, gop_id: u32) -> ForwardStats {
+        let hdr = VideoFrameHeader {
+            frame_idx: 0,
+            flags: 0,
+            pts_us: 0,
+            payload_len: 5,
+        };
+        sfu.forward_video_frame(
+            "alice",
+            1,
+            track_id,
+            gop_id,
+            encode_frame_header(hdr),
+            Bytes::from_static(b"frame"),
+        )
+        .await
+    }
+
+    #[test]
+    fn gop_order_wraps_around() {
+        assert!(gop_is_newer(2, 1));
+        assert!(!gop_is_newer(1, 2));
+        assert!(!gop_is_newer(7, 7));
+        assert!(gop_is_newer(0, u32::MAX));
+        assert!(!gop_is_newer(u32::MAX, 0));
+    }
+
+    #[test]
+    fn dropped_gop_marker_never_moves_back() {
+        let sub = VideoSubscriber {
+            connection_id: 1,
+            include_audio: false,
+            dropped_gop: AtomicU64::new(NO_DROPPED_GOP),
+        };
+        assert!(sub.mark_gop_dropped(2));
+        assert!(!sub.mark_gop_dropped(2));
+        assert!(!sub.mark_gop_dropped(1));
+        assert_eq!(sub.dropped_gop.load(Ordering::Relaxed), 2);
+        assert!(sub.mark_gop_dropped(3));
+    }
+
+    #[tokio::test]
+    async fn late_messages_of_an_older_gop_are_not_forwarded() {
+        let sfu = SfuRegistry::new();
+        let (alice, _alice_ev, _alice_vrx) = join_peer("alice", 1);
+        let (bob, _bob_ev, mut bob_vrx) = join_peer("bob", 2);
+        sfu.join_voice("lounge", alice).await;
+        sfu.join_voice("lounge", bob).await;
+        let track = sfu
+            .start_video_stream("alice", 1, screen_params())
+            .await
+            .unwrap()
+            .video_track_id;
+        sfu.subscribe_video("bob", 2, track, false).await.unwrap();
+
+        // GOP 2 starts before GOP 1, as when GOP 1's header is retransmitted.
+        let gop2 = gop_header(track, 2);
+        let gop1 = gop_header(track, 1);
+        assert_eq!(
+            sfu.forward_video_gop_start("alice", 1, gop2, encode_gop_header(gop2))
+                .await
+                .delivered,
+            1
+        );
+        assert!(
+            sfu.forward_video_gop_start("alice", 1, gop1, encode_gop_header(gop1))
+                .await
+                .rejected
+        );
+        assert!(
+            sfu.forward_video_gop_start("alice", 1, gop2, encode_gop_header(gop2))
+                .await
+                .rejected,
+            "a repeated GOP must not restart the viewer's stream"
+        );
+
+        // The tail of GOP 1 is dropped; GOP 2 keeps flowing.
+        assert!(forward_frame(&sfu, track, 1).await.rejected);
+        assert!(
+            sfu.forward_video_gop_end("alice", 1, track, 1)
+                .await
+                .rejected
+        );
+        assert_eq!(forward_frame(&sfu, track, 2).await.delivered, 1);
+        assert_eq!(
+            sfu.forward_video_gop_end("alice", 1, track, 2)
+                .await
+                .delivered,
+            1
+        );
+
+        assert!(matches!(
+            bob_vrx.try_recv().unwrap(),
+            ViewerVideoMessage::StartGop { header, .. } if header.gop_id == 2
+        ));
+        assert!(matches!(
+            bob_vrx.try_recv().unwrap(),
+            ViewerVideoMessage::Frame { gop_id: 2, .. }
+        ));
+        assert!(matches!(
+            bob_vrx.try_recv().unwrap(),
+            ViewerVideoMessage::EndGop { gop_id: 2, .. }
+        ));
+        assert!(bob_vrx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn leaving_or_switching_voice_ends_the_viewers_watched_tracks() {
+        let sfu = SfuRegistry::new();
+        let (alice, _alice_ev, _alice_vrx) = join_peer("alice", 1);
+        let (bob, _bob_ev, mut bob_vrx) = join_peer("bob", 2);
+        let (carol, _carol_ev, mut carol_vrx) = join_peer("carol", 3);
+        sfu.join_voice("lounge", alice).await;
+        sfu.join_voice("lounge", bob).await;
+        sfu.join_voice("lounge", carol).await;
+        let track = sfu
+            .start_video_stream("alice", 1, screen_params())
+            .await
+            .unwrap()
+            .video_track_id;
+        sfu.subscribe_video("bob", 2, track, false).await.unwrap();
+        sfu.subscribe_video("carol", 3, track, false).await.unwrap();
+
+        sfu.leave_voice("bob", 2).await;
+        assert!(matches!(
+            bob_vrx.try_recv().unwrap(),
+            ViewerVideoMessage::TrackEnded { track_id } if track_id == track
+        ));
+
+        // Carol switches channel: the egress behind her previous room membership is told to
+        // close the track.
+        let (carol_elsewhere, _ev, _vrx) = join_peer("carol", 3);
+        sfu.join_voice("other", carol_elsewhere).await;
+        assert!(matches!(
+            carol_vrx.try_recv().unwrap(),
+            ViewerVideoMessage::TrackEnded { track_id } if track_id == track
+        ));
+    }
+
+    #[tokio::test]
+    async fn track_ended_waits_for_room_in_a_full_viewer_queue() {
+        let sfu = SfuRegistry::new();
+        let (alice, _alice_ev, _alice_vrx) = join_peer("alice", 1);
+        let (mut bob, _bob_ev, _) = join_peer("bob", 2);
+        let (bob_vtx, mut bob_vrx) = mpsc::channel(1);
+        bob.video_tx = bob_vtx;
+        sfu.join_voice("lounge", alice).await;
+        sfu.join_voice("lounge", bob).await;
+        let track = sfu
+            .start_video_stream("alice", 1, screen_params())
+            .await
+            .unwrap()
+            .video_track_id;
+        sfu.subscribe_video("bob", 2, track, false).await.unwrap();
+
+        // StartGop fills Bob's one-slot queue, then the stream stops.
+        let gop = gop_header(track, 1);
+        sfu.forward_video_gop_start("alice", 1, gop, encode_gop_header(gop))
+            .await;
+        sfu.stop_video_stream("alice", 1, track).await.unwrap();
+
+        assert!(matches!(
+            bob_vrx.recv().await.unwrap(),
+            ViewerVideoMessage::StartGop { .. }
+        ));
+        let ended = tokio::time::timeout(Duration::from_secs(1), bob_vrx.recv())
+            .await
+            .expect("TrackEnded must arrive once the queue has room")
+            .unwrap();
+        assert!(matches!(
+            ended,
+            ViewerVideoMessage::TrackEnded { track_id } if track_id == track
         ));
     }
 
