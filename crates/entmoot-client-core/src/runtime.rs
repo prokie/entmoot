@@ -1376,9 +1376,10 @@ impl ActorState {
         let enumerated = tokio::task::spawn_blocking(|| {
             let capture_targets = list_capture_targets().unwrap_or_default();
             let webcam_devices = list_webcam_devices().unwrap_or_default();
-            let app_audio_sources = default_backend()
+            let mut app_audio_sources = default_backend()
                 .list_app_audio_sources()
                 .unwrap_or_default();
+            enrich_app_audio_names(&mut app_audio_sources, &capture_targets);
             (capture_targets, webcam_devices, app_audio_sources)
         })
         .await;
@@ -3456,9 +3457,72 @@ fn invite_address(
     }
 }
 
+/// Replaces generic Windows WASAPI fallback labels (`"Process <pid>"` or `@...` resource paths)
+/// with the matching window title from `capture_targets` when available.
+fn enrich_app_audio_names(sources: &mut [AudioAppSource], capture_targets: &[CaptureTargetInfo]) {
+    for src in sources.iter_mut() {
+        let Some(pid) = src.process_id else {
+            continue;
+        };
+        let is_fallback = src.name.trim().is_empty()
+            || src.name.starts_with('@')
+            || src.name == format!("Process {pid}");
+        if !is_fallback {
+            continue;
+        }
+        if let Some(target) = capture_targets
+            .iter()
+            .find(|t| t.process_id == Some(pid) && !t.name.trim().is_empty())
+        {
+            src.name = target.name.clone();
+        }
+    }
+    let split = sources
+        .first()
+        .is_some_and(|s| s.id == entmoot_audio::SYSTEM_AUDIO_SOURCE_ID)
+        .into();
+    sources[split..].sort_by_key(|a| a.name.to_lowercase());
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{capped_voice_bitrate_kbps, invite_address};
+    use entmoot_audio::{AudioAppSource, SYSTEM_AUDIO_SOURCE_ID};
+    use entmoot_video::{CaptureSourceKind, CaptureTargetInfo};
+
+    use super::{capped_voice_bitrate_kbps, enrich_app_audio_names, invite_address};
+
+    #[test]
+    fn app_audio_fallback_names_use_matching_window_titles() {
+        let targets = vec![CaptureTargetInfo {
+            id: "window:1".into(),
+            name: "Firefox — Entmoot".into(),
+            kind: CaptureSourceKind::Window,
+            width: 1920,
+            height: 1080,
+            process_id: Some(4242),
+        }];
+        let mut sources = vec![
+            AudioAppSource {
+                id: SYSTEM_AUDIO_SOURCE_ID.into(),
+                name: "System Audio (excluding Entmoot)".into(),
+                process_id: None,
+            },
+            AudioAppSource {
+                id: "pid:9000".into(),
+                name: "Spotify".into(),
+                process_id: Some(9000),
+            },
+            AudioAppSource {
+                id: "pid:4242".into(),
+                name: "Process 4242".into(),
+                process_id: Some(4242),
+            },
+        ];
+        enrich_app_audio_names(&mut sources, &targets);
+        assert_eq!(sources[0].id, SYSTEM_AUDIO_SOURCE_ID);
+        assert_eq!(sources[1].name, "Firefox — Entmoot");
+        assert_eq!(sources[2].name, "Spotify");
+    }
 
     #[test]
     fn voice_bitrate_is_lowered_to_the_channel_cap() {

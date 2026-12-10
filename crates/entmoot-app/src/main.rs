@@ -15,6 +15,7 @@ mod channel_dialog;
 mod chat;
 mod icon;
 mod logging;
+mod share_dialog;
 mod stats;
 mod theme;
 mod video_stage;
@@ -34,11 +35,12 @@ use chat::{
     ReplyTarget,
 };
 use entmoot_audio::{
-    AudioDeviceInfo, MicTestSnapshot, NoiseSuppressionMode, SoundEffect, VoiceDspConfig,
+    AudioAppSource, AudioDeviceInfo, MicTestSnapshot, NoiseSuppressionMode, SoundEffect,
+    VoiceDspConfig,
 };
 use entmoot_client_core::{
-    ClientCommand, ClientProfileStore, ClientUpdate, PttKey, PttStatus, SavedInputMode,
-    SavedServer, ScreenShareConfig, StreamQuality, UpdateStatus, UploadId, VideoFrameSlot,
+    CaptureTargetInfo, ClientCommand, ClientProfileStore, ClientUpdate, PttKey, PttStatus,
+    SavedInputMode, SavedServer, StreamQuality, UpdateStatus, UploadId, VideoFrameSlot,
     VideoTelemetrySnapshot, VoiceTelemetrySnapshot, WebcamDeviceInfo, WebcamShareConfig,
     run_client_actor,
 };
@@ -52,6 +54,7 @@ use iced::futures::{SinkExt, Stream};
 use iced::keyboard::{self, Key, Location};
 use iced::widget::{Id, markdown, operation};
 use iced::{Size, Subscription, Task, Theme, clipboard, event, window};
+use share_dialog::{ShareDialog, ShareDialogMsg};
 use stats::{Counter, RateMeter};
 use tokio::sync::mpsc;
 use video_stage::{VideoLayout, VideoStageState};
@@ -255,11 +258,13 @@ enum Message {
         volume: f32,
     },
     ToggleTrackMute(u32),
-    /// Starts a screen share. `new_source` shows the OS source picker even when the last shared
-    /// source is remembered.
-    StartScreenShare {
+    /// Opens the Share Screen picker dialog. `new_source` forces picking a fresh source on Linux
+    /// even when the last shared source is remembered.
+    OpenShareDialog {
         new_source: bool,
     },
+    /// Input to the open Share Screen picker dialog.
+    ShareDialog(ShareDialogMsg),
     StopScreenShare,
     StartWebcam,
     StopWebcam,
@@ -347,6 +352,8 @@ struct ConnectedServerState {
     latest_invite: Option<String>,
     /// Channel create / settings dialog, while open.
     channel_dialog: Option<ChannelDialog>,
+    /// Share Screen source & audio picker dialog, while open.
+    share_dialog: Option<ShareDialog>,
     /// Whether the dialog confirming that we leave this server is open.
     confirm_leave: bool,
     /// Files uploading for each channel's next message.
@@ -458,6 +465,7 @@ impl ConnectedServerState {
         self.watched_streams.clear();
         self.screen_share = LocalVideoState::Idle;
         self.webcam = LocalVideoState::Idle;
+        self.share_dialog = None;
     }
 
     /// Drops what ended with the connection: the call's participants and streams (the channel
@@ -471,6 +479,7 @@ impl ConnectedServerState {
         self.uploads = PendingUploads::default();
         self.saves.clear();
         self.channel_dialog = None;
+        self.share_dialog = None;
         self.confirm_leave = false;
     }
 
@@ -483,6 +492,7 @@ impl ConnectedServerState {
         self.saves.clear();
         self.image_viewer = None;
         self.channel_dialog = None;
+        self.share_dialog = None;
         self.confirm_leave = false;
         self.files_hovering = false;
     }
@@ -528,6 +538,8 @@ struct EntmootApp {
     dsp_config: VoiceDspConfig,
     audio_devices: Vec<AudioDeviceInfo>,
     webcam_devices: Vec<WebcamDeviceInfo>,
+    capture_targets: Vec<CaptureTargetInfo>,
+    app_audio_sources: Vec<AudioAppSource>,
     capture_device_id: Option<String>,
     playback_device_id: Option<String>,
     webcam_device_id: Option<String>,
@@ -607,6 +619,8 @@ impl EntmootApp {
                 dsp_config: VoiceDspConfig::default(),
                 audio_devices: Vec::new(),
                 webcam_devices: Vec::new(),
+                capture_targets: Vec::new(),
+                app_audio_sources: Vec::new(),
                 capture_device_id: None,
                 playback_device_id: None,
                 webcam_device_id: None,
@@ -686,10 +700,9 @@ impl EntmootApp {
             window::close_events().map(Message::WindowClosed),
         ];
         // Push-to-Talk and Esc (to leave a fullscreen stream or close a dialog) need key events.
-        let dialog_open = self
-            .connected
-            .as_ref()
-            .is_some_and(|c| c.channel_dialog.is_some() || c.confirm_leave);
+        let dialog_open = self.connected.as_ref().is_some_and(|c| {
+            c.channel_dialog.is_some() || c.share_dialog.is_some() || c.confirm_leave
+        });
         if self.input_mode == SavedInputMode::PushToTalk || self.fullscreen.is_some() || dialog_open
         {
             subs.push(keyboard::listen().map(Message::KeyboardEvent));
@@ -922,6 +935,7 @@ impl EntmootApp {
                 ) && (self.confirm_remove_saved.take().is_some()
                     || self.connected.as_mut().is_some_and(|conn| {
                         conn.channel_dialog.take().is_some()
+                            || conn.share_dialog.take().is_some()
                             || std::mem::take(&mut conn.confirm_leave)
                     }))
                 {
@@ -1407,22 +1421,87 @@ impl EntmootApp {
             Message::LeaveVoicePressed => {
                 self.send_cmd(ClientCommand::LeaveVoice);
             }
-            Message::StartScreenShare { new_source } => {
-                let start = self.voice_server_mut().is_some_and(|conn| {
-                    let idle = conn.active_voice_channel.is_some()
+            Message::OpenShareDialog { new_source } => {
+                let opened = self.connected.as_mut().is_some_and(|conn| {
+                    let can_open = conn.active_voice_channel.is_some()
                         && matches!(conn.screen_share, LocalVideoState::Idle);
-                    if idle {
-                        conn.screen_share = LocalVideoState::Starting;
+                    if can_open {
+                        conn.share_dialog = Some(ShareDialog::open(
+                            &self.capture_targets,
+                            &self.app_audio_sources,
+                            new_source,
+                        ));
                     }
-                    idle
+                    can_open
                 });
-                if start {
-                    self.send_cmd(ClientCommand::StartScreenShare(ScreenShareConfig {
-                        choose_new_source: new_source,
-                        ..ScreenShareConfig::with_quality(self.screen_quality)
-                    }));
+                if opened {
+                    self.send_cmd(ClientCommand::RefreshVideoSources);
                 }
             }
+            Message::ShareDialog(msg) => match msg {
+                ShareDialogMsg::Refresh => {
+                    self.send_cmd(ClientCommand::RefreshVideoSources);
+                }
+                ShareDialogMsg::Close => {
+                    if let Some(conn) = self.connected.as_mut() {
+                        conn.share_dialog = None;
+                    }
+                }
+                ShareDialogMsg::Tab(tab) => {
+                    if let Some(conn) = self.connected.as_mut()
+                        && let Some(dialog) = conn.share_dialog.as_mut()
+                    {
+                        dialog.set_tab(tab, &self.capture_targets, &self.app_audio_sources);
+                    }
+                }
+                ShareDialogMsg::SelectTarget(id) => {
+                    if let Some(conn) = self.connected.as_mut()
+                        && let Some(dialog) = conn.share_dialog.as_mut()
+                    {
+                        dialog.select_target(id, &self.capture_targets, &self.app_audio_sources);
+                    }
+                }
+                ShareDialogMsg::SelectAudio(opt) => {
+                    if let Some(conn) = self.connected.as_mut()
+                        && let Some(dialog) = conn.share_dialog.as_mut()
+                    {
+                        dialog.select_audio(opt.id);
+                    }
+                }
+                ShareDialogMsg::ToggleCursor => {
+                    if let Some(conn) = self.connected.as_mut()
+                        && let Some(dialog) = conn.share_dialog.as_mut()
+                    {
+                        dialog.include_cursor = !dialog.include_cursor;
+                    }
+                }
+                ShareDialogMsg::ToggleChooseNewSource => {
+                    if let Some(conn) = self.connected.as_mut()
+                        && let Some(dialog) = conn.share_dialog.as_mut()
+                    {
+                        dialog.choose_new_source = !dialog.choose_new_source;
+                    }
+                }
+                ShareDialogMsg::Start => {
+                    let config = self.connected.as_mut().and_then(|conn| {
+                        let ready = conn.active_voice_channel.is_some()
+                            && matches!(conn.screen_share, LocalVideoState::Idle)
+                            && conn
+                                .share_dialog
+                                .as_ref()
+                                .is_some_and(|d| d.can_start(&self.capture_targets));
+                        if !ready {
+                            return None;
+                        }
+                        let dialog = conn.share_dialog.take()?;
+                        conn.screen_share = LocalVideoState::Starting;
+                        Some(dialog.build_config(self.screen_quality))
+                    });
+                    if let Some(cfg) = config {
+                        self.send_cmd(ClientCommand::StartScreenShare(cfg));
+                    }
+                }
+            },
             Message::StopScreenShare => {
                 self.send_cmd(ClientCommand::StopScreenShare);
             }
@@ -1935,6 +2014,7 @@ impl EntmootApp {
                     webcam: LocalVideoState::Idle,
                     latest_invite: None,
                     channel_dialog: None,
+                    share_dialog: None,
                     confirm_leave: false,
                     uploads: PendingUploads::default(),
                     images: ImageCache::default(),
@@ -2206,8 +2286,20 @@ impl EntmootApp {
                 }
                 self.video_telemetry = snap;
             }
-            ClientUpdate::VideoSourcesUpdated { webcam_devices, .. } => {
+            ClientUpdate::VideoSourcesUpdated {
+                capture_targets,
+                webcam_devices,
+                app_audio_sources,
+                ..
+            } => {
+                self.capture_targets = capture_targets;
                 self.webcam_devices = webcam_devices;
+                self.app_audio_sources = app_audio_sources;
+                if let Some(conn) = self.connected.as_mut()
+                    && let Some(dialog) = conn.share_dialog.as_mut()
+                {
+                    dialog.sync_sources(&self.capture_targets, &self.app_audio_sources);
+                }
             }
             ClientUpdate::ScreenShareStarted {
                 info,

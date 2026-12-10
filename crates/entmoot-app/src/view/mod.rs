@@ -5,6 +5,7 @@ mod channel_dialog;
 mod chat;
 mod image_viewer;
 mod settings;
+mod share_dialog;
 mod update;
 mod video;
 mod voice;
@@ -19,6 +20,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Length, window};
 
 use crate::channel_dialog::ChannelDialogMsg;
+use crate::share_dialog::ShareDialogMsg;
 use crate::{ActiveStage, ConnectedServerState, EntmootApp, Message, theme};
 
 /// Shows `dialog` centered over `base`, which is dimmed and sends `on_close` when clicked.
@@ -64,6 +66,11 @@ impl EntmootApp {
                 shell,
                 self.view_channel_dialog(conn, dialog),
                 Message::ChannelDialog(ChannelDialogMsg::Close),
+            ),
+            Some(conn) if let Some(dialog) = &conn.share_dialog => modal(
+                shell,
+                self.view_share_dialog(dialog),
+                Message::ShareDialog(ShareDialogMsg::Close),
             ),
             Some(conn) if conn.confirm_leave => modal(
                 shell,

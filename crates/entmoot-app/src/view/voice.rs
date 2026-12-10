@@ -216,7 +216,7 @@ impl EntmootApp {
             LocalVideoState::Idle => button(text("Share Screen").size(12))
                 .padding([4, 10])
                 .style(theme::toggle_button(false, false))
-                .on_press(Message::StartScreenShare { new_source: false }),
+                .on_press(Message::OpenShareDialog { new_source: false }),
             LocalVideoState::Starting => button(text("Starting…").size(12))
                 .padding([4, 10])
                 .style(theme::toggle_button(false, false)),
@@ -233,7 +233,7 @@ impl EntmootApp {
             button(text("Change Source").size(12))
                 .padding([4, 10])
                 .style(theme::toggle_button(false, false))
-                .on_press(Message::StartScreenShare { new_source: true })
+                .on_press(Message::OpenShareDialog { new_source: true })
         });
 
         let mut col = Column::new().spacing(8).push(
@@ -335,11 +335,14 @@ impl EntmootApp {
             } else {
                 info.owner_display_name.clone()
             };
-            let details = if self.show_stream_info {
+            let mut details = if self.show_stream_info {
                 stream_format(info)
             } else {
                 kind_label(info.kind()).to_string()
             };
+            if info.audio_track_id > 0 {
+                details.push_str("  •  Audio");
+            }
             let mut line = row![
                 text(owner).size(13).color(theme::TEXT_PRIMARY),
                 text(details).size(12).color(theme::TEXT_MUTED),

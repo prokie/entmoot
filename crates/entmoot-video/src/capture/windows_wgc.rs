@@ -87,9 +87,17 @@ pub fn list_capture_targets() -> Result<Vec<CaptureTargetInfo>, CaptureError> {
                 .position(|&c| c == 0)
                 .unwrap_or(info.szDevice.len());
             let dev_name = String::from_utf16_lossy(&info.szDevice[..name_len]);
+            let friendly = if let Some(num) = dev_name.strip_prefix(r"\\.\DISPLAY") {
+                format!("Display {num}")
+            } else {
+                format!(
+                    "Display {}",
+                    dev_name.strip_prefix(r"\\.\").unwrap_or(&dev_name)
+                )
+            };
             list.push(CaptureTargetInfo {
                 id: format!("monitor:{}", hmon.0 as usize),
-                name: format!("Display {dev_name} ({width}x{height})"),
+                name: format!("{friendly} ({width}×{height})"),
                 kind: CaptureSourceKind::Monitor,
                 width,
                 height,
