@@ -16,9 +16,9 @@ pub const MAX_OPUS_PACKET_BYTES: usize = 1_276;
 /// Supported low-latency Opus frame durations at 48 kHz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameDurationMode {
-    /// 10 ms frame (480 samples per channel) — ultra-low-latency mode.
+    /// 10 ms frame (480 samples per channel) — default low-latency voice & screen audio mode.
     Ms10,
-    /// 20 ms frame (960 samples per channel) — default voice & screen audio mode.
+    /// 20 ms frame (960 samples per channel) — lower packet-rate mode.
     Ms20,
 }
 
@@ -510,36 +510,42 @@ mod tests {
 
     #[test]
     fn mono_and_stereo_opus_roundtrip_to_stereo_pcm() {
-        for profile in [
-            AudioProfile::DEFAULT_VOICE_MONO,
-            AudioProfile::DEFAULT_VOICE_STEREO,
-            AudioProfile::DEFAULT_SCREEN_AUDIO,
-        ] {
-            let mut enc = OpusVoiceEncoder::new(7, profile, FrameDurationMode::Ms20).unwrap();
-            let mut dec = OpusVoiceDecoder::new(FrameDurationMode::Ms20).unwrap();
-            let mut packet = [0u8; MAX_OPUS_PACKET_BYTES];
-            let mut decoded = vec![0.0f32; dec.expected_stereo_pcm_len()];
+        for frame_mode in [FrameDurationMode::Ms10, FrameDurationMode::Ms20] {
+            let samples = frame_mode.samples_per_channel();
+            for profile in [
+                AudioProfile::DEFAULT_VOICE_MONO,
+                AudioProfile::DEFAULT_VOICE_STEREO,
+                AudioProfile::DEFAULT_SCREEN_AUDIO,
+            ] {
+                let mut enc = OpusVoiceEncoder::new(7, profile, frame_mode).unwrap();
+                let mut dec = OpusVoiceDecoder::new(frame_mode).unwrap();
+                let mut packet = [0u8; MAX_OPUS_PACKET_BYTES];
+                let mut decoded = vec![0.0f32; dec.expected_stereo_pcm_len()];
 
-            let mut last_rms = 0.0;
-            for frame in 0..5 {
-                let pcm = sine_wave(440.0, 960, profile.channels(), frame * 960);
-                let info = enc.encode_frame(&pcm, &mut packet).unwrap();
-                assert_eq!(info.header.track_id, 7);
-                assert_eq!(info.header.seq, frame as u32);
-                assert_eq!(info.header.timestamp_us, frame as u64 * 20_000);
-                assert!(info.payload_len > 2);
+                let mut last_rms = 0.0;
+                for frame in 0..5 {
+                    let pcm = sine_wave(440.0, samples, profile.channels(), frame * samples);
+                    let info = enc.encode_frame(&pcm, &mut packet).unwrap();
+                    assert_eq!(info.header.track_id, 7);
+                    assert_eq!(info.header.seq, frame as u32);
+                    assert_eq!(
+                        info.header.timestamp_us,
+                        frame as u64 * frame_mode.duration_us()
+                    );
+                    assert!(info.payload_len > 2);
 
-                let decoded_samples = dec
-                    .decode(&packet[..info.payload_len], &mut decoded)
-                    .unwrap();
-                assert_eq!(decoded_samples, 960);
-                last_rms = rms(&decoded);
+                    let decoded_samples = dec
+                        .decode(&packet[..info.payload_len], &mut decoded)
+                        .unwrap();
+                    assert_eq!(decoded_samples, samples);
+                    last_rms = rms(&decoded);
+                }
+
+                assert!(
+                    last_rms > 0.2,
+                    "decoded 440 Hz tone for {profile:?} ({frame_mode:?}) should retain strong RMS energy (got {last_rms})"
+                );
             }
-
-            assert!(
-                last_rms > 0.2,
-                "decoded 440 Hz tone for {profile:?} should retain strong RMS energy (got {last_rms})"
-            );
         }
     }
 

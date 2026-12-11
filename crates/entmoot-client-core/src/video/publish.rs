@@ -203,7 +203,7 @@ impl VideoPublishEngine {
                 AudioProfile::ScreenAudio {
                     bitrate_kbps: attached.bitrate_kbps,
                 },
-                FrameDurationMode::Ms20,
+                FrameDurationMode::Ms10,
             )?;
             let audio_shared = Arc::clone(&shared);
             let handle = thread::Builder::new()

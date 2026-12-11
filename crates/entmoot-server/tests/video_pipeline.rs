@@ -135,7 +135,7 @@ async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audi
         Box::new(NoopCaptureStop),
     );
 
-    let (mut audio_prod, audio_cons) = rtrb::RingBuffer::<f32>::new(960 * 2 * 16);
+    let (mut audio_prod, audio_cons) = rtrb::RingBuffer::<f32>::new(480 * 2 * 32);
     let audio_capture = CaptureStream::new(
         audio_cons,
         2,
@@ -222,7 +222,7 @@ async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audi
     let mut sample_idx = 0usize;
     for frame_num in 2..8u32 {
         capture_slot.push(synthetic_bgra_frame(width, height, frame_num));
-        // Push one 20 ms stereo PCM frame (960 frames * 2 channels) of 440 Hz sine wave.
+        // Push two 10 ms stereo PCM frames (960 frames * 2 channels) of 440 Hz sine wave.
         if let Ok(mut chunk) = audio_prod.write_chunk_uninit(960 * 2) {
             let (first, second) = chunk.as_mut_slices();
             for slot in first.iter_mut().chain(second.iter_mut()) {
@@ -249,7 +249,7 @@ async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audi
 
     // 4. Verify Bob receives and mixes non-silent FLAG_SCREEN_AUDIO Opus datagrams despite Alice's mic mute.
     let bob_dgram = bob.datagram_transport();
-    let mut mixer = AudioMixer::new(FrameDurationMode::Ms20, JitterBufferConfig::default());
+    let mut mixer = AudioMixer::new(FrameDurationMode::Ms10, JitterBufferConfig::default());
     let mut screen_audio_packets = 0u32;
     let audio_deadline = Instant::now() + Duration::from_secs(2);
     while screen_audio_packets < 3 && Instant::now() < audio_deadline {

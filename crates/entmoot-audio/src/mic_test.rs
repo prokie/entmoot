@@ -104,7 +104,7 @@ impl LocalMicTest {
         dsp_config: VoiceDspConfig,
         input_mode: InputMode,
     ) -> Result<Self, MicTestError> {
-        let frame_mode = FrameDurationMode::Ms20;
+        let frame_mode = FrameDurationMode::Ms10;
 
         let mut cap_cfg = StreamConfig::new("Entmoot Mic Test Capture", profile.channels() as u16);
         cap_cfg.device_id = capture_device_id;

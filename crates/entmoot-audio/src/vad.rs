@@ -12,7 +12,7 @@ pub enum InputMode {
         open_threshold_dbfs: f32,
         /// Lower RMS threshold in dBFS below which the hold timer begins (e.g. `-46.0`).
         close_threshold_dbfs: f32,
-        /// Number of consecutive quiet frames to keep transmitting before closing (e.g. 12 = 240 ms).
+        /// Number of consecutive quiet frames to keep transmitting before closing (e.g. 24 = 240 ms at 10 ms frames).
         hold_frames: u16,
     },
     /// Transmit only while the user's Push-to-Talk key is held (plus a short release tail).
@@ -29,7 +29,7 @@ impl Default for InputMode {
         Self::VoiceActivity {
             open_threshold_dbfs: -40.0,
             close_threshold_dbfs: -46.0,
-            hold_frames: 12,
+            hold_frames: 24,
         }
     }
 }

@@ -20,8 +20,22 @@ const LIMITER_CEILING: f32 = 0.985;
 /// Voice RMS threshold above which a participant is marked as actively speaking. Senders use
 /// the same threshold to flag speech frames for the SFU's active-speaker events.
 pub const SPEAKING_RMS_THRESHOLD: f32 = 0.015;
-/// Number of consecutive quiet frames to hold the speaking indicator before clearing it.
-const SPEAKING_HOLD_FRAMES: u8 = 10;
+/// Duration to hold the speaking indicator after the last voiced frame (`200 ms`).
+const SPEAKING_HOLD_MS: u64 = 200;
+
+const fn speaking_hold_frames(frame_mode: FrameDurationMode) -> u8 {
+    let frame_ms = frame_mode.duration_us() / 1_000;
+    (SPEAKING_HOLD_MS / frame_ms) as u8
+}
+
+/// Per-frame attack/release smoothing coefficients for stream ducking, scaled to `frame_mode`
+/// so the wall-clock envelope matches across 10 ms and 20 ms frames.
+const fn ducking_coeffs(frame_mode: FrameDurationMode) -> (f32, f32) {
+    match frame_mode {
+        FrameDurationMode::Ms10 => (0.26, 0.04),
+        FrameDurationMode::Ms20 => (0.45, 0.08),
+    }
+}
 
 /// Soft-clipping master limiter that stays bit-transparent below `-1 dBFS` and smoothly
 /// compresses overload peaks via a `tanh` knee so multiple loud speakers never hard-clip.
@@ -258,7 +272,7 @@ impl AudioMixer {
             track.activity.rms_level = rms;
             if rms >= SPEAKING_RMS_THRESHOLD {
                 track.activity.speaking = true;
-                track.hold_countdown = SPEAKING_HOLD_FRAMES;
+                track.hold_countdown = speaking_hold_frames(self.frame_mode);
             } else if track.hold_countdown > 0 {
                 track.hold_countdown -= 1;
             } else {
@@ -290,10 +304,11 @@ impl AudioMixer {
         } else {
             1.0
         };
+        let (attack_coeff, release_coeff) = ducking_coeffs(self.frame_mode);
         let coeff = if target_duck < self.current_ducking_gain {
-            0.45
+            attack_coeff
         } else {
-            0.08
+            release_coeff
         };
         self.current_ducking_gain += (target_duck - self.current_ducking_gain) * coeff;
 

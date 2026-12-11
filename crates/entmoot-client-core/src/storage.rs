@@ -156,11 +156,11 @@ impl ClientConfig {
                 InputMode::VoiceActivity {
                     open_threshold_dbfs: open,
                     close_threshold_dbfs: open - 6.0,
-                    hold_frames: 12,
+                    hold_frames: 24,
                 }
             }
             SavedInputMode::PushToTalk => InputMode::PushToTalk {
-                release_tail_frames: 2,
+                release_tail_frames: 4,
             },
             SavedInputMode::OpenMic => InputMode::OpenMic,
         }

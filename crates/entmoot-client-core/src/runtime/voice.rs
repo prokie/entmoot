@@ -139,7 +139,7 @@ impl ActorState {
     fn build_voice_config(&self, bitrate_kbps: u32) -> VoiceEngineConfig {
         VoiceEngineConfig {
             profile: self.voice_profile(bitrate_kbps),
-            frame_mode: FrameDurationMode::Ms20,
+            frame_mode: FrameDurationMode::Ms10,
             input_mode: self.config.effective_input_mode(),
             dsp: self.config.dsp,
             capture_device_id: self.config.capture_device_id.clone(),

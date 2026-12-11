@@ -9,15 +9,15 @@ use entmoot_proto::media::AudioPacketHeader;
 /// Configuration knobs for [`JitterBuffer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JitterBufferConfig {
-    /// Minimum playout depth in frames (1 frame = 20 ms at default frame size).
+    /// Minimum playout depth in frames (1 frame = 10 ms at default frame size).
     pub min_depth_frames: usize,
-    /// Initial playout depth before starting playback (default 2 frames = 40 ms).
+    /// Initial playout depth before starting playback (default 2 frames = 20 ms).
     pub initial_depth_frames: usize,
-    /// Maximum adaptive depth under heavy jitter (default 8 frames = 160 ms).
+    /// Maximum adaptive depth under heavy jitter (default 16 frames = 160 ms).
     pub max_depth_frames: usize,
-    /// Maximum consecutive PLC frames before returning to idle buffering (default 5 = 100 ms).
+    /// Maximum consecutive PLC frames before returning to idle buffering (default 10 = 100 ms).
     pub max_consecutive_plc: usize,
-    /// Number of consecutive clean playout frames before shrinking target depth by 1.
+    /// Number of consecutive clean playout frames before shrinking target depth by 1 (default 200 = 2 s).
     pub shrink_after_clean_frames: u32,
 }
 
@@ -26,9 +26,9 @@ impl Default for JitterBufferConfig {
         Self {
             min_depth_frames: 1,
             initial_depth_frames: 2,
-            max_depth_frames: 8,
-            max_consecutive_plc: 5,
-            shrink_after_clean_frames: 100,
+            max_depth_frames: 16,
+            max_consecutive_plc: 10,
+            shrink_after_clean_frames: 200,
         }
     }
 }

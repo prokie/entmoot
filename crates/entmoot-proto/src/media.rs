@@ -1,7 +1,7 @@
 use bytes::{Buf, BufMut};
 use thiserror::Error;
 
-pub const MEDIA_HEADER_VERSION: u8 = 1;
+pub const MEDIA_HEADER_VERSION: u8 = 2;
 pub const MAX_VIDEO_FRAME_BYTES: u32 = 16 * 1024 * 1024; // 16 MiB sanity limit
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -363,10 +363,19 @@ mod tests {
     fn decode_rejects_unsupported_version() {
         let mut buf = BytesMut::new();
         audio_header().encode(&mut buf);
-        buf[0] = (2 << 4) | (buf[0] & 0x0F);
+        buf[0] = (1 << 4) | (buf[0] & 0x0F);
         assert_eq!(
             AudioPacketHeader::decode(&mut buf),
-            Err(MediaHeaderError::UnsupportedVersion(2))
+            Err(MediaHeaderError::UnsupportedVersion(1))
+        );
+
+        let mut buf = BytesMut::new();
+        audio_header().encode(&mut buf);
+        let future_ver = MEDIA_HEADER_VERSION + 1;
+        buf[0] = (future_ver << 4) | (buf[0] & 0x0F);
+        assert_eq!(
+            AudioPacketHeader::decode(&mut buf),
+            Err(MediaHeaderError::UnsupportedVersion(future_ver))
         );
 
         let mut buf = BytesMut::new();

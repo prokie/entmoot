@@ -42,7 +42,7 @@ pub enum VoiceEngineError {
 pub struct VoiceEngineConfig {
     /// Opus encoding profile (default: 192 kbps fullband 48 kHz stereo).
     pub profile: AudioProfile,
-    /// Opus frame duration (default: 20 ms).
+    /// Opus frame duration (default: 10 ms).
     pub frame_mode: FrameDurationMode,
     /// Sender transmission gating mode (VAD hysteresis, Push-to-Talk, or Open Mic).
     pub input_mode: InputMode,
@@ -64,7 +64,7 @@ impl Default for VoiceEngineConfig {
     fn default() -> Self {
         Self {
             profile: AudioProfile::DEFAULT_VOICE_STEREO,
-            frame_mode: FrameDurationMode::Ms20,
+            frame_mode: FrameDurationMode::Ms10,
             input_mode: InputMode::default(),
             dsp: VoiceDspConfig::default(),
             jitter_config: JitterBufferConfig::default(),

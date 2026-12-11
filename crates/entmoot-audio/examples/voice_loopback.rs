@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let profile = AudioProfile::DEFAULT_VOICE_STEREO;
-    let frame_mode = FrameDurationMode::Ms20;
+    let frame_mode = FrameDurationMode::Ms10;
     let backend = default_backend();
 
     let mut capture = backend.open_capture(StreamConfig::new(

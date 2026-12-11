@@ -168,13 +168,14 @@ async fn two_clients_stream_real_48khz_stereo_opus_over_quic() {
         .await
         .unwrap();
 
-    let stereo_frame_len = FrameDurationMode::Ms20.samples_per_channel() * 2;
+    let samples_per_ch = FrameDurationMode::Ms10.samples_per_channel();
+    let stereo_frame_len = samples_per_ch * 2;
     let mut alice_io = MockAudioEndpoints::new(stereo_frame_len * 32);
     let mut bob_io = MockAudioEndpoints::new(stereo_frame_len * 32);
 
     let voice_cfg = VoiceEngineConfig {
         profile: AudioProfile::DEFAULT_VOICE_STEREO,
-        frame_mode: FrameDurationMode::Ms20,
+        frame_mode: FrameDurationMode::Ms10,
         input_mode: InputMode::default(),
         dsp: VoiceDspConfig::BYPASS,
         jitter_config: JitterBufferConfig {
@@ -206,9 +207,9 @@ async fn two_clients_stream_real_48khz_stereo_opus_over_quic() {
     let alice_ctl = alice_engine.control();
     let bob_ctl = bob_engine.control();
 
-    // 1. Feed 10 frames (200 ms) of 440 Hz stereo audio into Alice's mic.
+    // 1. Feed 10 frames (100 ms) of 440 Hz stereo audio into Alice's mic.
     for f in 0..10 {
-        let pcm = stereo_sine_frame(440.0, f, 960);
+        let pcm = stereo_sine_frame(440.0, f, samples_per_ch);
         push_all(&mut alice_io.mic_tx, &pcm);
     }
 
@@ -254,7 +255,7 @@ async fn two_clients_stream_real_48khz_stereo_opus_over_quic() {
     bob_ctl.set_track_muted(alice_join.assigned_voice_track_id, true);
     let rx_before_mute = bob_ctl.telemetry_snapshot().packets_received;
     for f in 10..16 {
-        let pcm = stereo_sine_frame(440.0, f, 960);
+        let pcm = stereo_sine_frame(440.0, f, samples_per_ch);
         push_all(&mut alice_io.mic_tx, &pcm);
     }
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -284,7 +285,7 @@ async fn two_clients_stream_real_48khz_stereo_opus_over_quic() {
     tokio::time::sleep(Duration::from_millis(15)).await;
     let sent_before_self_mute = alice_ctl.telemetry_snapshot().packets_sent;
     for f in 16..20 {
-        let pcm = stereo_sine_frame(440.0, f, 960);
+        let pcm = stereo_sine_frame(440.0, f, samples_per_ch);
         push_all(&mut alice_io.mic_tx, &pcm);
     }
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -440,7 +441,7 @@ async fn high_bitrate_510kbps_fits_quic_mtu_and_ptt_pauses_avoid_plc() {
     server.shutdown().await;
 }
 
-/// Feeds `frames` 20 ms frames of a 440 Hz tone into `mic` and waits until `listener` received
+/// Feeds `frames` 10 ms frames of a 440 Hz tone into `mic` and waits until `listener` received
 /// at least `frames - 2` more packets.
 async fn send_tone(
     mic: &mut rtrb::Producer<f32>,
@@ -448,9 +449,10 @@ async fn send_tone(
     frames: usize,
     listener: &entmoot_client_core::VoiceControlHandle,
 ) {
+    let samples_per_ch = FrameDurationMode::Ms10.samples_per_channel();
     let received_before = listener.telemetry_snapshot().packets_received;
     for f in first_frame..first_frame + frames {
-        push_all(mic, &stereo_sine_frame(440.0, f, 960));
+        push_all(mic, &stereo_sine_frame(440.0, f, samples_per_ch));
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     while listener.telemetry_snapshot().packets_received < received_before + frames as u64 - 2 {
@@ -478,7 +480,7 @@ async fn unplugged_microphone_and_speakers_are_reopened_mid_call() {
         .await
         .unwrap();
 
-    let stereo_frame_len = FrameDurationMode::Ms20.samples_per_channel() * 2;
+    let stereo_frame_len = FrameDurationMode::Ms10.samples_per_channel() * 2;
     let mut alice_io = MockAudioEndpoints::new(stereo_frame_len * 32);
     let mut bob_io = MockAudioEndpoints::new(stereo_frame_len * 32);
     let voice_cfg = VoiceEngineConfig {
