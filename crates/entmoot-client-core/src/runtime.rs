@@ -442,6 +442,13 @@ pub enum ClientUpdate {
     ActiveSpeakersUpdated(Vec<String>),
     /// Active video streams in the joined voice room changed (started or stopped).
     VideoStreamsUpdated(Vec<VideoStreamInfo>),
+    /// Who is watching one of our own streams: sent empty when it starts, then on every change.
+    StreamViewersUpdated {
+        /// Our stream's video track ID.
+        track_id: u32,
+        /// Sorted user IDs of the viewers.
+        user_ids: Vec<String>,
+    },
     /// Left the active voice channel.
     VoiceLeft,
     /// Periodic 20 Hz speaking-level and jitter telemetry while in voice.
@@ -3661,6 +3668,14 @@ impl ActorState {
                 if let Some(publisher) = voice.own_publisher(track_id) {
                     publisher.control().request_keyframe();
                 }
+            }
+            Some(voice_room_event::Event::StreamViewers(viewers)) => {
+                self.update_tx
+                    .emit(ClientUpdate::StreamViewersUpdated {
+                        track_id: viewers.video_track_id,
+                        user_ids: viewers.user_ids,
+                    })
+                    .await;
             }
             None => {}
         }

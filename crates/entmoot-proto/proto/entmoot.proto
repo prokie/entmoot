@@ -330,6 +330,14 @@ message ActiveSpeakers {
   repeated string user_ids = 1;
 }
 
+// Who is watching one of your streams. Sent only to the stream's owner: once, empty, when the
+// stream starts, then whenever a viewer starts or stops watching.
+message StreamViewers {
+  uint32 video_track_id = 1;
+  // Sorted user IDs; empty when nobody is watching.
+  repeated string user_ids = 2;
+}
+
 message VoiceRoomEvent {
   string channel_id = 1;
   oneof event {
@@ -340,6 +348,7 @@ message VoiceRoomEvent {
     uint32 stream_stopped_track_id = 6;
     uint32 keyframe_requested_track_id = 7;
     ActiveSpeakers active_speakers = 8;
+    StreamViewers stream_viewers = 9;
   }
 }
 

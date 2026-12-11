@@ -1,11 +1,16 @@
 // NV12 (BT.709, limited range) video tile.
 //
 // Iced sets the render pass viewport to the widget bounds, so clip space [-1, 1] covers the
-// tile. `params.scale` shrinks the quad to letterbox the frame at its own aspect ratio.
+// tile. `params.scale` shrinks the quad to letterbox the frame at its own aspect ratio, and the
+// fragment shaders round its corners, writing premultiplied alpha.
 
 struct Params {
+    // Clip-space half-extents of the frame quad.
     scale: vec2<f32>,
-    _pad: vec2<f32>,
+    // The quad's size in physical pixels.
+    size: vec2<f32>,
+    // x: corner radius in physical pixels (0 = square corners); yzw unused.
+    corner: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -53,14 +58,25 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
     return select(high, low, c <= vec3<f32>(0.04045));
 }
 
+// How much of the pixel at `uv` lies inside the quad's rounded corners, antialiased over about
+// one pixel (a rounded-box signed distance).
+fn coverage(uv: vec2<f32>) -> f32 {
+    let radius = params.corner.x;
+    let q = abs((uv - vec2<f32>(0.5)) * params.size) - params.size * 0.5 + vec2<f32>(radius);
+    let dist = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+    return clamp(0.5 - dist, 0.0, 1.0);
+}
+
 // For non-sRGB targets (Iced's default with `web-colors`): write gamma-encoded values as-is.
 @fragment
 fn fs_gamma(in: VsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(nv12_to_rgb(in.uv), 1.0);
+    let alpha = coverage(in.uv);
+    return vec4<f32>(nv12_to_rgb(in.uv) * alpha, alpha);
 }
 
 // For sRGB targets: write linear values so the hardware encode restores the original signal.
 @fragment
 fn fs_srgb_target(in: VsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(srgb_to_linear(nv12_to_rgb(in.uv)), 1.0);
+    let alpha = coverage(in.uv);
+    return vec4<f32>(srgb_to_linear(nv12_to_rgb(in.uv)) * alpha, alpha);
 }

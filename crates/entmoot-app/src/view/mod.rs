@@ -743,7 +743,8 @@ impl EntmootApp {
             let mut voice_hdr = row![status, Space::new().width(Length::Fill)]
                 .spacing(4)
                 .align_y(Alignment::Center);
-            if !viewed || conn.active_stage != ActiveStage::VoiceStage {
+            let stage_shown = viewed && conn.active_stage == ActiveStage::VoiceStage;
+            if !stage_shown {
                 voice_hdr = voice_hdr.push(
                     button(text("Stage").size(11))
                         .padding([4, 7])
@@ -758,14 +759,22 @@ impl EntmootApp {
             } else {
                 ""
             };
-            col = col.push(
+            let mut details = row![
                 text(format!(
                     "{ch_name}  •  {} kbps stereo{capped}",
                     conn.voice_bitrate_kbps
                 ))
                 .size(11)
-                .color(theme::TEXT_MUTED),
-            );
+                .color(theme::TEXT_MUTED)
+                .width(Length::Fill),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            // Off the stage, our stream's viewer count stays in sight here.
+            if !stage_shown && let Some(viewers) = conn.own_viewer_names() {
+                details = details.push(video::view_viewer_count(&viewers, false));
+            }
+            col = col.push(details);
             col = col.push(progress_bar(0.0..=1.0, level).girth(5));
         }
 

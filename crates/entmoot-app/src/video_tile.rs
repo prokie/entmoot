@@ -15,7 +15,7 @@ use iced::widget::shader::{self, Action, Viewport};
 use iced::{Event, Rectangle, mouse, wgpu, window};
 
 /// Size in bytes of the per-tile uniform (`Params` in `video_tile.wgsl`).
-const PARAMS_SIZE: u64 = 16;
+const PARAMS_SIZE: u64 = 32;
 
 /// How long an un-prepared tile's GPU textures survive [`shader::Pipeline::trim`] before eviction.
 ///
@@ -28,12 +28,23 @@ const TILE_IDLE_TTL: Duration = Duration::from_secs(2);
 pub struct VideoTile {
     track_id: u32,
     slot: VideoFrameSlot,
+    corner_radius: f32,
 }
 
 impl VideoTile {
-    /// Creates a tile for `track_id` that reads frames from `slot`.
+    /// Creates a tile for `track_id` that reads frames from `slot`, with square corners.
     pub fn new(track_id: u32, slot: VideoFrameSlot) -> Self {
-        Self { track_id, slot }
+        Self {
+            track_id,
+            slot,
+            corner_radius: 0.0,
+        }
+    }
+
+    /// Rounds the frame's corners by `radius` logical pixels.
+    pub fn rounded(mut self, radius: f32) -> Self {
+        self.corner_radius = radius;
+        self
     }
 }
 
@@ -62,6 +73,7 @@ impl<Message> shader::Program<Message> for VideoTile {
         VideoPrimitive {
             track_id: self.track_id,
             frame: self.slot.latest(),
+            corner_radius: self.corner_radius,
         }
     }
 }
@@ -70,6 +82,8 @@ impl<Message> shader::Program<Message> for VideoTile {
 pub struct VideoPrimitive {
     track_id: u32,
     frame: Option<Arc<DecodedVideoFrame>>,
+    /// In logical pixels.
+    corner_radius: f32,
 }
 
 impl fmt::Debug for VideoPrimitive {
@@ -91,7 +105,7 @@ impl shader::Primitive for VideoPrimitive {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         bounds: &Rectangle,
-        _viewport: &Viewport,
+        viewport: &Viewport,
     ) {
         // Keep the last uploaded frame alive even if this one can't be shown.
         let now = Instant::now();
@@ -105,7 +119,14 @@ impl shader::Primitive for VideoPrimitive {
         let Some(layout) = Nv12Layout::of(frame, max_dim) else {
             return;
         };
-        pipeline.upload(device, queue, self.track_id, frame, layout, bounds, now);
+        let params = TileParams::new(
+            layout.width,
+            layout.height,
+            bounds,
+            viewport.scale_factor(),
+            self.corner_radius,
+        );
+        pipeline.upload(device, queue, self.track_id, frame, layout, params, now);
     }
 
     fn draw(&self, pipeline: &VideoPipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
@@ -175,7 +196,8 @@ struct TileTextures {
     height: u32,
     /// Generation of the uploaded frame; `0` until the first upload.
     generation: u64,
-    scale: [f32; 2],
+    /// What the uniform holds; `None` until it is first written.
+    params_written: Option<TileParams>,
     y: wgpu::Texture,
     uv: wgpu::Texture,
     params: wgpu::Buffer,
@@ -206,7 +228,7 @@ impl shader::Pipeline for VideoPipeline {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -259,7 +281,8 @@ impl shader::Pipeline for VideoPipeline {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: None,
+                    // The rounded corners fade out; Iced's own pipelines blend premultiplied too.
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
@@ -298,7 +321,7 @@ impl VideoPipeline {
             .retain(|_, tile| now.saturating_duration_since(tile.last_used) < TILE_IDLE_TTL);
     }
 
-    /// Uploads `frame` into the tile for `track_id` (if it is new) and updates the letterbox.
+    /// Uploads `frame` into the tile for `track_id` (if it is new) and updates its `params`.
     #[allow(clippy::too_many_arguments)]
     fn upload(
         &mut self,
@@ -307,7 +330,7 @@ impl VideoPipeline {
         track_id: u32,
         frame: &DecodedVideoFrame,
         layout: Nv12Layout,
-        bounds: &Rectangle,
+        params: TileParams,
         now: Instant,
     ) {
         let (width, height) = (layout.width, layout.height);
@@ -353,15 +376,62 @@ impl VideoPipeline {
             tile.generation = frame.generation;
         }
 
-        let scale = letterbox_scale(width, height, bounds);
-        if tile.scale != scale {
-            // `Params { scale: vec2<f32>, _pad: vec2<f32> }`.
-            let mut bytes = [0u8; PARAMS_SIZE as usize];
-            bytes[..4].copy_from_slice(&scale[0].to_ne_bytes());
-            bytes[4..8].copy_from_slice(&scale[1].to_ne_bytes());
-            queue.write_buffer(&tile.params, 0, &bytes);
-            tile.scale = scale;
+        if tile.params_written != Some(params) {
+            queue.write_buffer(&tile.params, 0, &params.to_bytes());
+            tile.params_written = Some(params);
         }
+    }
+}
+
+/// A tile's uniform values (`Params` in `video_tile.wgsl`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TileParams {
+    /// Clip-space half-extents of the frame quad.
+    scale: [f32; 2],
+    /// The quad's size in physical pixels.
+    size: [f32; 2],
+    /// Corner radius in physical pixels.
+    radius: f32,
+}
+
+impl TileParams {
+    /// A `width` × `height` frame letterboxed in logical `bounds`, with corners rounded by
+    /// `corner_radius` logical pixels.
+    fn new(
+        width: u32,
+        height: u32,
+        bounds: &Rectangle,
+        scale_factor: f32,
+        corner_radius: f32,
+    ) -> Self {
+        let scale = letterbox_scale(width, height, bounds);
+        let size = [
+            bounds.width * scale_factor * scale[0],
+            bounds.height * scale_factor * scale[1],
+        ];
+        // Past half the shorter side, the corners would eat into each other.
+        let radius = (corner_radius * scale_factor).clamp(0.0, size[0].min(size[1]) / 2.0);
+        Self {
+            scale,
+            size,
+            radius,
+        }
+    }
+
+    /// The uniform's bytes: `scale`, `size`, then `corner` with the radius in `x`.
+    fn to_bytes(self) -> [u8; PARAMS_SIZE as usize] {
+        let mut bytes = [0u8; PARAMS_SIZE as usize];
+        let values = [
+            self.scale[0],
+            self.scale[1],
+            self.size[0],
+            self.size[1],
+            self.radius,
+        ];
+        for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+            *chunk = value.to_ne_bytes();
+        }
+        bytes
     }
 }
 
@@ -436,8 +506,7 @@ impl TileTextures {
             width,
             height,
             generation: 0,
-            // Forces the first upload to write the uniform.
-            scale: [0.0, 0.0],
+            params_written: None,
             y,
             uv,
             params,
@@ -591,16 +660,18 @@ mod tests {
             .ok()
     }
 
-    /// Renders a uniform NV12 frame of `(y, cb, cr)` through the real pipeline into a 4×2
-    /// `format` target and returns the top-left pixel's RGBA bytes.
+    /// Renders a uniform NV12 frame of `(y, cb, cr)` through the real pipeline into a 16×8
+    /// `format` target, its corners rounded by `corner_radius` pixels, and returns the RGBA bytes
+    /// of the top row's pixels.
     fn render_uniform(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
         (y, cb, cr): (u8, u8, u8),
-    ) -> [u8; 4] {
-        const W: u32 = 4;
-        const H: u32 = 2;
+        corner_radius: f32,
+    ) -> Vec<[u8; 4]> {
+        const W: u32 = 16;
+        const H: u32 = 8;
         const ROW: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 
         let mut pipeline = <VideoPipeline as shader::Pipeline>::new(device, queue, format);
@@ -612,6 +683,7 @@ mod tests {
         let primitive = VideoPrimitive {
             track_id: 7,
             frame: Some(Arc::new(frame)),
+            corner_radius,
         };
         let bounds = Rectangle::new(iced::Point::ORIGIN, iced::Size::new(W as f32, H as f32));
         let viewport = Viewport::with_physical_size(iced::Size::new(W, H), 1.0);
@@ -677,7 +749,7 @@ mod tests {
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("GPU poll");
         let data = readback.get_mapped_range(..);
-        [data[0], data[1], data[2], data[3]]
+        data[..(W * 4) as usize].as_chunks::<4>().0.to_vec()
     }
 
     #[tokio::test]
@@ -700,7 +772,7 @@ mod tests {
             wgpu::TextureFormat::Rgba8UnormSrgb,
         ] {
             for (yuv, expected) in cases {
-                let px = render_uniform(&device, &queue, format, yuv);
+                let px = render_uniform(&device, &queue, format, yuv, 0.0)[0];
                 let close = px[..3]
                     .iter()
                     .zip(expected)
@@ -711,6 +783,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn rounded_corners_fade_out_on_gpu() {
+        let Some((device, queue)) = test_gpu().await else {
+            return;
+        };
+        let white = (235, 128, 128);
+        for format in [
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+        ] {
+            let row = render_uniform(&device, &queue, format, white, 4.0);
+            assert_eq!(row[0], [0, 0, 0, 0], "{format:?}: the corner is cut away");
+            for px in &row[4..12] {
+                assert_eq!(
+                    *px,
+                    [255, 255, 255, 255],
+                    "{format:?}: the edge stays whole"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn corner_radius_scales_and_stays_within_the_frame() {
+        let bounds = Rectangle::new(iced::Point::ORIGIN, iced::Size::new(160.0, 90.0));
+        let params = TileParams::new(1920, 1080, &bounds, 2.0, 12.0);
+        assert_eq!(params.size, [320.0, 180.0]);
+        assert_eq!(params.radius, 24.0);
+        assert_eq!(
+            TileParams::new(1920, 1080, &bounds, 1.0, 100.0).radius,
+            45.0
+        );
     }
 
     #[tokio::test]
@@ -726,8 +832,9 @@ mod tests {
         let frame = nv12(4, 2);
         let layout = Nv12Layout::of(&frame, 8192).expect("valid layout");
         let bounds = Rectangle::new(iced::Point::ORIGIN, iced::Size::new(4.0, 2.0));
+        let params = TileParams::new(4, 2, &bounds, 1.0, 0.0);
         let t0 = Instant::now();
-        pipeline.upload(&device, &queue, 42, &frame, layout, &bounds, t0);
+        pipeline.upload(&device, &queue, 42, &frame, layout, params, t0);
         assert!(pipeline.tiles.contains_key(&42));
 
         // Another window's frame shortly afterward must not evict an active popout tile.

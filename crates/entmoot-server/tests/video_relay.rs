@@ -23,8 +23,14 @@ async fn recv_voice_event(session: &mut ClientSession) -> VoiceRoomEvent {
             .expect("timed out waiting for voice room event")
             .expect("event stream closed unexpectedly")
         {
+            // Viewer counts for the stream's owner are not what these tests wait for.
+            ServerEvent::VoiceRoom(VoiceRoomEvent {
+                event: Some(voice_room_event::Event::StreamViewers(_)),
+                ..
+            })
+            | ServerEvent::VoiceChannelParticipants(_)
+            | ServerEvent::UserUpdated(_) => {}
             ServerEvent::VoiceRoom(ev) => return ev,
-            ServerEvent::VoiceChannelParticipants(_) | ServerEvent::UserUpdated(_) => {}
             other => panic!("expected ServerEvent::VoiceRoom, got {other:?}"),
         }
     }

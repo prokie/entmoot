@@ -508,18 +508,38 @@ pub fn video_tile_style(_theme: &Theme) -> container::Style {
     }
 }
 
-/// Framed black video tile card for Grid, Spotlight, and Filmstrip, with a green speaking border.
-pub fn video_tile_frame_style(speaking: bool) -> impl Fn(&Theme) -> container::Style {
-    move |_theme: &Theme| container::Style {
+/// Corner radius of a video on the stage; the picture is rounded to match.
+pub const VIDEO_CORNER_RADIUS: f32 = 12.0;
+
+/// A video on the stage: black until its first picture, rounded, and lifted off the canvas by
+/// a soft shadow so dark pictures do not melt into it.
+pub fn video_frame_style(_theme: &Theme) -> container::Style {
+    container::Style {
         background: Some(Background::Color(Color::BLACK)),
+        border: Border {
+            radius: VIDEO_CORNER_RADIUS.into(),
+            ..Border::default()
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 24.0,
+        },
+        ..container::Style::default()
+    }
+}
+
+/// The outline drawn over a video's edge: a faint hairline, or green while its owner speaks.
+pub fn video_frame_outline_style(speaking: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
         border: Border {
             color: if speaking {
                 SPEAKING_GREEN
             } else {
-                Color::TRANSPARENT
+                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
             },
-            width: 2.0,
-            radius: 8.0.into(),
+            width: if speaking { 2.0 } else { 1.0 },
+            radius: VIDEO_CORNER_RADIUS.into(),
         },
         ..container::Style::default()
     }

@@ -365,6 +365,9 @@ struct ConnectedServerState {
     video_streams: Vec<VideoStreamInfo>,
     /// Streams being watched, in the order they were opened, with their decoded-frame slots.
     watched_streams: Vec<(u32, VideoFrameSlot)>,
+    /// Who watches each of our own streams (sorted user IDs), by video track ID; a stream is
+    /// missing until the server first says, which servers too old to say never do.
+    stream_viewers: HashMap<u32, Vec<String>>,
     screen_share: LocalVideoState,
     webcam: LocalVideoState,
     latest_invite: Option<String>,
@@ -484,10 +487,62 @@ impl ConnectedServerState {
         (inline, others)
     }
 
+    /// Forgets who watched `ended`, our stream that stopped.
+    fn forget_viewers(&mut self, ended: &LocalVideoState) {
+        if let LocalVideoState::Live { info, .. } = ended {
+            self.stream_viewers.remove(&info.video_track_id);
+        }
+    }
+
+    /// Display names of the people watching our stream `track_id`, or `None` until the server
+    /// says.
+    fn stream_viewer_names(&self, track_id: u32) -> Option<Vec<String>> {
+        self.stream_viewers
+            .get(&track_id)
+            .map(|ids| self.display_names(ids))
+    }
+
+    /// Display names of the people watching any of our streams, each once, or `None` while the
+    /// server has said nothing about any stream we share.
+    fn own_viewer_names(&self) -> Option<Vec<String>> {
+        let mut ids: Option<HashSet<&String>> = None;
+        for state in [&self.screen_share, &self.webcam] {
+            if let LocalVideoState::Live { info, .. } = state
+                && let Some(watching) = self.stream_viewers.get(&info.video_track_id)
+            {
+                ids.get_or_insert_default().extend(watching);
+            }
+        }
+        ids.map(|ids| self.display_names(ids))
+    }
+
+    /// The display names of `user_ids`, sorted.
+    fn display_names<'a>(&self, user_ids: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+        let mut names: Vec<String> = user_ids
+            .into_iter()
+            .map(|id| {
+                self.voice_participants
+                    .iter()
+                    .find(|p| &p.user_id == id)
+                    .map(|p| p.display_name.clone())
+                    .or_else(|| {
+                        self.users
+                            .iter()
+                            .find(|u| &u.id == id)
+                            .map(|u| u.display_name.clone())
+                    })
+                    .unwrap_or_else(|| id.clone())
+            })
+            .collect();
+        names.sort_by_key(|name| name.to_lowercase());
+        names
+    }
+
     /// Resets all per-voice-channel video state (on join and leave).
     fn reset_video(&mut self) {
         self.video_streams.clear();
         self.watched_streams.clear();
+        self.stream_viewers.clear();
         self.screen_share = LocalVideoState::Idle;
         self.webcam = LocalVideoState::Idle;
         self.share_dialog = None;
@@ -2085,6 +2140,7 @@ impl EntmootApp {
                     voice_bitrate_kbps: 0,
                     video_streams: Vec::new(),
                     watched_streams: Vec::new(),
+                    stream_viewers: HashMap::new(),
                     screen_share: LocalVideoState::Idle,
                     webcam: LocalVideoState::Idle,
                     latest_invite: None,
@@ -2340,6 +2396,11 @@ impl EntmootApp {
                     conn.video_streams = streams;
                 }
             }
+            ClientUpdate::StreamViewersUpdated { track_id, user_ids } => {
+                if let Some(conn) = self.voice_server_mut() {
+                    conn.stream_viewers.insert(track_id, user_ids);
+                }
+            }
             ClientUpdate::VideoTelemetry(snap) => {
                 let now = Instant::now();
                 if let Some(publishing) = &snap.publishing {
@@ -2421,7 +2482,8 @@ impl EntmootApp {
             }
             ClientUpdate::ScreenShareCancelled | ClientUpdate::ScreenShareStopped => {
                 if let Some(conn) = self.voice_server_mut() {
-                    conn.screen_share = LocalVideoState::Idle;
+                    let ended = std::mem::replace(&mut conn.screen_share, LocalVideoState::Idle);
+                    conn.forget_viewers(&ended);
                 }
                 self.rates.forget(Counter::PublishFrames);
                 self.rates.forget(Counter::PublishBytes);
@@ -2442,7 +2504,8 @@ impl EntmootApp {
             }
             ClientUpdate::WebcamCancelled | ClientUpdate::WebcamStopped => {
                 if let Some(conn) = self.voice_server_mut() {
-                    conn.webcam = LocalVideoState::Idle;
+                    let ended = std::mem::replace(&mut conn.webcam, LocalVideoState::Idle);
+                    conn.forget_viewers(&ended);
                 }
                 self.rates.forget(Counter::WebcamFrames);
                 self.rates.forget(Counter::WebcamBytes);
@@ -2828,6 +2891,67 @@ mod tests {
         let _ = app.update(Message::DismissUpdateBanner);
         assert!(!shown(&app));
         assert!(matches!(app.update_status, UpdateStatus::Ready(_)));
+    }
+
+    #[test]
+    fn viewers_of_our_streams_are_named_until_they_stop() {
+        let mut app = connected_app();
+        let live = |track_id| LocalVideoState::Live {
+            info: VideoStreamInfo {
+                video_track_id: track_id,
+                ..VideoStreamInfo::default()
+            },
+            backend_label: String::new(),
+            preview: VideoFrameSlot::default(),
+        };
+        let viewers = |track_id, ids: &[&str]| {
+            core_update(ClientUpdate::StreamViewersUpdated {
+                track_id,
+                user_ids: ids.iter().map(|id| id.to_string()).collect(),
+            })
+        };
+        {
+            let conn = app.connected.as_mut().unwrap();
+            conn.screen_share = live(1);
+            conn.webcam = live(2);
+            conn.voice_participants = ["bob", "alice"]
+                .into_iter()
+                .map(|name| VoiceParticipant {
+                    user_id: format!("id-{name}"),
+                    display_name: name.into(),
+                    ..VoiceParticipant::default()
+                })
+                .collect();
+        }
+        fn conn(app: &EntmootApp) -> &ConnectedServerState {
+            app.connected.as_ref().unwrap()
+        }
+        assert_eq!(
+            conn(&app).own_viewer_names(),
+            None,
+            "the server has not said"
+        );
+
+        let _ = app.update(viewers(1, &[]));
+        assert_eq!(conn(&app).own_viewer_names(), Some(Vec::new()));
+        let _ = app.update(viewers(1, &["id-bob", "id-alice"]));
+        let _ = app.update(viewers(2, &["id-bob", "id-carol"]));
+        assert_eq!(
+            conn(&app).stream_viewer_names(1),
+            Some(vec!["alice".to_string(), "bob".to_string()])
+        );
+        assert_eq!(
+            conn(&app).own_viewer_names(),
+            Some(vec!["alice".into(), "bob".into(), "id-carol".into()]),
+            "each viewer once, by name where known"
+        );
+
+        let _ = app.update(core_update(ClientUpdate::ScreenShareStopped));
+        assert_eq!(conn(&app).stream_viewer_names(1), None);
+        assert_eq!(
+            conn(&app).own_viewer_names(),
+            Some(vec!["bob".into(), "id-carol".into()])
+        );
     }
 
     #[test]

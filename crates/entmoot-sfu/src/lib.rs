@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use entmoot_proto::media::{AudioPacketHeader, VideoGopHeader};
 use entmoot_proto::wire::{
-    ActiveSpeakers, ClientCapabilities, VideoCodec, VideoStreamInfo, VideoStreamKind,
-    VoiceChannelParticipants, VoiceParticipant, VoiceRoomEvent, voice_room_event,
+    ActiveSpeakers, ClientCapabilities, StreamViewers, VideoCodec, VideoStreamInfo,
+    VideoStreamKind, VoiceChannelParticipants, VoiceParticipant, VoiceRoomEvent, voice_room_event,
 };
 use thiserror::Error;
 use tokio::sync::{RwLock, broadcast, mpsc};
@@ -619,6 +619,10 @@ impl SfuRegistry {
             room.screen_audio_tracks
                 .insert(audio_track_id, video_track_id);
         }
+        // Nobody watches yet; telling the owner so shows them a viewer count from the start.
+        if let Some(stream) = room.streams.get(&video_track_id) {
+            send_stream_viewers(&room.peers, &channel_id, stream);
+        }
 
         let started_event = VoiceRoomEvent {
             channel_id: channel_id.clone(),
@@ -712,21 +716,28 @@ impl SfuRegistry {
         }
 
         let now_ms = self.now_ms();
-        let (stream_info, owner_user_id) = {
+        let (stream_info, owner_user_id, new_viewer) = {
             let stream = room
                 .streams
                 .get_mut(&video_track_id)
                 .ok_or(SfuError::StreamNotFound)?;
-            stream.subscribers.insert(
-                viewer_user_id.to_string(),
-                VideoSubscriber {
-                    connection_id: viewer_connection_id,
-                    include_audio,
-                    dropped_gop: AtomicU64::new(NO_DROPPED_GOP),
-                },
-            );
+            let new_viewer = stream
+                .subscribers
+                .insert(
+                    viewer_user_id.to_string(),
+                    VideoSubscriber {
+                        connection_id: viewer_connection_id,
+                        include_audio,
+                        dropped_gop: AtomicU64::new(NO_DROPPED_GOP),
+                    },
+                )
+                .is_none();
             stream.last_pli_ms.store(now_ms, Ordering::Relaxed);
-            (stream.info.clone(), stream.info.owner_user_id.clone())
+            (
+                stream.info.clone(),
+                stream.info.owner_user_id.clone(),
+                new_viewer,
+            )
         };
 
         // Immediately ask the publisher for a fresh IDR keyframe so the new viewer starts fast.
@@ -741,6 +752,9 @@ impl SfuRegistry {
                     )),
                 },
             );
+        }
+        if new_viewer && let Some(stream) = room.streams.get(&video_track_id) {
+            send_stream_viewers(&room.peers, &channel_id, stream);
         }
 
         info!(
@@ -786,6 +800,7 @@ impl SfuRegistry {
                 .is_some_and(|s| s.connection_id == viewer_connection_id)
         {
             stream.subscribers.remove(viewer_user_id);
+            send_stream_viewers(&room.peers, &channel_id, stream);
         }
 
         if let Some(viewer) = room.peers.get(viewer_user_id) {
@@ -1333,12 +1348,17 @@ fn teardown_video_stream(room: &mut VoiceRoom, channel_id: &str, video_track_id:
 
 fn remove_peer_from_room(rooms: &mut HashMap<String, VoiceRoom>, channel_id: &str, user_id: &str) {
     let remove_room = if let Some(room) = rooms.get_mut(channel_id) {
-        // 1. Unsubscribe leaving peer from all other streams and close the GOP streams their
-        //    connection's egress still holds open for them.
+        // 1. Unsubscribe leaving peer from all other streams, telling their owners, and close the
+        //    GOP streams their connection's egress still holds open for them.
         let leaving = room.peers.get(user_id);
         for (&track_id, stream) in &mut room.streams {
-            if let Some(sub) = stream.subscribers.remove(user_id)
-                && let Some(peer) = leaving
+            let Some(sub) = stream.subscribers.remove(user_id) else {
+                continue;
+            };
+            if stream.info.owner_user_id != user_id {
+                send_stream_viewers(&room.peers, channel_id, stream);
+            }
+            if let Some(peer) = leaving
                 && peer.connection_id == sub.connection_id
             {
                 send_track_ended(&peer.video_tx, track_id);
@@ -1417,6 +1437,30 @@ fn broadcast_active_speakers(room: &VoiceRoom, channel_id: &str) {
     for peer in room.peers.values() {
         send_room_event(&peer.events_tx, &peer.user_id, event.clone());
     }
+}
+
+/// Tells `stream`'s owner who is watching it now.
+fn send_stream_viewers(
+    peers: &HashMap<String, VoicePeer>,
+    channel_id: &str,
+    stream: &ActiveVideoStream,
+) {
+    let Some(owner) = peers
+        .get(&stream.info.owner_user_id)
+        .filter(|owner| owner.connection_id == stream.owner_connection_id)
+    else {
+        return;
+    };
+    let mut user_ids: Vec<String> = stream.subscribers.keys().cloned().collect();
+    user_ids.sort_unstable();
+    let event = VoiceRoomEvent {
+        channel_id: channel_id.to_string(),
+        event: Some(voice_room_event::Event::StreamViewers(StreamViewers {
+            video_track_id: stream.info.video_track_id,
+            user_ids,
+        })),
+    };
+    send_room_event(&owner.events_tx, &owner.user_id, event);
 }
 
 /// Tells a viewer's egress task to close its open GOP stream for `track_id`.
@@ -1635,6 +1679,29 @@ mod tests {
             video_tx,
         };
         (peer, events_rx, video_rx)
+    }
+
+    /// Drains queued events and returns the viewer lists sent for `track`, in order.
+    fn viewer_events(rx: &mut mpsc::Receiver<VoiceRoomEvent>, track: u32) -> Vec<Vec<String>> {
+        let mut lists = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let Some(voice_room_event::Event::StreamViewers(v)) = ev.event
+                && v.video_track_id == track
+            {
+                lists.push(v.user_ids);
+            }
+        }
+        lists
+    }
+
+    /// The next queued event that is not a viewer list.
+    fn next_non_viewer_event(rx: &mut mpsc::Receiver<VoiceRoomEvent>) -> Option<VoiceRoomEvent> {
+        loop {
+            let ev = rx.try_recv().ok()?;
+            if !matches!(ev.event, Some(voice_room_event::Event::StreamViewers(_))) {
+                return Some(ev);
+            }
+        }
     }
 
     /// Drains queued events and returns the speaker sets of the `ActiveSpeakers` ones, in order.
@@ -2040,7 +2107,7 @@ mod tests {
         sfu.subscribe_video("bob", 2, stream.video_track_id, true)
             .await
             .unwrap();
-        let pli = alice_ev.recv().await.unwrap();
+        let pli = next_non_viewer_event(&mut alice_ev).unwrap();
         assert!(matches!(
             pli.event,
             Some(voice_room_event::Event::KeyframeRequestedTrackId(tid))
@@ -2054,7 +2121,7 @@ mod tests {
         sfu.subscribe_video("carol", 3, stream.video_track_id, false)
             .await
             .unwrap();
-        let _ = alice_ev.recv().await.unwrap();
+        let _ = next_non_viewer_event(&mut alice_ev).unwrap();
 
         // Screen audio forwards ONLY to Bob (not Carol, even though Alice's mic is muted).
         let game_pkt = build_audio_packet(
@@ -2097,8 +2164,7 @@ mod tests {
             .await;
         assert_eq!(f0_stats.delivered, 1);
         assert_eq!(f0_stats.dropped, 1);
-        let overflow_pli = alice_ev
-            .try_recv()
+        let overflow_pli = next_non_viewer_event(&mut alice_ev)
             .expect("first dropped frame on viewer overflow must trigger recovery PLI");
         assert!(matches!(
             overflow_pli.event,
@@ -2333,6 +2399,36 @@ mod tests {
             carol_vrx.try_recv().unwrap(),
             ViewerVideoMessage::TrackEnded { track_id } if track_id == track
         ));
+    }
+
+    #[tokio::test]
+    async fn owners_learn_who_watches_their_streams() {
+        let sfu = SfuRegistry::new();
+        let (alice, mut alice_ev, _alice_vrx) = join_peer("alice", 1);
+        let (bob, mut bob_ev, _bob_vrx) = join_peer("bob", 2);
+        let (carol, _carol_ev, _carol_vrx) = join_peer("carol", 3);
+        for peer in [alice, bob, carol] {
+            sfu.join_voice("lounge", peer).await;
+        }
+        let track = sfu
+            .start_video_stream("alice", 1, screen_params())
+            .await
+            .unwrap()
+            .video_track_id;
+        sfu.subscribe_video("bob", 2, track, false).await.unwrap();
+        // Subscribing again changes nothing worth telling.
+        sfu.subscribe_video("bob", 2, track, true).await.unwrap();
+        sfu.subscribe_video("carol", 3, track, false).await.unwrap();
+        sfu.unsubscribe_video("bob", 2, track).await.unwrap();
+        sfu.leave_voice("carol", 3).await;
+
+        let lists = viewer_events(&mut alice_ev, track);
+        let expected: [&[&str]; 5] = [&[], &["bob"], &["bob", "carol"], &["carol"], &[]];
+        assert_eq!(lists, expected);
+        assert!(
+            viewer_events(&mut bob_ev, track).is_empty(),
+            "only the owner hears who watches"
+        );
     }
 
     #[tokio::test]

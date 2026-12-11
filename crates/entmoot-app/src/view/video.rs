@@ -2,8 +2,9 @@
 //! focused tile, a balanced grid or a spotlight with a filmstrip; the popout window; and
 //! fullscreen.
 //!
-//! Each tile keeps its chrome on the video: a format badge (hover it for the stream's stats) and
-//! controls that show while the tile is hovered.
+//! Each tile keeps its chrome on the video: a format badge (hover it for the stream's stats), on
+//! our own streams a viewer count (hover it for who watches), and controls that show while the
+//! tile is hovered.
 
 use super::icons::{self, Icon};
 use super::voice::{codec_label, kind_label};
@@ -21,8 +22,6 @@ use iced::{Alignment, Element, Length, Size, mouse, window};
 
 /// Frame shape assumed until a stream's size is known.
 const DEFAULT_ASPECT: f32 = 16.0 / 9.0;
-/// Padding inside a tile's frame, where its speaking outline is drawn.
-const FRAME_PADDING: f32 = 2.0;
 
 /// Origin of a tile rendered on the video stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +44,8 @@ pub(super) struct ActiveVideoTile {
     /// The badge in the tile's corner; `None` while stream information is hidden and there is no
     /// status to show.
     badge: Option<TileBadge>,
+    /// Display names of who watches it: only for our own streams, once the server has said.
+    viewers: Option<Vec<String>>,
     speaking: bool,
 }
 
@@ -144,6 +145,7 @@ impl EntmootApp {
                 source: TileSource::Remote,
                 aspect: aspect(width, height),
                 badge,
+                viewers: None,
                 speaking,
             });
         }
@@ -179,6 +181,7 @@ impl EntmootApp {
                     badge: self
                         .show_stream_info
                         .then(|| self.publish_badge(source, info, backend_label)),
+                    viewers: conn.stream_viewer_names(info.video_track_id),
                     speaking: self_speaking,
                 });
             }
@@ -540,7 +543,7 @@ impl EntmootApp {
         chrome: TileChrome,
     ) -> Element<'a, Message> {
         responsive(move |size| {
-            let (width, height) = fit(size, tile.aspect, FRAME_PADDING);
+            let (width, height) = fit(size, tile.aspect);
             container(view_tile_frame(&tile, width, height, chrome.clone()))
                 .center(Length::Fill)
                 .into()
@@ -635,9 +638,10 @@ impl EntmootApp {
     }
 }
 
-/// `tile`'s video in a `width` × `height` frame (outlined green while its owner speaks), with
-/// its badge in the top left corner, its owner's name in the bottom left, and its controls in
-/// the top right while hovered.
+/// `tile`'s video in a rounded `width` × `height` frame (outlined green while its owner
+/// speaks), with its badge in the top left corner, who watches it in the top right (our own
+/// streams), its owner's name in the bottom left, and its controls in the bottom right while
+/// hovered.
 fn view_tile_frame<'a>(
     tile: &ActiveVideoTile,
     width: f32,
@@ -647,11 +651,16 @@ fn view_tile_frame<'a>(
     let track_id = tile.track_id;
     let name_always = chrome.name_always;
     let video = mouse_area(
-        shader(VideoTile::new(track_id, tile.slot.clone()))
+        shader(VideoTile::new(track_id, tile.slot.clone()).rounded(theme::VIDEO_CORNER_RADIUS))
             .width(Length::Fill)
             .height(Length::Fill),
     )
     .on_double_click(Message::ToggleStreamFullscreen(track_id));
+    // Drawn over the picture's edge, so it stays visible on a dark one.
+    let outline = container(Space::new())
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::video_frame_outline_style(tile.speaking));
 
     let corner = |content: Element<'a, Message>, align_x: Alignment, align_y: Alignment| {
         container(content)
@@ -672,7 +681,7 @@ fn view_tile_frame<'a>(
         .into()
     };
 
-    let mut base = stack![video];
+    let mut base = stack![video, outline];
     if let Some(badge) = &tile.badge {
         base = base.push(corner(
             view_badge(badge),
@@ -680,10 +689,17 @@ fn view_tile_frame<'a>(
             Alignment::Start,
         ));
     }
+    if let Some(viewers) = &tile.viewers {
+        base = base.push(corner(
+            view_viewer_count(viewers, true),
+            Alignment::End,
+            Alignment::Start,
+        ));
+    }
     let mut hovered = stack![corner(
         view_tile_controls(tile, chrome),
         Alignment::End,
-        Alignment::Start
+        Alignment::End
     )];
     if name_always {
         base = base.push(corner(name(), Alignment::Start, Alignment::End));
@@ -694,9 +710,60 @@ fn view_tile_frame<'a>(
     container(hover(base, hovered))
         .width(width)
         .height(height)
-        .padding(FRAME_PADDING)
-        .style(theme::video_tile_frame_style(tile.speaking))
+        .style(theme::video_frame_style)
         .into()
+}
+
+/// How many people watch our stream, as an eye and a count in a pill (`on_video`, or a chip in
+/// the sidebar); hovering it lists them.
+pub(super) fn view_viewer_count<'a>(names: &[String], on_video: bool) -> Element<'a, Message> {
+    let (icon_color, count_color) = if on_video {
+        (theme::TEXT_PRIMARY, theme::TEXT_PRIMARY)
+    } else {
+        (theme::ICON, theme::TEXT_MUTED)
+    };
+    let pill = container(
+        row![
+            icons::icon(Icon::Eye, 13.0, icon_color),
+            text(names.len().to_string()).size(11).color(count_color),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center),
+    )
+    .padding([3, 8]);
+    let pill = if on_video {
+        pill.style(theme::video_overlay_pill_style)
+    } else {
+        pill.style(theme::participant_chip_style(false))
+    };
+
+    let mut list = Column::new().spacing(5);
+    if names.is_empty() {
+        list = list.push(
+            text("Nobody is watching yet")
+                .size(12)
+                .color(theme::TEXT_MUTED),
+        );
+    } else {
+        list = list
+            .push(text("Watching").size(13).color(theme::TEXT_PRIMARY))
+            .push(Space::new().height(2));
+        for name in names {
+            list = list.push(text(name.clone()).size(12).color(theme::TEXT_PRIMARY));
+        }
+    }
+    let position = if on_video {
+        tooltip::Position::Bottom
+    } else {
+        tooltip::Position::Top
+    };
+    tooltip(
+        pill,
+        container(list).padding(12).style(theme::menu_style),
+        position,
+    )
+    .gap(6)
+    .into()
 }
 
 /// `badge` as a translucent pill with a status light; hovering it shows its Stream Stats.
@@ -814,17 +881,15 @@ fn aspect(width: u32, height: u32) -> f32 {
     }
 }
 
-/// Outer size of the largest frame, `padding` thick, whose inside has the `aspect` ratio and
-/// fits in `space`.
-fn fit(space: Size, aspect: f32, padding: f32) -> (f32, f32) {
-    let inner_width = (space.width - 2.0 * padding).max(0.0);
-    let inner_height = (space.height - 2.0 * padding).max(0.0);
-    let (width, height) = if !inner_height.is_finite() || inner_width / inner_height < aspect {
-        (inner_width, inner_width / aspect)
+/// Size of the largest frame with the `aspect` ratio that fits in `space`.
+fn fit(space: Size, aspect: f32) -> (f32, f32) {
+    let width = space.width.max(0.0);
+    let height = space.height.max(0.0);
+    if !height.is_finite() || width / height < aspect {
+        (width, width / aspect)
     } else {
-        (inner_height * aspect, inner_height)
-    };
-    (width + 2.0 * padding, height + 2.0 * padding)
+        (height * aspect, height)
+    }
 }
 
 #[cfg(test)]
@@ -879,11 +944,9 @@ mod tests {
     #[test]
     fn frames_fit_their_space_at_the_stream_aspect() {
         let wide = Size::new(1000.0, 300.0);
-        assert_eq!(fit(wide, 16.0 / 9.0, 0.0), (300.0 * 16.0 / 9.0, 300.0));
+        assert_eq!(fit(wide, 16.0 / 9.0), (300.0 * 16.0 / 9.0, 300.0));
         let tall = Size::new(320.0, 900.0);
-        assert_eq!(fit(tall, 16.0 / 9.0, 0.0), (320.0, 180.0));
-        // The padding stays outside the fitted picture.
-        assert_eq!(fit(Size::new(164.0, 1000.0), 2.0, 2.0), (164.0, 84.0));
+        assert_eq!(fit(tall, 16.0 / 9.0), (320.0, 180.0));
         assert_eq!(aspect(0, 1080), DEFAULT_ASPECT);
     }
 }
