@@ -874,6 +874,15 @@ impl ActorState {
                     .active_streams
                     .iter()
                     .any(|s| s.video_track_id == track_id && s.owner_user_id != self_user_id);
+                // A mute or volume set for the stream's sound ends with it.
+                if let Some(stopped) = voice
+                    .active_streams
+                    .iter()
+                    .find(|s| s.video_track_id == track_id)
+                {
+                    voice.track_mutes.remove(&stopped.audio_track_id);
+                    voice.track_volumes.remove(&stopped.audio_track_id);
+                }
                 voice
                     .active_streams
                     .retain(|s| s.video_track_id != track_id);

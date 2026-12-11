@@ -282,9 +282,17 @@ impl ActorState {
         match conn.session.subscribe_video(track_id, include_audio).await {
             Ok(info) => {
                 if include_audio && info.audio_track_id > 0 {
-                    voice
-                        .watched_audio_tracks
-                        .insert(track_id, info.audio_track_id);
+                    let audio_track_id = info.audio_track_id;
+                    voice.watched_audio_tracks.insert(track_id, audio_track_id);
+                    // Stopping watching cleared the mixer's controls for the stream's sound;
+                    // a mute or volume set before then still applies.
+                    let ctl = voice.engine.control();
+                    if let Some(&muted) = voice.track_mutes.get(&audio_track_id) {
+                        ctl.set_track_muted(audio_track_id, muted);
+                    }
+                    if let Some(&volume) = voice.track_volumes.get(&audio_track_id) {
+                        ctl.set_track_volume(audio_track_id, volume);
+                    }
                 } else if let Some(audio_track_id) = voice.watched_audio_tracks.remove(&track_id) {
                     voice.engine.control().remove_track(audio_track_id);
                 }

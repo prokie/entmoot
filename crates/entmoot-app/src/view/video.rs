@@ -3,8 +3,8 @@
 //! fullscreen.
 //!
 //! Each tile keeps its chrome on the video: a format badge (hover it for the stream's stats), on
-//! our own streams a viewer count (hover it for who watches), and controls that show while the
-//! tile is hovered.
+//! our own streams a viewer count (hover it for who watches), on watched streams we muted a
+//! muted icon, and controls that show while the tile is hovered.
 
 use super::icons::{self, Icon};
 use super::voice::{codec_label, kind_label};
@@ -46,7 +46,17 @@ pub(super) struct ActiveVideoTile {
     badge: Option<TileBadge>,
     /// Display names of who watches it: only for our own streams, once the server has said.
     viewers: Option<Vec<String>>,
+    /// The stream's sound, on watched streams that have one.
+    audio: Option<StreamAudio>,
     speaking: bool,
+}
+
+/// A watched stream's sound, which we can mute for ourselves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamAudio {
+    /// The audio track paired with the stream's video.
+    track_id: u32,
+    muted: bool,
 }
 
 /// A tile's corner badge: its format (`1440p60 • AV1`) or a status, and the stats shown when it
@@ -146,6 +156,7 @@ impl EntmootApp {
                 aspect: aspect(width, height),
                 badge,
                 viewers: None,
+                audio: self.stream_audio(conn, track_id),
                 speaking,
             });
         }
@@ -183,12 +194,29 @@ impl EntmootApp {
                         .show_stream_info
                         .then(|| self.publish_badge(source, info, backend_label)),
                     viewers: conn.stream_viewer_names(info.video_track_id),
+                    audio: None,
                     speaking: self_speaking,
                 });
             }
         }
 
         tiles
+    }
+
+    /// The sound of someone else's stream `track_id`, if it has any, and whether we muted it.
+    fn stream_audio(&self, conn: &ConnectedServerState, track_id: u32) -> Option<StreamAudio> {
+        let info = conn
+            .video_streams
+            .iter()
+            .find(|s| s.video_track_id == track_id)?;
+        (info.audio_track_id != 0 && info.owner_user_id != conn.self_user.id).then(|| StreamAudio {
+            track_id: info.audio_track_id,
+            muted: self
+                .track_mutes
+                .get(&info.audio_track_id)
+                .copied()
+                .unwrap_or(false),
+        })
     }
 
     /// The badge of our own `source` stream: its format, and the encoder's live stats.
@@ -616,20 +644,24 @@ impl EntmootApp {
         .height(Length::Fill)
         .style(theme::video_tile_style);
 
-        let bar = container(
-            row![
-                text(owner).size(13).color(theme::TEXT_PRIMARY),
-                text("Esc to exit").size(11).color(theme::TEXT_MUTED),
-                button(text("Exit Fullscreen").size(12))
-                    .padding([4, 10])
-                    .style(theme::toggle_button(false, false))
-                    .on_press(Message::ExitStreamFullscreen),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        )
-        .padding([6, 10])
-        .style(theme::fullscreen_bar_style);
+        let mut controls = row![
+            text(owner).size(13).color(theme::TEXT_PRIMARY),
+            text("Esc to exit").size(11).color(theme::TEXT_MUTED),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if let Some(audio) = self.stream_audio(conn, fs.track_id) {
+            controls = controls.push(stream_mute_button(audio));
+        }
+        controls = controls.push(
+            button(text("Exit Fullscreen").size(12))
+                .padding([4, 10])
+                .style(theme::toggle_button(false, false))
+                .on_press(Message::ExitStreamFullscreen),
+        );
+        let bar = container(controls)
+            .padding([6, 10])
+            .style(theme::fullscreen_bar_style);
         let overlay = container(bar)
             .width(Length::Fill)
             .align_x(Alignment::End)
@@ -640,9 +672,9 @@ impl EntmootApp {
 }
 
 /// `tile`'s video in a rounded `width` × `height` frame (outlined green while its owner
-/// speaks), with its badge in the top left corner, who watches it in the top right (our own
-/// streams), its owner's name in the bottom left, and its controls in the bottom right while
-/// hovered.
+/// speaks), with its badge in the top left corner, who watches it (our own streams) or that we
+/// muted it in the top right, its owner's name in the bottom left, and its controls in the
+/// bottom right while hovered.
 fn view_tile_frame<'a>(
     tile: &ActiveVideoTile,
     width: f32,
@@ -693,6 +725,16 @@ fn view_tile_frame<'a>(
     if let Some(viewers) = &tile.viewers {
         base = base.push(corner(
             view_viewer_count(viewers, true),
+            Alignment::End,
+            Alignment::Start,
+        ));
+    }
+    if tile.audio.is_some_and(|audio| audio.muted) {
+        let muted = container(icons::icon(Icon::VolumeX, 13.0, theme::DANGER_RED))
+            .padding([4, 8])
+            .style(theme::video_overlay_pill_style);
+        base = base.push(corner(
+            super::with_tooltip(muted, "Stream muted for you", tooltip::Position::Bottom),
             Alignment::End,
             Alignment::Start,
         ));
@@ -812,8 +854,25 @@ fn view_badge<'a>(badge: &TileBadge) -> Element<'a, Message> {
     .into()
 }
 
-/// The controls shown over a hovered tile: spotlight, pop out, fullscreen, hide preview (on our
-/// own streams), and stop.
+/// The button muting or unmuting a watched stream's sound for us, red while muted.
+fn stream_mute_button<'a>(audio: StreamAudio) -> Element<'a, Message> {
+    let (icon, color, tip) = if audio.muted {
+        (Icon::VolumeX, theme::DANGER_RED, "Unmute Stream")
+    } else {
+        (Icon::Volume2, theme::TEXT_PRIMARY, "Mute Stream")
+    };
+    super::with_tooltip(
+        button(icons::icon(icon, 16.0, color))
+            .padding(6)
+            .style(theme::icon_button(audio.muted))
+            .on_press(Message::ToggleTrackMute(audio.track_id)),
+        tip,
+        tooltip::Position::Bottom,
+    )
+}
+
+/// The controls shown over a hovered tile: mute (watched streams with sound), spotlight, pop
+/// out, fullscreen, hide preview (on our own streams), and stop.
 fn view_tile_controls<'a>(tile: &ActiveVideoTile, chrome: TileChrome) -> Element<'a, Message> {
     let track_id = tile.track_id;
     let control = |icon: Icon, tip: &'a str, on_press: Message| {
@@ -828,6 +887,9 @@ fn view_tile_controls<'a>(tile: &ActiveVideoTile, chrome: TileChrome) -> Element
     };
 
     let mut bar = Row::new().spacing(2).align_y(Alignment::Center);
+    if let Some(audio) = tile.audio {
+        bar = bar.push(stream_mute_button(audio));
+    }
     if chrome.spotlight {
         bar = bar.push(control(
             Icon::Pin,
@@ -948,6 +1010,60 @@ mod tests {
         assert_eq!(badge.label, "1080p");
         assert!(badge.live);
         assert!(badge.details.contains(&("Decoder", "av1".to_string())));
+    }
+
+    #[test]
+    fn watched_streams_with_sound_can_be_muted_for_us() {
+        use entmoot_client_core::{ClientCommand, ClientUpdate};
+
+        let mut app = connected_app();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let with_sound = VideoStreamInfo {
+            video_track_id: 7,
+            audio_track_id: 8,
+            owner_user_id: "bob".into(),
+            owner_display_name: "Bob".into(),
+            ..VideoStreamInfo::default()
+        };
+        let silent = VideoStreamInfo {
+            video_track_id: 9,
+            owner_user_id: "carol".into(),
+            ..VideoStreamInfo::default()
+        };
+        let _ = app.update(Message::CoreUpdate(Box::new(
+            ClientUpdate::VideoStreamsUpdated(vec![with_sound, silent]),
+        )));
+        let _ = app.update(watching(7));
+        let _ = app.update(watching(9));
+        let audio = |app: &EntmootApp| -> Vec<Option<StreamAudio>> {
+            app.collect_video_tiles(app.voice_server().unwrap())
+                .iter()
+                .map(|tile| tile.audio)
+                .collect()
+        };
+        let unmuted = StreamAudio {
+            track_id: 8,
+            muted: false,
+        };
+        assert_eq!(audio(&app), [Some(unmuted), None]);
+
+        let _ = app.update(Message::ToggleTrackMute(8));
+        let muted = StreamAudio {
+            muted: true,
+            ..unmuted
+        };
+        assert_eq!(audio(&app), [Some(muted), None]);
+        assert!(matches!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [ClientCommand::SetTrackMuted {
+                track_id: 8,
+                muted: true
+            }]
+        ));
+        let _ = app.view(app.main_window);
     }
 
     #[test]
