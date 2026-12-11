@@ -225,14 +225,26 @@ impl EntmootApp {
                 .color(theme::TEXT_MUTED),
             );
 
-        let chat_column = column![
+        let mut chat_column: Element<'_, Message> = column![
             timeline_scroll,
             container(composer_col)
                 .width(Length::Fill)
                 .style(theme::voice_bar_style),
         ]
         .width(Length::Fill)
-        .height(Length::Fill);
+        .height(Length::Fill)
+        .into();
+        // Files dropped anywhere on the window go to this channel; the hint covers the chat.
+        if conn.files_hovering {
+            let drop_hint = container(
+                text(format!("Drop files to attach them to #{ch_name}"))
+                    .size(16)
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .center(Length::Fill)
+            .style(theme::drop_overlay_style);
+            chat_column = stack![chat_column, container(drop_hint).padding(16)].into();
+        }
 
         let mut body_row = Row::new()
             .width(Length::Fill)
@@ -243,22 +255,12 @@ impl EntmootApp {
             body_row = body_row.push(self.view_members_drawer(conn));
         }
 
-        let stage = column![header]
+        column![header]
             .push(banners)
             .push(body_row)
             .width(Length::Fill)
-            .height(Length::Fill);
-        if !conn.files_hovering {
-            return stage.into();
-        }
-        let drop_hint = container(
-            text(format!("Drop files to attach them to #{ch_name}"))
-                .size(16)
-                .color(theme::TEXT_PRIMARY),
-        )
-        .center(Length::Fill)
-        .style(theme::drop_overlay_style);
-        stack![stage, container(drop_hint).padding(16)].into()
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_chat_message<'a>(
