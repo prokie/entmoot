@@ -32,6 +32,7 @@ pub const BLOB_CHUNK_BYTES: usize = 64 * 1024;
 pub fn build_transport_config() -> TransportConfig {
     let mut cfg = build_base_transport_config();
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
+    cfg.datagram_send_buffer_size(16 * 1024);
     cfg
 }
 
@@ -43,6 +44,7 @@ pub fn build_transport_config() -> TransportConfig {
 pub fn build_server_transport_config() -> TransportConfig {
     let mut cfg = build_base_transport_config();
     cfg.max_concurrent_bidi_streams(VarInt::from_u32(1 + MAX_CONCURRENT_BLOB_STREAMS));
+    cfg.datagram_send_buffer_size(64 * 1024);
     cfg
 }
 
@@ -55,7 +57,6 @@ fn build_base_transport_config() -> TransportConfig {
     cfg.send_window(32 * 1024 * 1024);
 
     cfg.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
-    cfg.datagram_send_buffer_size(2 * 1024 * 1024);
 
     if let Ok(idle) = IdleTimeout::try_from(Duration::from_secs(30)) {
         cfg.max_idle_timeout(Some(idle));
