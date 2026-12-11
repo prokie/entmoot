@@ -189,10 +189,12 @@ pub enum ClientCommand {
         /// Files to upload.
         paths: Vec<PathBuf>,
     },
-    /// Upload the image on the clipboard as a PNG file, like [`Self::AttachFiles`]. Does nothing
-    /// if the clipboard holds no image.
-    AttachClipboardImage {
-        /// Text channel the image is for.
+    /// Attach what the clipboard holds: files copied in a file manager are reported with
+    /// [`ClientUpdate::FilesPasted`], to be attached with [`Self::AttachFiles`]; otherwise its
+    /// image is uploaded as a PNG file, like [`Self::AttachFiles`]. Does nothing if the
+    /// clipboard holds neither.
+    AttachClipboard {
+        /// Text channel the files or image are for.
         channel_id: String,
     },
     /// Stop an upload that is still running.
@@ -530,6 +532,14 @@ pub enum ClientUpdate {
     },
     /// Real-time text chat event broadcast by the server.
     ChatEvent(ChatEvent),
+    /// [`ClientCommand::AttachClipboard`] found files copied in a file manager. Attach them with
+    /// [`ClientCommand::AttachFiles`].
+    FilesPasted {
+        /// Text channel the files are for.
+        channel_id: String,
+        /// The copied files and folders.
+        paths: Vec<PathBuf>,
+    },
     /// A file to attach to the next message in a channel started uploading.
     UploadStarted {
         /// Names the upload in later updates.
@@ -2191,9 +2201,9 @@ impl ActorState {
                 }
             }
 
-            ClientCommand::AttachClipboardImage { channel_id } => {
+            ClientCommand::AttachClipboard { channel_id } => {
                 if let Some(conn) = self.servers.viewed.as_mut() {
-                    conn.attachments.upload_clipboard_image(&channel_id);
+                    conn.attachments.upload_clipboard(&channel_id);
                 }
             }
 

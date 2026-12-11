@@ -1,5 +1,5 @@
 //! Files attached to messages, as background tasks of one connection: uploads started from files
-//! or a clipboard image, images fetched and decoded for display, and attachments saved to disk.
+//! or the clipboard, images fetched and decoded for display, and attachments saved to disk.
 //! Each task reports through [`ClientUpdate`]s, and all of them stop when the connection ends.
 
 use std::collections::HashMap;
@@ -127,7 +127,8 @@ impl Attachments {
                 let filename = path
                     .file_name()
                     .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
-                let size_bytes = tokio::fs::metadata(&path).await.map_or(0, |m| m.len());
+                let metadata = tokio::fs::metadata(&path).await;
+                let size_bytes = metadata.as_ref().map_or(0, |m| m.len());
                 updates
                     .emit(ClientUpdate::UploadStarted {
                         upload_id,
@@ -136,6 +137,11 @@ impl Attachments {
                         size_bytes,
                     })
                     .await;
+                if metadata.is_ok_and(|m| m.is_dir()) {
+                    let error = "folders can't be attached".to_string();
+                    finish_upload(&updates, upload_id, Err(error)).await;
+                    return;
+                }
                 let progress = upload_progress(&updates, upload_id);
                 let result = upload_file(&blobs, &path, progress)
                     .await
@@ -146,18 +152,28 @@ impl Attachments {
         }
     }
 
-    /// Uploads the image on the clipboard, as PNG, to attach to the next message in
-    /// `channel_id`. Does nothing if the clipboard holds no image.
-    pub(crate) fn upload_clipboard_image(&mut self, channel_id: &str) {
+    /// Attaches what the clipboard holds to the next message in `channel_id`. Files copied in
+    /// a file manager are reported with [`ClientUpdate::FilesPasted`], to be attached like
+    /// dropped ones; they come first because file managers may add an icon as an image.
+    /// Otherwise the image on the clipboard is uploaded as PNG. Does nothing if the clipboard
+    /// holds neither.
+    pub(crate) fn upload_clipboard(&mut self, channel_id: &str) {
         let upload_id = NEXT_UPLOAD_ID.fetch_add(1, Ordering::Relaxed);
         let blobs = self.blobs.clone();
         let updates = self.updates.clone();
         let channel_id = channel_id.to_string();
         let task = self.spawn(async move {
-            let png = match tokio::task::spawn_blocking(read_clipboard_png).await {
-                Ok(Ok(Some(png))) => Bytes::from(png),
-                Ok(Ok(None)) => {
-                    debug!("the clipboard holds no image to attach");
+            let png = match tokio::task::spawn_blocking(read_clipboard).await {
+                Ok(Ok(Clipboard::Files(paths))) => {
+                    debug!(files = paths.len(), "files pasted from the clipboard");
+                    updates
+                        .emit(ClientUpdate::FilesPasted { channel_id, paths })
+                        .await;
+                    return;
+                }
+                Ok(Ok(Clipboard::Image(png))) => Bytes::from(png),
+                Ok(Ok(Clipboard::Nothing)) => {
+                    debug!("the clipboard holds no files or image to attach");
                     return;
                 }
                 Ok(Err(e)) => {
@@ -300,12 +316,27 @@ async fn finish_upload(
     updates.emit(update).await;
 }
 
-/// The image on the clipboard encoded as PNG, or `None` if there is none.
-fn read_clipboard_png() -> Result<Option<Vec<u8>>, String> {
+/// What the clipboard holds to attach.
+enum Clipboard {
+    /// Files copied in a file manager.
+    Files(Vec<PathBuf>),
+    /// An image, encoded as PNG.
+    Image(Vec<u8>),
+    Nothing,
+}
+
+/// Reads the files on the clipboard, or else its image.
+fn read_clipboard() -> Result<Clipboard, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    match clipboard.get().file_list() {
+        // An empty list is a URI list without local files, such as a copied link.
+        Ok(paths) if !paths.is_empty() => return Ok(Clipboard::Files(paths)),
+        Ok(_) | Err(arboard::Error::ContentNotAvailable) => {}
+        Err(e) => debug!(error = %e, "failed to read files from the clipboard"),
+    }
     let image = match clipboard.get_image() {
         Ok(image) => image,
-        Err(arboard::Error::ContentNotAvailable) => return Ok(None),
+        Err(arboard::Error::ContentNotAvailable) => return Ok(Clipboard::Nothing),
         Err(e) => return Err(e.to_string()),
     };
     let (width, height) = (
@@ -317,7 +348,7 @@ fn read_clipboard_png() -> Result<Option<Vec<u8>>, String> {
     let mut png = Vec::new();
     rgba.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
         .map_err(|e| e.to_string())?;
-    Ok(Some(png))
+    Ok(Clipboard::Image(png))
 }
 
 /// The directory in the image cache under `cache_root` for the server named `server` (any

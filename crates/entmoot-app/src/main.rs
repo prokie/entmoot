@@ -167,6 +167,9 @@ enum Message {
     ShowVoiceStage,
     ToggleMembersDrawer,
     ChatDraftChanged(String),
+    /// Ctrl+V (Cmd+V) in the composer: the draft with the clipboard's text pasted. The
+    /// clipboard's files or image are attached too.
+    ChatDraftPasted(String),
     SendChat,
     LoadOlderMessages,
     StartReply {
@@ -200,7 +203,7 @@ enum Message {
     PickFiles,
     /// Files chosen in the file picker or dropped on the window, to attach.
     AttachFiles(Vec<PathBuf>),
-    /// Ctrl+V (Cmd+V): attaches the clipboard's image, if it holds one.
+    /// Ctrl+V (Cmd+V) outside any text field: attaches the clipboard's files or image.
     PasteShortcut,
     /// Removes an upload from the composer, cancelling it if it is still sending.
     RemoveUpload(UploadId),
@@ -369,6 +372,13 @@ enum ActiveStage {
     VoiceStage,
 }
 
+/// A paste into the composer: the channel's draft before it and after it.
+struct ComposerPaste {
+    channel_id: String,
+    before: String,
+    after: String,
+}
+
 struct ConnectedServerState {
     server_name: String,
     host: String,
@@ -424,6 +434,9 @@ struct ConnectedServerState {
     image_viewer: Option<AttachmentInfo>,
     /// Whether files are being dragged over the main window.
     files_hovering: bool,
+    /// The latest paste into the composer, undone if the clipboard held files: file managers
+    /// also put their paths or names there as text.
+    composer_paste: Option<ComposerPaste>,
     /// While the core reconnects after the connection dropped: the attempt under way (`0`
     /// before the first).
     reconnect_attempt: Option<u32>,
@@ -1416,6 +1429,19 @@ impl EntmootApp {
                     conn.chat.set_draft(&ch_id, value);
                 }
             }
+            Message::ChatDraftPasted(value) => {
+                if let Some(conn) = self.connected.as_mut()
+                    && let Some(channel_id) = conn.selected_text_channel.clone()
+                {
+                    conn.composer_paste = Some(ComposerPaste {
+                        channel_id: channel_id.clone(),
+                        before: conn.chat.draft(&channel_id).to_string(),
+                        after: value.clone(),
+                    });
+                    conn.chat.set_draft(&channel_id, value);
+                    self.send_cmd(ClientCommand::AttachClipboard { channel_id });
+                }
+            }
             Message::SendChat => {
                 let pending = self.connected.as_mut().and_then(|conn| {
                     // The core drops requests while it reconnects; the draft waits.
@@ -1469,12 +1495,15 @@ impl EntmootApp {
             }
             Message::AttachFiles(paths) => self.attach_files(paths),
             Message::PasteShortcut => {
-                let editing = self
-                    .connected
-                    .as_ref()
-                    .is_some_and(|c| c.chat.editing.is_some());
-                if !editing && let Some(channel_id) = self.visible_text_channel_id() {
-                    self.send_cmd(ClientCommand::AttachClipboardImage { channel_id });
+                let Some(conn) = self.connected.as_mut() else {
+                    return Task::none();
+                };
+                // This paste put no text in the composer, so nothing is undone if it holds files.
+                conn.composer_paste = None;
+                if conn.chat.editing.is_none()
+                    && let Some(channel_id) = self.visible_text_channel_id()
+                {
+                    self.send_cmd(ClientCommand::AttachClipboard { channel_id });
                 }
             }
             Message::RemoveUpload(upload_id) => {
@@ -2375,6 +2404,7 @@ impl EntmootApp {
                     animation_now: Instant::now(),
                     image_viewer: None,
                     files_hovering: false,
+                    composer_paste: None,
                     reconnect_attempt: None,
                 });
 
@@ -2798,6 +2828,18 @@ impl EntmootApp {
                     return self.apply_chat_outcome(outcome);
                 }
             }
+            ClientUpdate::FilesPasted { channel_id, paths } => {
+                let Some(conn) = self.connected.as_mut() else {
+                    return Task::none();
+                };
+                if let Some(paste) = conn.composer_paste.take()
+                    && paste.channel_id == channel_id
+                    && conn.chat.draft(&channel_id) == paste.after
+                {
+                    conn.chat.set_draft(&channel_id, paste.before);
+                }
+                self.send_cmd(ClientCommand::AttachFiles { channel_id, paths });
+            }
             ClientUpdate::UploadStarted {
                 upload_id,
                 channel_id,
@@ -3000,11 +3042,11 @@ fn profile_store() -> ClientProfileStore {
 }
 
 /// Window and keyboard events while connected: dragging files over a window and dropping
-/// them, Ctrl+V (Cmd+V on macOS) even while the composer has focus, Esc closing the image
+/// them, Ctrl+V (Cmd+V on macOS) outside text fields, Esc closing the image
 /// viewer, and windows gaining and losing focus (animations pause without it).
 fn connected_window_event(
     event: iced::Event,
-    _status: event::Status,
+    status: event::Status,
     window_id: window::Id,
 ) -> Option<Message> {
     match event {
@@ -3021,11 +3063,18 @@ fn connected_window_event(
         iced::Event::Window(window::Event::FileDropped(path)) => {
             Some(Message::FileDropped(window_id, path))
         }
+        // A text field that has focus pastes by itself; the composer then sends
+        // `ChatDraftPasted`.
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Character(c),
             modifiers,
             ..
-        }) if modifiers.command() && c.eq_ignore_ascii_case("v") => Some(Message::PasteShortcut),
+        }) if modifiers.command()
+            && c.eq_ignore_ascii_case("v")
+            && status == event::Status::Ignored =>
+        {
+            Some(Message::PasteShortcut)
+        }
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(keyboard::key::Named::Escape),
             ..
@@ -3889,6 +3938,68 @@ mod tests {
             [ClientCommand::CancelUpload { upload_id: 20 }]
         ));
         assert!(app.error_banner.is_some());
+    }
+
+    #[test]
+    fn pasted_files_are_attached_without_their_text() {
+        let mut app = connected_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let general = ChannelInfo {
+            id: "general".into(),
+            name: "general".into(),
+            kind: ChannelKind::ChannelText as i32,
+            ..ChannelInfo::default()
+        };
+        let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![general])));
+        let _ = app.update(Message::SelectTextChannel("general".into()));
+        let _ = app.update(Message::ChatDraftChanged("see ".into()));
+        sent_commands(&mut rx);
+        let draft = |app: &EntmootApp| {
+            app.connected
+                .as_ref()
+                .unwrap()
+                .chat
+                .draft("general")
+                .to_string()
+        };
+        let pasted = || {
+            core_update(ClientUpdate::FilesPasted {
+                channel_id: "general".into(),
+                paths: vec![PathBuf::from("/tmp/a.txt")],
+            })
+        };
+        let attached = |sent: &[ClientCommand]| {
+            matches!(
+                sent,
+                [ClientCommand::AttachFiles { channel_id, paths }]
+                    if channel_id == "general" && paths == &[PathBuf::from("/tmp/a.txt")]
+            )
+        };
+
+        // A file manager also put the path on the clipboard as text: it leaves the draft.
+        let _ = app.update(Message::ChatDraftPasted("see /tmp/a.txt".into()));
+        assert!(matches!(
+            sent_commands(&mut rx).as_slice(),
+            [ClientCommand::AttachClipboard { channel_id }] if channel_id == "general"
+        ));
+        let _ = app.update(pasted());
+        assert!(attached(&sent_commands(&mut rx)));
+        assert_eq!(draft(&app), "see ");
+
+        // Text typed after the paste stays.
+        let _ = app.update(Message::ChatDraftPasted("see /tmp/a.txt".into()));
+        let _ = app.update(Message::ChatDraftChanged("see /tmp/a.txt!".into()));
+        let _ = app.update(pasted());
+        assert_eq!(draft(&app), "see /tmp/a.txt!");
+
+        // Text pasted earlier stays when files are pasted outside the composer.
+        let _ = app.update(Message::ChatDraftPasted("pasted text".into()));
+        let _ = app.update(Message::PasteShortcut);
+        sent_commands(&mut rx);
+        let _ = app.update(pasted());
+        assert!(attached(&sent_commands(&mut rx)));
+        assert_eq!(draft(&app), "pasted text");
     }
 
     #[test]

@@ -208,6 +208,7 @@ impl EntmootApp {
                     attach_btn,
                     text_input(&format!("Message #{ch_name} (Markdown supported)…"), draft)
                         .on_input(Message::ChatDraftChanged)
+                        .on_paste(Message::ChatDraftPasted)
                         .on_submit(Message::SendChat)
                         .padding(10)
                         .width(Length::Fill),
@@ -219,7 +220,7 @@ impl EntmootApp {
             .push(
                 text(
                     "Enter to send  •  **bold**  *italic*  `code`  > quote  •  \
-                     Drop files or paste images to attach",
+                     Drop or paste files to attach",
                 )
                 .size(11)
                 .color(theme::TEXT_MUTED),
