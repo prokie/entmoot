@@ -1,11 +1,10 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+mod common;
+
 use std::time::Duration;
 
+use common::{TestServer, first_channel};
 use entmoot_client_core::{ClientError, ClientIdentity, ClientSession, ServerEvent};
-use entmoot_proto::invite::InviteUri;
-use entmoot_proto::wire::{ChannelKind, ChatEvent, ClientCapabilities, Role, chat_event};
-use entmoot_server::config::ServerConfig;
-use tempfile::tempdir;
+use entmoot_proto::wire::{ChannelKind, ChatEvent, Role, chat_event};
 use tokio::time::timeout;
 
 /// Next chat event, skipping the presence updates every client gets.
@@ -25,58 +24,23 @@ async fn recv_chat_event(session: &mut ClientSession) -> ChatEvent {
 
 #[tokio::test]
 async fn persistent_chat_realtime_sync_moderation_pagination_and_read_states() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "ChatSyncTest".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
-
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-    let reconnect_uri = InviteUri::new("127.0.0.1", port, Some(server.fingerprint()), None);
-
-    let alice_id = ClientIdentity::generate();
+    let server = TestServer::start("ChatSyncTest").await;
     let bob_id = ClientIdentity::generate();
 
-    let mut alice = ClientSession::connect(
-        &owner_uri,
-        &alice_id,
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
+    let mut alice = server.connect_owner("Alice").await;
     let inv = alice.create_invite(Role::Member, 1, 0).await.unwrap();
     // Invites carry the server's public address so the app can share them outside localhost.
     assert_eq!(
         (inv.public_host.as_str(), inv.public_port),
-        ("127.0.0.1", u32::from(port))
+        ("127.0.0.1", u32::from(server.port()))
     );
-    let bob_uri = InviteUri::new(
-        "127.0.0.1",
-        port,
-        Some(server.fingerprint()),
-        Some(inv.code),
-    );
-    let mut bob = ClientSession::connect(&bob_uri, &bob_id, "Bob", ClientCapabilities::default())
-        .await
-        .unwrap();
+    let mut bob = server
+        .connect(&server.uri(Some(inv.code)), &bob_id, "Bob")
+        .await;
 
     let channels = alice.list_channels().await.unwrap();
-    let text_channel = channels
-        .iter()
-        .find(|c| c.kind == ChannelKind::ChannelText as i32)
-        .unwrap()
-        .clone();
-    let voice_channel = channels
-        .iter()
-        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
-        .unwrap()
-        .clone();
+    let text_channel = first_channel(&channels, ChannelKind::ChannelText);
+    let voice_channel = first_channel(&channels, ChannelKind::ChannelVoice);
 
     // 1. Validation: sending to a voice channel or sending empty text is rejected.
     let err = alice
@@ -251,14 +215,7 @@ async fn persistent_chat_realtime_sync_moderation_pagination_and_read_states() {
     bob.mark_read(&text_channel.id, &latest_id).await.unwrap();
     bob.close().await;
 
-    let bob_reconnected = ClientSession::connect(
-        &reconnect_uri,
-        &bob_id,
-        "Bob",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
+    let bob_reconnected = server.connect(&server.uri(None), &bob_id, "Bob").await;
     let rs = bob_reconnected
         .initial_read_states()
         .iter()

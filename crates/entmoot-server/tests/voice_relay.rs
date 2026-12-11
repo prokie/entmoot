@@ -1,15 +1,13 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+mod common;
+
 use std::time::Duration;
 
+use common::{TestServer, first_channel};
 use entmoot_client_core::{ClientError, ClientIdentity, ClientSession, ServerEvent};
-use entmoot_proto::invite::InviteUri;
 use entmoot_proto::media::{AudioCodecId, AudioPacketHeader};
 use entmoot_proto::wire::{
-    ChannelKind, ClientCapabilities, Role, VoiceChannelParticipants, VoiceRoomEvent,
-    voice_room_event,
+    ChannelKind, VoiceChannelParticipants, VoiceRoomEvent, voice_room_event,
 };
-use entmoot_server::config::ServerConfig;
-use tempfile::tempdir;
 use tokio::time::timeout;
 
 /// Next event, skipping the voice channel participant updates every client gets.
@@ -54,50 +52,13 @@ async fn expect_active_speakers(session: &mut ClientSession, expected: &[String]
 
 #[tokio::test]
 async fn two_client_quic_voice_room_and_datagram_relay() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "VoiceRelay".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
-
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-
-    let alice_id = ClientIdentity::generate();
-    let bob_id = ClientIdentity::generate();
-
-    let mut alice = ClientSession::connect(
-        &owner_uri,
-        &alice_id,
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
-    let member_inv = alice.create_invite(Role::Member, 1, 0).await.unwrap();
-    let bob_uri = InviteUri::new(
-        "127.0.0.1",
-        port,
-        Some(server.fingerprint()),
-        Some(member_inv.code),
-    );
-    let mut bob = ClientSession::connect(&bob_uri, &bob_id, "Bob", ClientCapabilities::default())
-        .await
-        .unwrap();
+    let server = TestServer::start("VoiceRelay").await;
+    let mut alice = server.connect_owner("Alice").await;
+    let mut bob = server.connect_member(&mut alice, "Bob").await;
 
     let channels = alice.list_channels().await.unwrap();
-    let text_channel = channels
-        .iter()
-        .find(|c| c.kind == ChannelKind::ChannelText as i32)
-        .unwrap();
-    let voice_channel = channels
-        .iter()
-        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
-        .unwrap();
+    let text_channel = first_channel(&channels, ChannelKind::ChannelText);
+    let voice_channel = first_channel(&channels, ChannelKind::ChannelVoice);
 
     // 1. Joining a text channel must be rejected.
     let err = alice
@@ -220,49 +181,15 @@ async fn two_client_quic_voice_room_and_datagram_relay() {
 
 #[tokio::test]
 async fn reconnected_client_stays_in_voice_when_old_connection_closes() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "ReconnectVoice".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
-
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-    let reconnect_uri = InviteUri::new("127.0.0.1", port, Some(server.fingerprint()), None);
-
+    let server = TestServer::start("ReconnectVoice").await;
     let alice_id = ClientIdentity::generate();
-    let bob_id = ClientIdentity::generate();
+    let mut alice_old = server
+        .connect(&server.owner_uri(), &alice_id, "Alice")
+        .await;
+    let mut bob = server.connect_member(&mut alice_old, "Bob").await;
 
-    let mut alice_old = ClientSession::connect(
-        &owner_uri,
-        &alice_id,
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
-    let inv = alice_old.create_invite(Role::Member, 1, 0).await.unwrap();
-    let bob_uri = InviteUri::new(
-        "127.0.0.1",
-        port,
-        Some(server.fingerprint()),
-        Some(inv.code),
-    );
-    let mut bob = ClientSession::connect(&bob_uri, &bob_id, "Bob", ClientCapabilities::default())
-        .await
-        .unwrap();
-
-    let voice_channel = alice_old
-        .list_channels()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
-        .unwrap();
+    let channels = alice_old.list_channels().await.unwrap();
+    let voice_channel = first_channel(&channels, ChannelKind::ChannelVoice);
 
     let _ = alice_old
         .join_voice(&voice_channel.id, false, false)
@@ -274,14 +201,7 @@ async fn reconnected_client_stays_in_voice_when_old_connection_closes() {
         .unwrap();
 
     // Alice reconnects on a fresh QUIC connection and rejoins voice while the old connection lingers.
-    let mut alice_new = ClientSession::connect(
-        &reconnect_uri,
-        &alice_id,
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
+    let mut alice_new = server.connect(&server.uri(None), &alice_id, "Alice").await;
     let new_join = alice_new
         .join_voice(&voice_channel.id, false, false)
         .await
@@ -316,50 +236,16 @@ async fn reconnected_client_stays_in_voice_when_old_connection_closes() {
 
 #[tokio::test]
 async fn voice_channel_participants_are_visible_without_joining() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "VoiceLobby".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-
-    let mut alice = ClientSession::connect(
-        &owner_uri,
-        &ClientIdentity::generate(),
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
-    let invite = alice.create_invite(Role::Member, 2, 0).await.unwrap();
-    let member_uri = InviteUri::new(
-        "127.0.0.1",
-        port,
-        Some(server.fingerprint()),
-        Some(invite.code),
-    );
-    let mut carol = ClientSession::connect(
-        &member_uri,
-        &ClientIdentity::generate(),
-        "Carol",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
+    let server = TestServer::start("VoiceLobby").await;
+    let mut alice = server.connect_owner("Alice").await;
+    let member_uri = server.invite(&mut alice, 2).await;
+    let mut carol = server
+        .connect(&member_uri, &ClientIdentity::generate(), "Carol")
+        .await;
     assert!(carol.initial_voice_channels().is_empty());
 
-    let voice_channel = alice
-        .list_channels()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
-        .unwrap();
+    let channels = alice.list_channels().await.unwrap();
+    let voice_channel = first_channel(&channels, ChannelKind::ChannelVoice);
     let alice_id = alice.self_user().id.clone();
 
     // Carol is not in voice but sees Alice join, mute and leave.
@@ -373,14 +259,9 @@ async fn voice_channel_participants_are_visible_without_joining() {
     assert_eq!(people, vec![&alice_id]);
 
     // Someone connecting now gets the occupied channel in their auth snapshot.
-    let dave = ClientSession::connect(
-        &member_uri,
-        &ClientIdentity::generate(),
-        "Dave",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
+    let dave = server
+        .connect(&member_uri, &ClientIdentity::generate(), "Dave")
+        .await;
     let snapshot = dave.initial_voice_channels();
     assert_eq!(snapshot.len(), 1);
     assert_eq!(snapshot[0].channel_id, voice_channel.id);

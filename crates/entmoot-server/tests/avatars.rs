@@ -1,14 +1,13 @@
+mod common;
+
 use std::io::Cursor;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use entmoot_client_core::{BlobTransport, ClientError, ClientIdentity, ClientSession, ServerEvent};
+use common::{TestServer, is_stored, rejection_code};
+use entmoot_client_core::{BlobTransport, ClientIdentity, ClientSession, ServerEvent};
 use entmoot_proto::blob::BlobHash;
-use entmoot_proto::invite::InviteUri;
-use entmoot_proto::wire::{ClientCapabilities, Role, UserInfo};
-use entmoot_server::config::ServerConfig;
+use entmoot_proto::wire::UserInfo;
 use image::{ImageBuffer, ImageFormat, Rgb};
-use tempfile::tempdir;
 use tokio::time::timeout;
 
 /// The next profile update of `user_id`, skipping other events.
@@ -23,22 +22,6 @@ async fn next_update_of(session: &mut ClientSession, user_id: &str) -> UserInfo 
         {
             return user;
         }
-    }
-}
-
-fn rejection_code<T: std::fmt::Debug>(result: Result<T, ClientError>) -> String {
-    match result {
-        Err(ClientError::ServerRejected { code, .. }) => code,
-        other => panic!("expected a server rejection, got {other:?}"),
-    }
-}
-
-/// Whether the server still stores blob `hash`.
-async fn is_stored(blobs: &BlobTransport, hash: BlobHash) -> bool {
-    match blobs.download(hash, &mut Vec::new(), |_| {}).await {
-        Ok(_) => true,
-        Err(ClientError::ServerRejected { code, .. }) if code == "NOT_FOUND" => false,
-        Err(e) => panic!("download failed: {e:?}"),
     }
 }
 
@@ -59,45 +42,14 @@ async fn upload(blobs: &BlobTransport, bytes: &[u8]) -> BlobHash {
 
 #[tokio::test]
 async fn members_set_avatars_that_everyone_sees() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "Avatars".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-    let returning_uri = InviteUri::new("127.0.0.1", port, Some(server.fingerprint()), None);
-
+    let server = TestServer::start("Avatars").await;
     let alice_id = ClientIdentity::generate();
-    let mut alice = ClientSession::connect(
-        &owner_uri,
-        &alice_id,
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
+    let mut alice = server
+        .connect(&server.owner_uri(), &alice_id, "Alice")
+        .await;
     let alice_user_id = alice.self_user().id.clone();
     assert_eq!(alice.self_user().avatar_hash, None);
-    let invite = alice.create_invite(Role::Member, 1, 0).await.unwrap();
-    let bob_uri = InviteUri::new(
-        "127.0.0.1",
-        port,
-        Some(server.fingerprint()),
-        Some(invite.code),
-    );
-    let mut bob = ClientSession::connect(
-        &bob_uri,
-        &ClientIdentity::generate(),
-        "Bob",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
+    let mut bob = server.connect_member(&mut alice, "Bob").await;
 
     let mut png = Vec::new();
     ImageBuffer::from_fn(600, 400, |x, y| Rgb([(x / 3) as u8, (y / 2) as u8, 80]))
@@ -140,14 +92,7 @@ async fn members_set_avatars_that_everyone_sees() {
     );
 
     // Others learn it when connecting, and so do we.
-    let returning = ClientSession::connect(
-        &returning_uri,
-        &alice_id,
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
+    let returning = server.connect(&server.uri(None), &alice_id, "Alice").await;
     assert_eq!(
         returning.self_user().avatar_hash.as_deref(),
         Some(avatar.as_str())

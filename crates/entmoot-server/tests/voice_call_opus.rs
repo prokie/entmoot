@@ -1,18 +1,17 @@
+mod common;
+
 use std::f32::consts::TAU;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::{TestServer, first_channel};
 use entmoot_audio::{
     AudioBackend, AudioIoError, AudioProfile, CaptureStream, FrameDurationMode, InputMode,
     JitterBufferConfig, PlaybackStream, SAMPLE_RATE, StopHandle, StreamConfig, StreamTelemetry,
     VoiceDspConfig,
 };
-use entmoot_client_core::{ClientIdentity, ClientSession, VoiceCallEngine, VoiceEngineConfig};
-use entmoot_proto::invite::InviteUri;
-use entmoot_proto::wire::{ChannelKind, ClientCapabilities, Role};
-use entmoot_server::config::ServerConfig;
-use tempfile::tempdir;
+use entmoot_client_core::{VoiceCallEngine, VoiceEngineConfig};
+use entmoot_proto::wire::ChannelKind;
 
 struct NoopStop;
 impl StopHandle for NoopStop {}
@@ -153,48 +152,12 @@ fn rms(samples: &[f32]) -> f32 {
 
 #[tokio::test]
 async fn two_clients_stream_real_48khz_stereo_opus_over_quic() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "OpusCallTest".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
+    let server = TestServer::start("OpusCallTest").await;
+    let mut alice = server.connect_owner("Alice").await;
+    let mut bob = server.connect_member(&mut alice, "Bob").await;
 
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-
-    let alice_id = ClientIdentity::generate();
-    let bob_id = ClientIdentity::generate();
-
-    let mut alice = ClientSession::connect(
-        &owner_uri,
-        &alice_id,
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
-    let inv = alice.create_invite(Role::Member, 1, 0).await.unwrap();
-    let bob_uri = InviteUri::new(
-        "127.0.0.1",
-        port,
-        Some(server.fingerprint()),
-        Some(inv.code),
-    );
-    let mut bob = ClientSession::connect(&bob_uri, &bob_id, "Bob", ClientCapabilities::default())
-        .await
-        .unwrap();
-
-    let voice_channel = alice
-        .list_channels()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
-        .unwrap();
+    let channels = alice.list_channels().await.unwrap();
+    let voice_channel = first_channel(&channels, ChannelKind::ChannelVoice);
 
     let alice_join = alice
         .join_voice(&voice_channel.id, false, false)
@@ -350,48 +313,12 @@ fn stereo_broadband_frame(seed: &mut u64, samples_per_ch: usize) -> Vec<f32> {
 
 #[tokio::test]
 async fn high_bitrate_510kbps_fits_quic_mtu_and_ptt_pauses_avoid_plc() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "MtuAndDtxTest".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
+    let server = TestServer::start("MtuAndDtxTest").await;
+    let mut alice = server.connect_owner("Alice").await;
+    let mut bob = server.connect_member(&mut alice, "Bob").await;
 
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-
-    let alice_id = ClientIdentity::generate();
-    let bob_id = ClientIdentity::generate();
-
-    let mut alice = ClientSession::connect(
-        &owner_uri,
-        &alice_id,
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
-    let inv = alice.create_invite(Role::Member, 1, 0).await.unwrap();
-    let bob_uri = InviteUri::new(
-        "127.0.0.1",
-        port,
-        Some(server.fingerprint()),
-        Some(inv.code),
-    );
-    let mut bob = ClientSession::connect(&bob_uri, &bob_id, "Bob", ClientCapabilities::default())
-        .await
-        .unwrap();
-
-    let voice_channel = alice
-        .list_channels()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
-        .unwrap();
+    let channels = alice.list_channels().await.unwrap();
+    let voice_channel = first_channel(&channels, ChannelKind::ChannelVoice);
 
     let alice_join = alice
         .join_voice(&voice_channel.id, false, false)
@@ -537,48 +464,11 @@ async fn send_tone(
 
 #[tokio::test]
 async fn unplugged_microphone_and_speakers_are_reopened_mid_call() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "HotplugTest".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-
-    let mut alice = ClientSession::connect(
-        &owner_uri,
-        &ClientIdentity::generate(),
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
-    let inv = alice.create_invite(Role::Member, 1, 0).await.unwrap();
-    let bob_uri = InviteUri::new(
-        "127.0.0.1",
-        port,
-        Some(server.fingerprint()),
-        Some(inv.code),
-    );
-    let mut bob = ClientSession::connect(
-        &bob_uri,
-        &ClientIdentity::generate(),
-        "Bob",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
-    let voice_channel = alice
-        .list_channels()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
-        .unwrap();
+    let server = TestServer::start("HotplugTest").await;
+    let mut alice = server.connect_owner("Alice").await;
+    let mut bob = server.connect_member(&mut alice, "Bob").await;
+    let channels = alice.list_channels().await.unwrap();
+    let voice_channel = first_channel(&channels, ChannelKind::ChannelVoice);
     let alice_join = alice
         .join_voice(&voice_channel.id, false, false)
         .await

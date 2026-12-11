@@ -1,14 +1,11 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+mod common;
+
 use std::time::Duration;
 
+use common::{TestServer, rejection_code};
 use entmoot_client_core::blobs::{download_file, upload_file};
-use entmoot_client_core::{
-    BlobTransport, BlobUploadOutcome, ClientError, ClientIdentity, ClientSession,
-};
+use entmoot_client_core::{BlobTransport, BlobUploadOutcome, ClientError};
 use entmoot_proto::blob::BlobHash;
-use entmoot_proto::wire::ClientCapabilities;
-use entmoot_server::config::ServerConfig;
-use tempfile::tempdir;
 use tokio::task::JoinSet;
 
 const MIB: u64 = 1 << 20;
@@ -26,13 +23,6 @@ fn data(seed: &[u8], len: usize) -> Vec<u8> {
 
 fn hash_of(data: &[u8]) -> BlobHash {
     BlobHash::from_bytes(*blake3::hash(data).as_bytes())
-}
-
-fn rejection_code<T: std::fmt::Debug>(result: Result<T, ClientError>) -> String {
-    match result {
-        Err(ClientError::ServerRejected { code, .. }) => code,
-        other => panic!("expected a server rejection, got {other:?}"),
-    }
 }
 
 /// Whether the server accepted an upload of `size` bytes: the test stops before sending any,
@@ -61,32 +51,19 @@ async fn accepted_soon(blobs: &BlobTransport, size: u64) -> bool {
 
 #[tokio::test]
 async fn blobs_upload_deduplicate_download_and_respect_limits() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "Blobs".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().join("server"),
-        max_file_size_mb: 2048,
-        blob_quota_gb: 1,
-        ..ServerConfig::default()
-    };
-    let blobs_dir = cfg.blobs_dir();
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-    let session = ClientSession::connect(
-        &owner_uri,
-        &ClientIdentity::generate(),
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
+    let server = TestServer::start_with("Blobs", |cfg| {
+        cfg.max_file_size_mb = 2048;
+        cfg.blob_quota_gb = 1;
+    })
+    .await;
+    let dir = server.scratch_dir();
+    let blobs_dir = server.config().blobs_dir();
+    let session = server.connect_owner("Alice").await;
     let blobs = session.blob_transport();
 
     // A file is uploaded once; the second upload is recognized and sends nothing.
     let original = data(b"original", 3 * MIB as usize + 123);
-    let path = dir.path().join("clip.bin");
+    let path = dir.join("clip.bin");
     std::fs::write(&path, &original).unwrap();
     let mut last_progress = 0;
     let uploaded = upload_file(&blobs, &path, |sent| last_progress = sent)
@@ -102,7 +79,7 @@ async fn blobs_upload_deduplicate_download_and_respect_limits() {
     assert_eq!(again.outcome, BlobUploadOutcome::AlreadyStored);
 
     // It downloads intact.
-    let dest = dir.path().join("downloaded.bin");
+    let dest = dir.join("downloaded.bin");
     let size = download_file(&blobs, uploaded.hash, &dest, |_| {})
         .await
         .unwrap();
@@ -178,13 +155,13 @@ async fn blobs_upload_deduplicate_download_and_respect_limits() {
     let mut corrupted = original.clone();
     corrupted[1000] ^= 0xff;
     std::fs::write(&stored, &corrupted).unwrap();
-    let bad_dest = dir.path().join("corrupted.bin");
+    let bad_dest = dir.join("corrupted.bin");
     assert!(matches!(
         download_file(&blobs, uploaded.hash, &bad_dest, |_| {}).await,
         Err(ClientError::BlobHashMismatch)
     ));
     assert!(!bad_dest.exists());
-    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+    let leftovers: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))

@@ -1,19 +1,16 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+mod common;
+
 use std::time::Duration;
 
+use common::{TestServer, first_channel, is_stored, rejection_code};
 use entmoot_client_core::blobs::upload_file;
 use entmoot_client_core::{
-    BlobTransport, BlobUploadOutcome, ClientError, ClientIdentity, ClientSession, ServerEvent,
-    load_image, save_blob, server_cache_dir,
+    BlobUploadOutcome, ClientError, ClientSession, ServerEvent, load_image, save_blob,
+    server_cache_dir,
 };
 use entmoot_proto::blob::BlobHash;
-use entmoot_proto::invite::InviteUri;
-use entmoot_proto::wire::{
-    AttachmentInfo, ChannelKind, ChatMessage, ClientCapabilities, NewAttachment, Role, chat_event,
-};
-use entmoot_server::config::ServerConfig;
+use entmoot_proto::wire::{AttachmentInfo, ChannelKind, ChatMessage, NewAttachment, chat_event};
 use image::{Delay, Frame, ImageBuffer, ImageFormat, Rgb, Rgba, RgbaImage};
-use tempfile::tempdir;
 use tokio::time::timeout;
 
 /// The next message created, skipping other events.
@@ -31,13 +28,6 @@ async fn next_message_created(session: &mut ClientSession) -> ChatMessage {
     }
 }
 
-fn rejection_code<T: std::fmt::Debug>(result: Result<T, ClientError>) -> String {
-    match result {
-        Err(ClientError::ServerRejected { code, .. }) => code,
-        other => panic!("expected a server rejection, got {other:?}"),
-    }
-}
-
 fn attach(hash: BlobHash, filename: &str) -> NewAttachment {
     NewAttachment {
         blake3_hash: hash.to_string(),
@@ -47,56 +37,20 @@ fn attach(hash: BlobHash, filename: &str) -> NewAttachment {
 
 #[tokio::test]
 async fn uploaded_files_attach_to_messages_with_image_thumbnails() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "Attachments".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().join("server"),
-        ..ServerConfig::default()
-    };
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-    let mut alice = ClientSession::connect(
-        &owner_uri,
-        &ClientIdentity::generate(),
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
-    let invite = alice.create_invite(Role::Member, 1, 0).await.unwrap();
-    let bob_uri = InviteUri::new(
-        "127.0.0.1",
-        port,
-        Some(server.fingerprint()),
-        Some(invite.code),
-    );
-    let mut bob = ClientSession::connect(
-        &bob_uri,
-        &ClientIdentity::generate(),
-        "Bob",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
-    let channel_id = alice
-        .initial_channels()
-        .iter()
-        .find(|c| c.kind == ChannelKind::ChannelText as i32)
-        .unwrap()
-        .id
-        .clone();
+    let server = TestServer::start("Attachments").await;
+    let dir = server.scratch_dir();
+    let mut alice = server.connect_owner("Alice").await;
+    let mut bob = server.connect_member(&mut alice, "Bob").await;
+    let channel_id = first_channel(alice.initial_channels(), ChannelKind::ChannelText).id;
 
     // A screenshot, a text file and a file that only claims to be an image.
-    let screenshot = dir.path().join("screenshot.png");
+    let screenshot = dir.join("screenshot.png");
     ImageBuffer::from_fn(1600, 900, |x, y| Rgb([(x / 7) as u8, (y / 4) as u8, 128]))
         .save_with_format(&screenshot, ImageFormat::Png)
         .unwrap();
-    let notes = dir.path().join("notes.txt");
+    let notes = dir.join("notes.txt");
     std::fs::write(&notes, "remember the milk").unwrap();
-    let fake = dir.path().join("fake.png");
+    let fake = dir.join("fake.png");
     std::fs::write(&fake, "definitely not a PNG").unwrap();
     let blobs = alice.blob_transport();
     let mut uploaded = Vec::new();
@@ -206,42 +160,12 @@ async fn uploaded_files_attach_to_messages_with_image_thumbnails() {
     server.shutdown().await;
 }
 
-/// Whether the server still stores blob `hash`.
-async fn is_stored(blobs: &BlobTransport, hash: BlobHash) -> bool {
-    match blobs.download(hash, &mut Vec::new(), |_| {}).await {
-        Ok(_) => true,
-        Err(ClientError::ServerRejected { code, .. }) if code == "NOT_FOUND" => false,
-        Err(e) => panic!("download failed: {e:?}"),
-    }
-}
-
 #[tokio::test]
 async fn blobs_nothing_uses_are_deleted_after_a_grace_period() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "Sweeping".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().join("server"),
-        ..ServerConfig::default()
-    };
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-    let mut alice = ClientSession::connect(
-        &owner_uri,
-        &ClientIdentity::generate(),
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
-    let general = alice
-        .initial_channels()
-        .iter()
-        .find(|c| c.kind == ChannelKind::ChannelText as i32)
-        .unwrap()
-        .id
-        .clone();
+    let server = TestServer::start("Sweeping").await;
+    let dir = server.scratch_dir();
+    let mut alice = server.connect_owner("Alice").await;
+    let general = first_channel(alice.initial_channels(), ChannelKind::ChannelText).id;
     let scratch = alice
         .create_channel("scratch", ChannelKind::ChannelText, 0)
         .await
@@ -249,11 +173,11 @@ async fn blobs_nothing_uses_are_deleted_after_a_grace_period() {
         .id;
 
     let file = |name: &str, contents: &str| {
-        let path = dir.path().join(name);
+        let path = dir.join(name);
         std::fs::write(&path, contents).unwrap();
         path
     };
-    let photo = dir.path().join("photo.png");
+    let photo = dir.join("photo.png");
     ImageBuffer::from_fn(800, 600, |x, y| Rgb([(x / 4) as u8, (y / 3) as u8, 64]))
         .save_with_format(&photo, ImageFormat::Png)
         .unwrap();
@@ -324,7 +248,7 @@ async fn blobs_nothing_uses_are_deleted_after_a_grace_period() {
     }
 
     // A deleted blob is uploaded again in full.
-    let again = upload(dir.path().join("abandoned.txt")).await;
+    let again = upload(dir.join("abandoned.txt")).await;
     assert_eq!(again.outcome, BlobUploadOutcome::Stored);
     assert_eq!(
         server
@@ -341,37 +265,16 @@ async fn blobs_nothing_uses_are_deleted_after_a_grace_period() {
 
 #[tokio::test]
 async fn clients_load_images_through_their_cache_and_save_files() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "Viewing".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().join("server"),
-        ..ServerConfig::default()
-    };
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-    let mut alice = ClientSession::connect(
-        &owner_uri,
-        &ClientIdentity::generate(),
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
-    let channel_id = alice
-        .initial_channels()
-        .iter()
-        .find(|c| c.kind == ChannelKind::ChannelText as i32)
-        .unwrap()
-        .id
-        .clone();
+    let server = TestServer::start("Viewing").await;
+    let dir = server.scratch_dir();
+    let mut alice = server.connect_owner("Alice").await;
+    let channel_id = first_channel(alice.initial_channels(), ChannelKind::ChannelText).id;
 
-    let photo = dir.path().join("photo.png");
+    let photo = dir.join("photo.png");
     ImageBuffer::from_fn(1600, 900, |x, y| Rgb([(x / 7) as u8, (y / 4) as u8, 128]))
         .save_with_format(&photo, ImageFormat::Png)
         .unwrap();
-    let notes = dir.path().join("notes.txt");
+    let notes = dir.join("notes.txt");
     std::fs::write(&notes, "remember the milk").unwrap();
     let blobs = alice.blob_transport();
     let photo = upload_file(&blobs, &photo, |_| {}).await.unwrap();
@@ -391,7 +294,7 @@ async fn clients_load_images_through_their_cache_and_save_files() {
     let thumb = BlobHash::parse(sent.attachments[0].thumb_hash.as_ref().unwrap()).unwrap();
 
     // Images are downloaded into the server's cache directory and decoded at their size.
-    let cache = server_cache_dir(&dir.path().join("client-cache"), "test-server");
+    let cache = server_cache_dir(&dir.join("client-cache"), "test-server");
     let thumbnail = load_image(&blobs, &cache, thumb).await.unwrap();
     assert_eq!((thumbnail.width, thumbnail.height), (512, 288));
     assert_eq!(thumbnail.frames[0].rgba.len(), 512 * 288 * 4);
@@ -401,7 +304,7 @@ async fn clients_load_images_through_their_cache_and_save_files() {
     assert_eq!(std::fs::metadata(&cached_photo).unwrap().len(), photo.size);
 
     // Saving copies a cached blob, or downloads one that is not cached.
-    let saved_photo = dir.path().join("saved.png");
+    let saved_photo = dir.join("saved.png");
     save_blob(&blobs, &cache, photo.hash, &saved_photo, |_| {})
         .await
         .unwrap();
@@ -409,7 +312,7 @@ async fn clients_load_images_through_their_cache_and_save_files() {
         std::fs::read(&saved_photo).unwrap(),
         std::fs::read(&cached_photo).unwrap()
     );
-    let saved_notes = dir.path().join("saved.txt");
+    let saved_notes = dir.join("saved.txt");
     let mut progress = 0;
     save_blob(&blobs, &cache, notes.hash, &saved_notes, |n| progress = n)
         .await
@@ -427,7 +330,7 @@ async fn clients_load_images_through_their_cache_and_save_files() {
     ));
 
     // An animated GIF's thumbnail is animated too, with the GIF's frame times.
-    let gif = dir.path().join("dance.gif");
+    let gif = dir.join("dance.gif");
     let mut encoder = image::codecs::gif::GifEncoder::new(std::fs::File::create(&gif).unwrap());
     encoder
         .encode_frames([(200, 60), (40, 90), (120, 400)].map(|(red, ms)| {

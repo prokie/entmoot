@@ -1,0 +1,153 @@
+//! Member requests: the member list, avatars, invites, and leaving the server.
+
+use entmoot_proto::wire::server_envelope::Payload as Reply;
+use entmoot_proto::wire::{
+    CreateInviteRequest, CreateInviteResponse, LeaveServerResponse, ListUsersResponse, Role,
+    SetAvatarRequest, SetAvatarResponse,
+};
+use tracing::{debug, info, warn};
+
+use super::{RpcCtx, db_err_payload, error_payload, is_admin_or_owner};
+use crate::avatars::{self, AvatarError};
+use crate::db::LeaveServerError;
+use crate::session::build_user_list;
+
+impl RpcCtx<'_> {
+    pub(super) async fn list_users(&self) -> Reply {
+        match build_user_list(self.state, None).await {
+            Ok(users) => Reply::ListUsers(ListUsersResponse { users }),
+            Err(e) => db_err_payload(&self.user.id, "list users", e),
+        }
+    }
+
+    pub(super) async fn set_avatar(&self, req: SetAvatarRequest) -> Reply {
+        let (state, user) = (self.state, self.user);
+        match avatars::set_avatar(&state.blobs, &state.db, &user.id, req.image_hash.as_deref())
+            .await
+        {
+            Ok(change) => {
+                if change.changed {
+                    info!(user_id = %user.id, avatar = ?change.avatar_hash, "avatar changed");
+                    state
+                        .roster
+                        .set_avatar(&user.id, change.avatar_hash.clone())
+                        .await;
+                }
+                Reply::SetAvatar(SetAvatarResponse {
+                    avatar_hash: change.avatar_hash,
+                })
+            }
+            Err(e) => avatar_err_payload(&user.id, e),
+        }
+    }
+
+    pub(super) async fn create_invite(&self, req: CreateInviteRequest) -> Reply {
+        let (state, user) = (self.state, self.user);
+        // Everyone can invite people, but not into a higher role than their own.
+        let requested_role = Role::try_from(req.role).unwrap_or(Role::Member);
+        if !can_invite_as(user.role, requested_role) {
+            warn!(
+                user_id = %user.id,
+                role = ?user.role,
+                ?requested_role,
+                "refused an invite for a higher role than the inviter's"
+            );
+            return error_payload(
+                "FORBIDDEN",
+                "you can only invite people as members or your own role",
+            );
+        }
+        match state
+            .db
+            .create_invite(
+                requested_role,
+                Some(&user.id),
+                req.max_uses,
+                req.expires_in_secs,
+            )
+            .await
+        {
+            Ok(inv) => Reply::CreateInvite(CreateInviteResponse {
+                code: inv.code,
+                role: inv.role as i32,
+                max_uses: inv.max_uses,
+                expires_at_ms: inv.expires_at_ms,
+                public_host: state.public_host.clone(),
+                public_port: u32::from(state.public_port),
+            }),
+            Err(e) => db_err_payload(&user.id, "create invite", e),
+        }
+    }
+
+    /// Removes the member. The control loop ends the session once the reply is queued.
+    pub(super) async fn leave_server(&self) -> Reply {
+        let user = self.user;
+        match self.state.db.leave_server(&user.id).await {
+            Ok(()) => {
+                info!(user_id = %user.id, connection_id = self.connection_id, "member left the server");
+                self.state.roster.member_left(&user.id).await;
+                Reply::LeaveServer(LeaveServerResponse {})
+            }
+            Err(LeaveServerError::LastOwner) => {
+                warn!(user_id = %user.id, "refused to let the server's last owner leave");
+                error_payload(
+                    "FORBIDDEN",
+                    "the server's last owner cannot leave; invite another owner first",
+                )
+            }
+            Err(LeaveServerError::Sqlx(e)) => db_err_payload(&user.id, "leave server", e),
+        }
+    }
+}
+
+/// Whether someone with `inviter`'s role may create an invite that grants `invited`: anyone can
+/// invite members, admins can also invite admins, and only owners can invite owners.
+fn can_invite_as(inviter: Role, invited: Role) -> bool {
+    match invited {
+        Role::Member => true,
+        Role::Admin => is_admin_or_owner(inviter),
+        Role::Owner => inviter == Role::Owner,
+    }
+}
+
+fn avatar_err_payload(user_id: &str, err: AvatarError) -> Reply {
+    match err {
+        AvatarError::InvalidHash(msg) => {
+            debug!(%user_id, reason = %msg, "rejected avatar image hash");
+            error_payload("INVALID_ARGUMENT", format!("image: {msg}"))
+        }
+        AvatarError::NotUploaded => error_payload("NOT_FOUND", "the image was not uploaded"),
+        AvatarError::NotAnImage => {
+            debug!(%user_id, "rejected avatar that is not an image");
+            error_payload(
+                "INVALID_ARGUMENT",
+                "the avatar must be a PNG, JPEG, GIF or WebP image",
+            )
+        }
+        AvatarError::QuotaExceeded => {
+            warn!(%user_id, "no room under the blob quota for an avatar");
+            error_payload("QUOTA_EXCEEDED", "the server has no room for more files")
+        }
+        AvatarError::Internal(e) => {
+            warn!(%user_id, error = %e, "failed to set an avatar");
+            error_payload("INTERNAL", "internal storage error")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invites_never_grant_a_higher_role_than_the_inviters() {
+        use Role::{Admin, Member, Owner};
+        assert!(can_invite_as(Member, Member));
+        assert!(!can_invite_as(Member, Admin));
+        assert!(!can_invite_as(Member, Owner));
+        assert!(can_invite_as(Admin, Member));
+        assert!(can_invite_as(Admin, Admin));
+        assert!(!can_invite_as(Admin, Owner));
+        assert!(can_invite_as(Owner, Owner));
+    }
+}

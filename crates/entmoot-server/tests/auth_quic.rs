@@ -1,5 +1,6 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+mod common;
 
+use common::TestServer;
 use entmoot_client_core::{ClientError, ClientIdentity, ClientSession};
 use entmoot_net::framing::{read_proto, write_proto};
 use entmoot_net::tls::TlsTrustMode;
@@ -10,8 +11,6 @@ use entmoot_proto::wire::{
     AuthErrorCode, ChannelKind, ClientAuth, ClientCapabilities, ClientHello, Role,
     ServerAuthResponse, ServerChallenge, VideoCodec, server_auth_response,
 };
-use entmoot_server::config::ServerConfig;
-use tempfile::tempdir;
 
 fn test_capabilities() -> ClientCapabilities {
     ClientCapabilities {
@@ -27,17 +26,8 @@ fn test_capabilities() -> ClientCapabilities {
 
 #[tokio::test]
 async fn two_clients_tofu_invite_auth_and_reconnect() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "Fangorn".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
-
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
+    let server = TestServer::start("Fangorn").await;
+    let port = server.port();
     let owner_uri = server
         .bootstrap_invite_uri()
         .expect("fresh server must mint bootstrap owner invite")
@@ -157,16 +147,7 @@ async fn two_clients_tofu_invite_auth_and_reconnect() {
 
 #[tokio::test]
 async fn rejects_corrupted_ed25519_challenge_signature() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "SigCheck".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
-
-    let server = entmoot_server::start(cfg).await.unwrap();
+    let server = TestServer::start("SigCheck").await;
     let owner_code = server.bootstrap_invite_uri().unwrap().invite_code.clone();
 
     let ep = create_client_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -223,17 +204,7 @@ async fn closes_idle_and_oversized_unauthenticated_connections() {
     use std::time::Duration;
     use tokio::time::timeout;
 
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "HardeningCheck".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        auth_timeout_ms: 250,
-        ..ServerConfig::default()
-    };
-
-    let server = entmoot_server::start(cfg).await.unwrap();
+    let server = TestServer::start_with("HardeningCheck", |cfg| cfg.auth_timeout_ms = 250).await;
     let ep = create_client_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
     let client_cfg = build_client_config(TlsTrustMode::Pinned(server.fingerprint())).unwrap();
 

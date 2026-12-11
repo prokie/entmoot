@@ -1,13 +1,10 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+mod common;
+
 use std::time::Duration;
 
-use entmoot_client_core::{
-    ChannelChanges, ClientError, ClientIdentity, ClientSession, ServerEvent,
-};
-use entmoot_proto::invite::InviteUri;
-use entmoot_proto::wire::{ChannelInfo, ChannelKind, ClientCapabilities, Role};
-use entmoot_server::config::ServerConfig;
-use tempfile::tempdir;
+use common::{TestServer, rejection_code};
+use entmoot_client_core::{ChannelChanges, ClientSession, ServerEvent};
+use entmoot_proto::wire::{ChannelInfo, ChannelKind};
 use tokio::time::timeout;
 
 /// Waits for the first event `f` maps to `Some`, skipping the rest.
@@ -47,50 +44,11 @@ fn names(channels: &[ChannelInfo], kind: ChannelKind) -> Vec<&str> {
         .collect()
 }
 
-fn rejection_code(result: Result<impl std::fmt::Debug, ClientError>) -> String {
-    match result {
-        Err(ClientError::ServerRejected { code, .. }) => code,
-        other => panic!("expected a server rejection, got {other:?}"),
-    }
-}
-
 #[tokio::test]
 async fn channel_changes_are_pushed_and_restricted_to_admins() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "Channels".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-
-    let mut alice = ClientSession::connect(
-        &owner_uri,
-        &ClientIdentity::generate(),
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
-    let invite = alice.create_invite(Role::Member, 1, 0).await.unwrap();
-    let bob_uri = InviteUri::new(
-        "127.0.0.1",
-        port,
-        Some(server.fingerprint()),
-        Some(invite.code),
-    );
-    let mut bob = ClientSession::connect(
-        &bob_uri,
-        &ClientIdentity::generate(),
-        "Bob",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
+    let server = TestServer::start("Channels").await;
+    let mut alice = server.connect_owner("Alice").await;
+    let mut bob = server.connect_member(&mut alice, "Bob").await;
     let general_id = bob.initial_channels()[0].id.clone();
 
     // A new channel shows up for everyone, its creator included.

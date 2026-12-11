@@ -1,8 +1,10 @@
+mod common;
+
 use std::f32::consts::TAU;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use common::{TestServer, first_channel};
 use entmoot_audio::{
     AudioMixer, CaptureStream, FrameDurationMode, JitterBufferConfig, StopHandle, StreamTelemetry,
 };
@@ -10,18 +12,15 @@ use entmoot_client_core::{
     AttachedStreamAudio, ClientIdentity, ClientSession, ServerEvent, VideoPublishEngine,
     VideoPublishStartParams, VideoViewerManager, capabilities_to_proto, proto_codec_from_video,
 };
-use entmoot_proto::invite::InviteUri;
 use entmoot_proto::media::{AudioPacketHeader, VideoGopHeader};
 use entmoot_proto::wire::{
-    ChannelKind, Role, StartVideoStreamRequest, VideoStreamKind, voice_room_event,
+    ChannelKind, ClientCapabilities, StartVideoStreamRequest, VideoStreamKind, voice_room_event,
 };
-use entmoot_server::config::ServerConfig;
 use entmoot_video::{
     CaptureSessionInfo, CaptureStopHandle, FfmpegVideoEncoder, LatestCaptureSlot, PixelFormat,
     ScreenCaptureStream, VideoCaptureStream, VideoEncoder, VideoEncoderConfig, VideoFrame,
     probe_capabilities,
 };
-use tempfile::tempdir;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -48,6 +47,26 @@ fn synthetic_bgra_frame(width: u32, height: u32, frame_idx: u32) -> VideoFrame {
     frame
 }
 
+/// Connects Alice, the owner, and Bob, a member she invites, both advertising `caps`.
+async fn connect_pair(
+    server: &TestServer,
+    caps: ClientCapabilities,
+) -> (ClientSession, ClientSession) {
+    let mut alice = ClientSession::connect(
+        &server.owner_uri(),
+        &ClientIdentity::generate(),
+        "Alice",
+        caps.clone(),
+    )
+    .await
+    .unwrap();
+    let bob_uri = server.invite(&mut alice, 1).await;
+    let bob = ClientSession::connect(&bob_uri, &ClientIdentity::generate(), "Bob", caps)
+        .await
+        .unwrap();
+    (alice, bob)
+}
+
 #[tokio::test]
 async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audio() {
     let caps = probe_capabilities();
@@ -57,44 +76,10 @@ async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audi
     };
     let codec = probed_enc.codec;
 
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "VideoPipeline".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
-
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-
-    let alice_id = ClientIdentity::generate();
-    let bob_id = ClientIdentity::generate();
-    let wire_caps = capabilities_to_proto(&caps);
-
-    let mut alice = ClientSession::connect(&owner_uri, &alice_id, "Alice", wire_caps.clone())
-        .await
-        .unwrap();
-    let inv = alice.create_invite(Role::Member, 1, 0).await.unwrap();
-    let bob_uri = InviteUri::new(
-        "127.0.0.1",
-        port,
-        Some(server.fingerprint()),
-        Some(inv.code),
-    );
-    let mut bob = ClientSession::connect(&bob_uri, &bob_id, "Bob", wire_caps)
-        .await
-        .unwrap();
-
-    let voice_channel = alice
-        .list_channels()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
-        .unwrap();
+    let server = TestServer::start("VideoPipeline").await;
+    let (mut alice, mut bob) = connect_pair(&server, capabilities_to_proto(&caps)).await;
+    let channels = alice.list_channels().await.unwrap();
+    let voice_channel = first_channel(&channels, ChannelKind::ChannelVoice);
 
     // Alice joins mic-muted to prove paired screen/game audio is unaffected by mic mute.
     let _ = alice
@@ -337,44 +322,10 @@ async fn end_to_end_webcam_yuyv_publish_and_screen_coexistence() {
     };
     let codec = probed_enc.codec;
 
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "WebcamPipeline".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
-
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-
-    let alice_id = ClientIdentity::generate();
-    let bob_id = ClientIdentity::generate();
-    let wire_caps = capabilities_to_proto(&caps);
-
-    let mut alice = ClientSession::connect(&owner_uri, &alice_id, "Alice", wire_caps.clone())
-        .await
-        .unwrap();
-    let inv = alice.create_invite(Role::Member, 1, 0).await.unwrap();
-    let bob_uri = InviteUri::new(
-        "127.0.0.1",
-        port,
-        Some(server.fingerprint()),
-        Some(inv.code),
-    );
-    let mut bob = ClientSession::connect(&bob_uri, &bob_id, "Bob", wire_caps)
-        .await
-        .unwrap();
-
-    let voice_channel = alice
-        .list_channels()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
-        .unwrap();
+    let server = TestServer::start("WebcamPipeline").await;
+    let (mut alice, mut bob) = connect_pair(&server, capabilities_to_proto(&caps)).await;
+    let channels = alice.list_channels().await.unwrap();
+    let voice_channel = first_channel(&channels, ChannelKind::ChannelVoice);
 
     let _ = alice
         .join_voice(&voice_channel.id, false, false)

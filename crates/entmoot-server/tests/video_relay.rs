@@ -1,19 +1,18 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+mod common;
+
 use std::time::Duration;
 
+use common::{TestServer, first_channel};
 use entmoot_client_core::{
     ClientError, ClientIdentity, ClientSession, ServerEvent, negotiate_codec_for_participants,
 };
-use entmoot_proto::invite::InviteUri;
 use entmoot_proto::media::{
     AudioCodecId, AudioPacketHeader, VideoCodecId, VideoFrameHeader, VideoGopHeader,
 };
 use entmoot_proto::wire::{
-    ChannelKind, ClientCapabilities, Role, StartVideoStreamRequest, VideoCodec, VideoStreamKind,
+    ChannelKind, ClientCapabilities, StartVideoStreamRequest, VideoCodec, VideoStreamKind,
     VoiceRoomEvent, voice_room_event,
 };
-use entmoot_server::config::ServerConfig;
-use tempfile::tempdir;
 use tokio::time::timeout;
 
 /// Next voice room event, skipping the voice channel participant updates every client gets.
@@ -33,58 +32,18 @@ async fn recv_voice_event(session: &mut ClientSession) -> VoiceRoomEvent {
 
 #[tokio::test]
 async fn zero_decode_quic_gop_video_opt_in_pli_screen_audio_and_stale_gop_reset() {
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "VideoRelay".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
+    let server = TestServer::start("VideoRelay").await;
+    let mut alice = server.connect_owner("Alice").await;
+    let member_uri = server.invite(&mut alice, 2).await;
+    let mut bob = server
+        .connect(&member_uri, &ClientIdentity::generate(), "Bob")
+        .await;
+    let mut carol = server
+        .connect(&member_uri, &ClientIdentity::generate(), "Carol")
+        .await;
 
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
-
-    let alice_id = ClientIdentity::generate();
-    let bob_id = ClientIdentity::generate();
-    let carol_id = ClientIdentity::generate();
-
-    let mut alice = ClientSession::connect(
-        &owner_uri,
-        &alice_id,
-        "Alice",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
-    let inv = alice.create_invite(Role::Member, 2, 0).await.unwrap();
-    let member_uri = InviteUri::new(
-        "127.0.0.1",
-        port,
-        Some(server.fingerprint()),
-        Some(inv.code),
-    );
-    let mut bob =
-        ClientSession::connect(&member_uri, &bob_id, "Bob", ClientCapabilities::default())
-            .await
-            .unwrap();
-    let mut carol = ClientSession::connect(
-        &member_uri,
-        &carol_id,
-        "Carol",
-        ClientCapabilities::default(),
-    )
-    .await
-    .unwrap();
-
-    let voice_channel = alice
-        .list_channels()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
-        .unwrap();
+    let channels = alice.list_channels().await.unwrap();
+    let voice_channel = first_channel(&channels, ChannelKind::ChannelVoice);
 
     // Alice (mic-muted) and Bob join voice first.
     let _ = alice
@@ -406,18 +365,7 @@ async fn zero_decode_quic_gop_video_opt_in_pli_screen_audio_and_stale_gop_reset(
 async fn voice_participants_relay_capabilities_for_codec_negotiation() {
     use entmoot_video::{EncoderBackendKind, ProbedEncoder, VideoCapabilities};
 
-    let dir = tempdir().unwrap();
-    let cfg = ServerConfig {
-        server_name: "CodecNegotiation".to_string(),
-        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        public_host: "127.0.0.1".to_string(),
-        data_dir: dir.path().to_path_buf(),
-        ..ServerConfig::default()
-    };
-
-    let server = entmoot_server::start(cfg).await.unwrap();
-    let port = server.local_addr().port();
-    let owner_uri = server.bootstrap_invite_uri().unwrap().clone();
+    let server = TestServer::start("CodecNegotiation").await;
 
     let alice_id = ClientIdentity::generate();
     let bob_id = ClientIdentity::generate();
@@ -448,16 +396,11 @@ async fn voice_participants_relay_capabilities_for_codec_negotiation() {
         max_audio_bitrate_kbps: 256,
     };
 
+    let owner_uri = server.owner_uri();
     let mut alice = ClientSession::connect(&owner_uri, &alice_id, "Alice", alice_wire_caps.clone())
         .await
         .unwrap();
-    let inv = alice.create_invite(Role::Member, 2, 0).await.unwrap();
-    let member_uri = InviteUri::new(
-        "127.0.0.1",
-        port,
-        Some(server.fingerprint()),
-        Some(inv.code),
-    );
+    let member_uri = server.invite(&mut alice, 2).await;
     let mut bob = ClientSession::connect(&member_uri, &bob_id, "Bob", bob_wire_caps.clone())
         .await
         .unwrap();
@@ -465,13 +408,8 @@ async fn voice_participants_relay_capabilities_for_codec_negotiation() {
         .await
         .unwrap();
 
-    let voice_channel = alice
-        .list_channels()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|c| c.kind == ChannelKind::ChannelVoice as i32)
-        .unwrap();
+    let channels = alice.list_channels().await.unwrap();
+    let voice_channel = first_channel(&channels, ChannelKind::ChannelVoice);
 
     let alice_local_caps = VideoCapabilities {
         encoders: vec![

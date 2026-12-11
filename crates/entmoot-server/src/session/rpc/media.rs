@@ -1,0 +1,183 @@
+//! Voice and video requests: joining and leaving voice channels, mute state, and publishing and
+//! watching video streams. The SFU does the work.
+
+use std::sync::Arc;
+
+use entmoot_proto::wire::server_envelope::Payload as Reply;
+use entmoot_proto::wire::{
+    ChannelKind, JoinVoiceRequest, JoinVoiceResponse, LeaveVoiceResponse, RequestKeyframe,
+    SetVoiceStateRequest, SetVoiceStateResponse, StartVideoStreamRequest, StartVideoStreamResponse,
+    StopVideoStreamRequest, StopVideoStreamResponse, SubscribeVideoRequest, SubscribeVideoResponse,
+    UnsubscribeVideoRequest, UnsubscribeVideoResponse, VideoCodec, VideoStreamKind,
+};
+use entmoot_sfu::{JoinVoicePeer, SfuError, StartVideoStreamParams};
+use tracing::warn;
+
+use super::{RpcCtx, db_err_payload, error_payload};
+
+impl RpcCtx<'_> {
+    pub(super) async fn join_voice(&self, req: JoinVoiceRequest) -> Reply {
+        let (state, user) = (self.state, self.user);
+        let ch = match state.db.find_channel_by_id(&req.channel_id).await {
+            Ok(Some(ch)) if ch.kind == ChannelKind::ChannelVoice => ch,
+            Ok(Some(_)) => {
+                warn!(user_id = %user.id, channel_id = %req.channel_id, "attempted to join non-voice channel");
+                return error_payload("INVALID_ARGUMENT", "target channel is not a voice channel");
+            }
+            Ok(None) => {
+                warn!(user_id = %user.id, channel_id = %req.channel_id, "attempted to join unknown channel");
+                return error_payload("NOT_FOUND", "voice channel does not exist");
+            }
+            Err(e) => return db_err_payload(&user.id, "join voice", e),
+        };
+        let outcome = state
+            .sfu
+            .join_voice(
+                ch.id,
+                JoinVoicePeer {
+                    connection_id: self.connection_id,
+                    user_id: user.id.clone(),
+                    display_name: user.display_name.clone(),
+                    self_muted: req.self_muted,
+                    self_deafened: req.self_deafened,
+                    capabilities: self.capabilities.cloned(),
+                    sink: Arc::clone(self.sink),
+                    events_tx: self.voice_ev_tx.clone(),
+                    video_tx: self.video_tx.clone(),
+                },
+            )
+            .await;
+        // A channel deleted between the lookup and the join has had its room closed already, so
+        // this join would leave us in a room nobody can see.
+        if matches!(
+            state.db.find_channel_by_id(&outcome.channel_id).await,
+            Ok(None)
+        ) {
+            state.sfu.leave_voice(&user.id, self.connection_id).await;
+            warn!(user_id = %user.id, channel_id = %outcome.channel_id, "voice channel was deleted while joining");
+            return error_payload("NOT_FOUND", "voice channel does not exist");
+        }
+        Reply::JoinVoice(JoinVoiceResponse {
+            channel_id: outcome.channel_id,
+            assigned_voice_track_id: outcome.assigned_voice_track_id,
+            participants: outcome.participants,
+            active_streams: outcome.active_streams,
+            active_speaker_user_ids: outcome.active_speaker_user_ids,
+        })
+    }
+
+    pub(super) async fn leave_voice(&self) -> Reply {
+        self.state
+            .sfu
+            .leave_voice(&self.user.id, self.connection_id)
+            .await;
+        Reply::LeaveVoice(LeaveVoiceResponse {})
+    }
+
+    pub(super) async fn set_voice_state(&self, req: SetVoiceStateRequest) -> Reply {
+        match self
+            .state
+            .sfu
+            .set_voice_state(
+                &self.user.id,
+                self.connection_id,
+                req.self_muted,
+                req.self_deafened,
+            )
+            .await
+        {
+            Some(_) => Reply::SetVoiceState(SetVoiceStateResponse {}),
+            None => error_payload("NOT_IN_VOICE", "user is not in a voice channel"),
+        }
+    }
+
+    pub(super) async fn start_video_stream(&self, req: StartVideoStreamRequest) -> Reply {
+        let kind =
+            VideoStreamKind::try_from(req.kind).unwrap_or(VideoStreamKind::VideoStreamScreen);
+        let codec = VideoCodec::try_from(req.codec).unwrap_or(VideoCodec::H264);
+        let params = StartVideoStreamParams {
+            kind,
+            codec,
+            width: req.width,
+            height: req.height,
+            fps_num: req.fps_num,
+            chroma_444: req.chroma_444,
+            with_audio: req.with_audio,
+        };
+        match self
+            .state
+            .sfu
+            .start_video_stream(&self.user.id, self.connection_id, params)
+            .await
+        {
+            Ok(stream) => Reply::StartVideoStream(StartVideoStreamResponse {
+                stream: Some(stream),
+            }),
+            Err(e) => sfu_err_payload(&self.user.id, e),
+        }
+    }
+
+    pub(super) async fn stop_video_stream(&self, req: StopVideoStreamRequest) -> Reply {
+        match self
+            .state
+            .sfu
+            .stop_video_stream(&self.user.id, self.connection_id, req.video_track_id)
+            .await
+        {
+            Ok(()) => Reply::StopVideoStream(StopVideoStreamResponse {}),
+            Err(e) => sfu_err_payload(&self.user.id, e),
+        }
+    }
+
+    pub(super) async fn subscribe_video(&self, req: SubscribeVideoRequest) -> Reply {
+        match self
+            .state
+            .sfu
+            .subscribe_video(
+                &self.user.id,
+                self.connection_id,
+                req.video_track_id,
+                req.include_audio,
+            )
+            .await
+        {
+            Ok(stream) => Reply::SubscribeVideo(SubscribeVideoResponse {
+                stream: Some(stream),
+            }),
+            Err(e) => sfu_err_payload(&self.user.id, e),
+        }
+    }
+
+    pub(super) async fn unsubscribe_video(&self, req: UnsubscribeVideoRequest) -> Reply {
+        match self
+            .state
+            .sfu
+            .unsubscribe_video(&self.user.id, self.connection_id, req.video_track_id)
+            .await
+        {
+            Ok(()) => Reply::UnsubscribeVideo(UnsubscribeVideoResponse {}),
+            Err(e) => sfu_err_payload(&self.user.id, e),
+        }
+    }
+
+    /// Asks the publisher of a video track for a keyframe. Gets no reply.
+    pub(super) async fn request_keyframe(&self, req: RequestKeyframe) {
+        let _ = self
+            .state
+            .sfu
+            .request_keyframe(&self.user.id, self.connection_id, req.track_id)
+            .await;
+    }
+}
+
+fn sfu_err_payload(user_id: &str, err: SfuError) -> Reply {
+    match err {
+        SfuError::NotInVoice => error_payload("NOT_IN_VOICE", err.to_string()),
+        SfuError::StreamNotFound => error_payload("NOT_FOUND", err.to_string()),
+        SfuError::NotStreamOwner => {
+            warn!(%user_id, "refused unauthorized video stream stop");
+            error_payload("FORBIDDEN", err.to_string())
+        }
+        SfuError::InvalidParams(_) => error_payload("INVALID_ARGUMENT", err.to_string()),
+    }
+}
