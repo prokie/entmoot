@@ -12,6 +12,7 @@
 
 mod attachments;
 mod channel_dialog;
+mod channel_drag;
 mod chat;
 mod icon;
 mod logging;
@@ -30,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use attachments::{ImageCache, PendingUploads, SaveState, inline_image};
 use channel_dialog::{ChannelDialog, ChannelDialogMsg, DialogOutcome};
+use channel_drag::{ChannelDrag, DropEdge};
 use chat::{
     ChatApplyOutcome, ChatStore, EditTarget, MESSAGE_PAGE_LIMIT, MarkdownJob, ParsedMarkdown,
     ReplyTarget,
@@ -39,8 +41,8 @@ use entmoot_audio::{
     VoiceDspConfig,
 };
 use entmoot_client_core::{
-    CaptureTargetInfo, ClientCommand, ClientProfileStore, ClientUpdate, PttKey, PttStatus,
-    SavedInputMode, SavedServer, StreamQuality, UpdateStatus, UploadId, VideoFrameSlot,
+    CaptureTargetInfo, ChannelChanges, ClientCommand, ClientProfileStore, ClientUpdate, PttKey,
+    PttStatus, SavedInputMode, SavedServer, StreamQuality, UpdateStatus, UploadId, VideoFrameSlot,
     VideoTelemetrySnapshot, VoiceTelemetrySnapshot, WebcamDeviceInfo, WebcamShareConfig,
     run_client_actor,
 };
@@ -321,6 +323,12 @@ enum Message {
     OpenChannelSettings(String),
     /// Input to the open channel dialog.
     ChannelDialog(ChannelDialogMsg),
+    /// A channel row was dragged far enough to start moving the channel.
+    ChannelDragStarted(String),
+    /// While a channel is dragged: the cursor is over this half of this channel's row.
+    ChannelDragOver(String, DropEdge),
+    /// The dragged channel was let go.
+    ChannelDropped,
     CreateInvitePressed,
     /// Copies the invite URI and closes its card.
     CopyInvitePressed(String),
@@ -395,6 +403,8 @@ struct ConnectedServerState {
     latest_invite: Option<String>,
     /// Channel create / settings dialog, while open.
     channel_dialog: Option<ChannelDialog>,
+    /// The channel being dragged in the sidebar to reorder it, while a drag is on.
+    channel_drag: Option<ChannelDrag>,
     /// Share Screen source & audio picker dialog, while open.
     share_dialog: Option<ShareDialog>,
     /// Whether the dialog confirming that we leave this server is open.
@@ -447,6 +457,13 @@ impl ConnectedServerState {
         let cancelled = self.uploads.retain_channels(|id| ids.contains(id));
         self.voice_channel_participants
             .retain(|id, _| ids.contains(id.as_str()));
+        if self
+            .channel_drag
+            .as_ref()
+            .is_some_and(|drag| !ids.contains(drag.channel_id.as_str()))
+        {
+            self.channel_drag = None;
+        }
         if self
             .channel_dialog
             .as_ref()
@@ -860,9 +877,11 @@ impl EntmootApp {
             Subscription::run(client_actor_stream),
             window::close_events().map(Message::WindowClosed),
         ];
-        // Push-to-Talk and Esc (to leave a fullscreen stream or close a dialog) need key events.
+        // Push-to-Talk and Esc (to leave a fullscreen stream, close a dialog or cancel a channel
+        // drag) need key events.
         let dialog_open = self.connected.as_ref().is_some_and(|c| {
             c.channel_dialog.is_some()
+                || c.channel_drag.is_some()
                 || c.share_dialog.is_some()
                 || c.confirm_leave
                 || c.server_menu_open
@@ -1161,6 +1180,7 @@ impl EntmootApp {
                             self.capture_thumbnails.clear();
                         }
                         conn.channel_dialog.take().is_some()
+                            || conn.channel_drag.take().is_some()
                             || closed_share
                             || std::mem::take(&mut conn.confirm_leave)
                             || std::mem::take(&mut conn.server_menu_open)
@@ -2051,6 +2071,46 @@ impl EntmootApp {
                     self.send_cmd(cmd);
                 }
             }
+            Message::ChannelDragStarted(channel_id) => {
+                if let Some(conn) = self.connected.as_mut()
+                    && conn.can_manage_channels()
+                {
+                    conn.channel_drag = Some(ChannelDrag::new(channel_id));
+                }
+            }
+            Message::ChannelDragOver(channel_id, edge) => {
+                if let Some(drag) = self
+                    .connected
+                    .as_mut()
+                    .and_then(|conn| conn.channel_drag.as_mut())
+                {
+                    drag.over = Some((channel_id, edge));
+                }
+            }
+            Message::ChannelDropped => {
+                if let Some(conn) = self.connected.as_mut()
+                    && let Some(drag) = conn.channel_drag.take()
+                    && let Some(kind) = conn
+                        .channels
+                        .iter()
+                        .find(|c| c.id == drag.channel_id)
+                        .map(|c| c.kind)
+                    && let Some(position) = drag.new_position(
+                        conn.channels
+                            .iter()
+                            .filter(|c| c.kind == kind)
+                            .map(|c| c.id.as_str()),
+                    )
+                {
+                    self.send_cmd(ClientCommand::UpdateChannel {
+                        channel_id: drag.channel_id,
+                        changes: ChannelChanges {
+                            position: Some(position),
+                            ..ChannelChanges::default()
+                        },
+                    });
+                }
+            }
             Message::CreateInvitePressed => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.server_menu_open = false;
@@ -2305,6 +2365,7 @@ impl EntmootApp {
                     webcam: LocalVideoState::Idle,
                     latest_invite: None,
                     channel_dialog: None,
+                    channel_drag: None,
                     share_dialog: None,
                     confirm_leave: false,
                     server_menu_open: false,
@@ -3441,6 +3502,88 @@ mod tests {
         let _ = app.update(Message::ShowLeaveServer(true));
         assert!(!menu_open(&app));
         assert!(app.connected.as_ref().unwrap().confirm_leave);
+    }
+
+    #[test]
+    fn dropping_a_dragged_channel_moves_it() {
+        let (mut app, _) = EntmootApp::boot();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let _ = app.update(connected_to("10.0.0.1"));
+        let text = |id: &str| ChannelInfo {
+            id: id.into(),
+            name: id.into(),
+            kind: ChannelKind::ChannelText as i32,
+            ..ChannelInfo::default()
+        };
+        let voice = ChannelInfo {
+            kind: ChannelKind::ChannelVoice as i32,
+            ..text("lounge")
+        };
+        let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![
+            text("a"),
+            text("b"),
+            text("c"),
+            voice,
+        ])));
+        let drag = |app: &mut EntmootApp, over: &str, edge| {
+            let _ = app.update(Message::ChannelDragStarted("a".into()));
+            let _ = app.update(Message::ChannelDragOver(over.into(), edge));
+            let _ = app.view(app.main_window);
+        };
+
+        sent_commands(&mut rx);
+
+        // Members cannot drag.
+        drag(&mut app, "c", DropEdge::Below);
+        assert!(app.connected.as_ref().unwrap().channel_drag.is_none());
+        let _ = app.update(Message::ChannelDropped);
+        assert!(sent_commands(&mut rx).is_empty());
+
+        app.connected.as_mut().unwrap().self_user.role = Role::Admin as i32;
+        drag(&mut app, "c", DropEdge::Below);
+        let _ = app.update(Message::ChannelDropped);
+        assert!(app.connected.as_ref().unwrap().channel_drag.is_none());
+        let sent = sent_commands(&mut rx);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ClientCommand::UpdateChannel { channel_id, changes }]
+                    if channel_id == "a" && changes.position == Some(2)
+                        && changes.name.is_none()
+            ),
+            "{sent:?}"
+        );
+
+        // Dropping where it already is, or on a channel of the other kind, sends nothing.
+        for over in ["b", "lounge"] {
+            drag(&mut app, over, DropEdge::Above);
+            let _ = app.update(Message::ChannelDropped);
+            assert!(sent_commands(&mut rx).is_empty());
+        }
+
+        // Esc cancels the drag.
+        drag(&mut app, "c", DropEdge::Below);
+        let escape = Key::Named(keyboard::key::Named::Escape);
+        let _ = app.update(Message::KeyboardEvent(keyboard::Event::KeyPressed {
+            key: escape.clone(),
+            modified_key: escape,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }));
+        let _ = app.update(Message::ChannelDropped);
+        assert!(sent_commands(&mut rx).is_empty());
+
+        // So does the dragged channel's deletion.
+        drag(&mut app, "c", DropEdge::Below);
+        let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![
+            text("b"),
+            text("c"),
+        ])));
+        assert!(app.connected.as_ref().unwrap().channel_drag.is_none());
     }
 
     #[test]

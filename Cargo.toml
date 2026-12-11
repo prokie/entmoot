@@ -54,6 +54,8 @@ ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pem"] }
 # `image-without-codecs`: the client core decodes images itself, off the UI thread. `svg`: the
 # app's icons.
 iced = { version = "0.14", features = [
+    # Custom widgets (the sidebar's draggable channel rows).
+    "advanced",
     "tokio",
     "markdown",
     "highlighter",

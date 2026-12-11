@@ -6,6 +6,7 @@ mod channel_dialog;
 mod chat;
 mod icons;
 mod image_viewer;
+mod reorder;
 mod settings;
 mod share_dialog;
 mod update;
@@ -26,6 +27,7 @@ use crate::channel_dialog::ChannelDialogMsg;
 use crate::share_dialog::ShareDialogMsg;
 use crate::{ActiveStage, ConnectedServerState, EntmootApp, Message, SettingsPage, theme};
 use icons::Icon;
+use reorder::reorderable;
 
 /// Width of the server rail at the window's left edge.
 const RAIL_WIDTH: f32 = 64.0;
@@ -35,6 +37,8 @@ const SIDEBAR_WIDTH: f32 = 260.0;
 const SIDEBAR_PADDING: f32 = 14.0;
 /// Height of the bars across the top of the sidebar and the stage, which line up.
 const HEADER_BAR_HEIGHT: f32 = 56.0;
+/// Space between the rows of the sidebar's channel lists.
+const CHANNEL_LIST_SPACING: f32 = 4.0;
 /// Height of the server name button in the sidebar's header bar, which opens the server menu.
 const SERVER_HEADER_HEIGHT: f32 = 40.0;
 /// Width and height of the settings button shown over a hovered channel row.
@@ -445,6 +449,35 @@ impl EntmootApp {
         )
     }
 
+    /// `item`, the sidebar entry of the channel `channel_id`, made draggable to reorder the
+    /// channel for those who may manage channels. `siblings` are the IDs of the channels of
+    /// its kind, in order.
+    fn draggable_channel<'a>(
+        conn: &ConnectedServerState,
+        item: impl Into<Element<'a, Message>>,
+        channel_id: &str,
+        siblings: &[&str],
+        can_manage: bool,
+    ) -> Element<'a, Message> {
+        if !can_manage {
+            return item.into();
+        }
+        let mut item = reorderable(item, CHANNEL_LIST_SPACING)
+            .on_drag(Message::ChannelDragStarted(channel_id.to_string()));
+        if let Some(drag) = &conn.channel_drag
+            && siblings.contains(&drag.channel_id.as_str())
+        {
+            let id = channel_id.to_string();
+            item = item
+                .on_hover(move |edge| Message::ChannelDragOver(id.clone(), edge))
+                .drop_edge(drag.drop_edge(channel_id, siblings.iter().copied()));
+            if drag.channel_id == channel_id {
+                item = item.on_drop(Message::ChannelDropped).lifted(true);
+            }
+        }
+        item.into()
+    }
+
     fn view_server_rail(&self) -> Element<'_, Message> {
         let mut items = Column::new()
             .spacing(10)
@@ -550,9 +583,17 @@ impl EntmootApp {
                 .push(divider());
 
             let can_manage = conn.can_manage_channels();
+            let sibling_ids = |kind: ChannelKind| -> Vec<&str> {
+                conn.channels
+                    .iter()
+                    .filter(|c| c.kind == kind as i32)
+                    .map(|c| c.id.as_str())
+                    .collect()
+            };
 
             // Voice channels
-            let mut voice_list = Column::new().spacing(4);
+            let voice_ids = sibling_ids(ChannelKind::ChannelVoice);
+            let mut voice_list = Column::new().spacing(CHANNEL_LIST_SPACING);
             voice_list = voice_list.push(Self::channel_section_header(
                 "VOICE CHANNELS",
                 ChannelKind::ChannelVoice,
@@ -564,7 +605,9 @@ impl EntmootApp {
                 .filter(|c| c.kind == ChannelKind::ChannelVoice as i32)
             {
                 let in_this_voice = conn.active_voice_channel.as_deref() == Some(ch.id.as_str());
-                voice_list = voice_list.push(Self::channel_row(
+                // A channel is dragged together with the people in it.
+                let mut item = Column::new().spacing(CHANNEL_LIST_SPACING);
+                item = item.push(Self::channel_row(
                     button(
                         row![
                             text(if in_this_voice { "●" } else { "○" }).size(12).color(
@@ -633,20 +676,22 @@ impl EntmootApp {
                         ));
                     }
                     // The right padding centers the icons under a hovered channel's gear.
-                    voice_list = voice_list.push(
-                        container(member_row).width(Length::Fill).padding(Padding {
-                            top: 1.0,
-                            right: 9.0,
-                            bottom: 1.0,
-                            left: 18.0,
-                        }),
-                    );
+                    item = item.push(container(member_row).width(Length::Fill).padding(Padding {
+                        top: 1.0,
+                        right: 9.0,
+                        bottom: 1.0,
+                        left: 18.0,
+                    }));
                 }
+                voice_list = voice_list.push(Self::draggable_channel(
+                    conn, item, &ch.id, &voice_ids, can_manage,
+                ));
             }
             body = body.push(voice_list);
 
             // Text channels
-            let mut text_list = Column::new().spacing(4);
+            let text_ids = sibling_ids(ChannelKind::ChannelText);
+            let mut text_list = Column::new().spacing(CHANNEL_LIST_SPACING);
             text_list = text_list.push(Self::channel_section_header(
                 "TEXT CHANNELS",
                 ChannelKind::ChannelText,
@@ -680,7 +725,7 @@ impl EntmootApp {
                             .style(theme::unread_badge_style),
                     );
                 }
-                text_list = text_list.push(Self::channel_row(
+                let item = Self::channel_row(
                     button(ch_row)
                         .padding([6, 10])
                         .style(theme::channel_button(selected))
@@ -688,6 +733,9 @@ impl EntmootApp {
                     &ch.id,
                     selected,
                     can_manage,
+                );
+                text_list = text_list.push(Self::draggable_channel(
+                    conn, item, &ch.id, &text_ids, can_manage,
                 ));
             }
             body = body.push(scrollable(text_list).height(Length::Fill));
