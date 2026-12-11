@@ -279,6 +279,11 @@ enum Message {
     StopWebcam,
     WatchStream(u32),
     StopWatchingStream(u32),
+    /// Hides or shows our own live stream's self-preview on the video stage without stopping it.
+    SetOwnStreamHidden {
+        track_id: u32,
+        hidden: bool,
+    },
     /// Switches the multi-tile video stage between Grid and Spotlight layouts.
     SetVideoLayout(VideoLayout),
     /// Pins a specific video tile into Spotlight mode (and switches to Spotlight).
@@ -321,6 +326,8 @@ enum LocalVideoState {
         backend_label: String,
         /// Downscaled frames of our own capture.
         preview: VideoFrameSlot,
+        /// Whether the user hid this stream's self-preview from the video stage.
+        hidden: bool,
     },
 }
 
@@ -492,6 +499,43 @@ impl ConnectedServerState {
         if let LocalVideoState::Live { info, .. } = ended {
             self.stream_viewers.remove(&info.video_track_id);
         }
+    }
+
+    /// Whether our own live stream `track_id` has its self-preview hidden, or `None` if `track_id`
+    /// is not one of our live local streams.
+    fn local_video_hidden(&self, track_id: u32) -> Option<bool> {
+        for state in [&self.screen_share, &self.webcam] {
+            if let LocalVideoState::Live { info, hidden, .. } = state
+                && info.video_track_id == track_id
+            {
+                return Some(*hidden);
+            }
+        }
+        None
+    }
+
+    /// Hides or shows our own live stream `track_id`'s self-preview. Returns whether the state
+    /// changed.
+    fn set_local_video_hidden(&mut self, track_id: u32, new_hidden: bool) -> bool {
+        for state in [&mut self.screen_share, &mut self.webcam] {
+            if let LocalVideoState::Live { info, hidden, .. } = state
+                && info.video_track_id == track_id
+            {
+                if *hidden == new_hidden {
+                    return false;
+                }
+                *hidden = new_hidden;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether any of our live local streams currently has its self-preview hidden.
+    fn has_hidden_own_stream(&self) -> bool {
+        [&self.screen_share, &self.webcam]
+            .into_iter()
+            .any(|state| matches!(state, LocalVideoState::Live { hidden: true, .. }))
     }
 
     /// Display names of the people watching our stream `track_id`, or `None` until the server
@@ -901,10 +945,20 @@ impl EntmootApp {
                 .map_or(VideoStreamKind::VideoStreamScreen, VideoStreamInfo::kind);
             out.push((*track_id, kind));
         }
-        if let LocalVideoState::Live { info, .. } = &conn.screen_share {
+        if let LocalVideoState::Live {
+            info,
+            hidden: false,
+            ..
+        } = &conn.screen_share
+        {
             out.push((info.video_track_id, VideoStreamKind::VideoStreamScreen));
         }
-        if let LocalVideoState::Live { info, .. } = &conn.webcam {
+        if let LocalVideoState::Live {
+            info,
+            hidden: false,
+            ..
+        } = &conn.webcam
+        {
             out.push((info.video_track_id, VideoStreamKind::VideoStreamWebcam));
         }
         out
@@ -917,7 +971,12 @@ impl EntmootApp {
             return Some(slot.clone());
         }
         for state in [&conn.screen_share, &conn.webcam] {
-            if let LocalVideoState::Live { info, preview, .. } = state
+            if let LocalVideoState::Live {
+                info,
+                preview,
+                hidden: false,
+                ..
+            } = state
                 && info.video_track_id == track_id
             {
                 return Some(preview.clone());
@@ -1659,6 +1718,13 @@ impl EntmootApp {
             }
             Message::StopWatchingStream(track_id) => {
                 self.send_cmd(ClientCommand::StopWatchingVideoStream { track_id });
+            }
+            Message::SetOwnStreamHidden { track_id, hidden } => {
+                if let Some(conn) = self.voice_server_mut()
+                    && conn.set_local_video_hidden(track_id, hidden)
+                {
+                    tracing::debug!(track_id, hidden, "own stream preview visibility changed");
+                }
             }
             Message::SetVideoLayout(layout) => {
                 let tracks = self.active_video_tracks();
@@ -2474,6 +2540,7 @@ impl EntmootApp {
                         info,
                         backend_label,
                         preview,
+                        hidden: false,
                     };
                 }
             }
@@ -2499,6 +2566,7 @@ impl EntmootApp {
                         info,
                         backend_label,
                         preview,
+                        hidden: false,
                     };
                 }
             }
@@ -2903,6 +2971,7 @@ mod tests {
             },
             backend_label: String::new(),
             preview: VideoFrameSlot::default(),
+            hidden: false,
         };
         let viewers = |track_id, ids: &[&str]| {
             core_update(ClientUpdate::StreamViewersUpdated {
@@ -3799,5 +3868,110 @@ mod tests {
 
         let _ = app.update(Message::ToggleStreamFullscreen(2));
         let _ = app.view(popout);
+    }
+
+    #[test]
+    fn own_streams_can_be_hidden_and_shown_without_stopping() {
+        let mut app = connected_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let _ = app.update(joined_lounge());
+
+        let self_id = app.connected.as_ref().unwrap().self_user.id.clone();
+        let screen_info = VideoStreamInfo {
+            video_track_id: 10,
+            owner_user_id: self_id.clone(),
+            owner_display_name: "Me".into(),
+            kind: VideoStreamKind::VideoStreamScreen as i32,
+            ..VideoStreamInfo::default()
+        };
+        let cam_info = VideoStreamInfo {
+            video_track_id: 20,
+            owner_user_id: self_id,
+            owner_display_name: "Me".into(),
+            kind: VideoStreamKind::VideoStreamWebcam as i32,
+            ..VideoStreamInfo::default()
+        };
+        let _ = app.update(core_update(ClientUpdate::ScreenShareStarted {
+            info: screen_info.clone(),
+            backend_label: "test".into(),
+            preview: VideoFrameSlot::default(),
+        }));
+        let _ = app.update(core_update(ClientUpdate::WebcamStarted {
+            info: cam_info.clone(),
+            backend_label: "test".into(),
+            preview: VideoFrameSlot::default(),
+        }));
+        let _ = app.update(core_update(ClientUpdate::VideoStreamsUpdated(vec![
+            screen_info.clone(),
+            cam_info.clone(),
+        ])));
+        let _ = app.update(core_update(ClientUpdate::StreamViewersUpdated {
+            track_id: 10,
+            user_ids: vec!["alice".into()],
+        }));
+        sent_commands(&mut rx);
+
+        assert_eq!(
+            app.active_video_tracks(),
+            [
+                (10, VideoStreamKind::VideoStreamScreen),
+                (20, VideoStreamKind::VideoStreamWebcam),
+            ]
+        );
+        assert!(app.find_video_slot(10).is_some());
+        assert!(!app.connected.as_ref().unwrap().has_hidden_own_stream());
+
+        // Enter spotlight + fullscreen on our screen share, and open popout.
+        let _ = app.update(Message::SpotlightStream(10));
+        let _ = app.update(Message::OpenPopoutWindow);
+        let _ = app.update(Message::ToggleStreamFullscreen(10));
+        assert!(app.fullscreen.is_some());
+        assert!(app.popout_window.is_some());
+
+        // Hide screen share: leaves fullscreen, moves spotlight to webcam, keeps stream live and
+        // sends no stop command to the core.
+        let _ = app.update(Message::SetOwnStreamHidden {
+            track_id: 10,
+            hidden: true,
+        });
+        assert!(sent_commands(&mut rx).is_empty());
+        assert_eq!(app.fullscreen, None);
+        assert_eq!(
+            app.active_video_tracks(),
+            [(20, VideoStreamKind::VideoStreamWebcam)]
+        );
+        assert_eq!(app.video_stage.spotlight_track, Some(20));
+        assert!(app.find_video_slot(10).is_none());
+        assert!(app.popout_window.is_some());
+        let conn = app.connected.as_ref().unwrap();
+        assert!(matches!(
+            conn.screen_share,
+            LocalVideoState::Live { hidden: true, .. }
+        ));
+        assert!(conn.has_hidden_own_stream());
+        assert_eq!(conn.own_viewer_names(), Some(vec!["alice".into()]));
+        let _ = app.view(app.main_window);
+
+        // Hiding the remaining webcam closes the empty popout window.
+        let _ = app.update(Message::SetOwnStreamHidden {
+            track_id: 20,
+            hidden: true,
+        });
+        assert!(app.active_video_tracks().is_empty());
+        assert_eq!(app.popout_window, None);
+        let _ = app.view(app.main_window);
+
+        // Showing screen share brings its tile and slot back.
+        let _ = app.update(Message::SetOwnStreamHidden {
+            track_id: 10,
+            hidden: false,
+        });
+        assert_eq!(
+            app.active_video_tracks(),
+            [(10, VideoStreamKind::VideoStreamScreen)]
+        );
+        assert!(app.find_video_slot(10).is_some());
+        let _ = app.view(app.main_window);
     }
 }

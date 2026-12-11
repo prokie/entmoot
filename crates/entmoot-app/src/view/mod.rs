@@ -770,8 +770,10 @@ impl EntmootApp {
             ]
             .spacing(6)
             .align_y(Alignment::Center);
-            // Off the stage, our stream's viewer count stays in sight here.
-            if !stage_shown && let Some(viewers) = conn.own_viewer_names() {
+            // Off the stage, or while a local preview is hidden, our viewer count stays in sight.
+            if (!stage_shown || conn.has_hidden_own_stream())
+                && let Some(viewers) = conn.own_viewer_names()
+            {
                 details = details.push(video::view_viewer_count(&viewers, false));
             }
             col = col.push(details);

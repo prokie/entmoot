@@ -10,6 +10,7 @@ pub(super) enum Icon {
     AudioLines,
     ChevronDown,
     Eye,
+    EyeOff,
     GalleryHorizontal,
     HeadphoneOff,
     Headphones,
@@ -37,10 +38,11 @@ pub(super) enum Icon {
 impl Icon {
     /// Every icon.
     #[cfg(test)]
-    const ALL: [Self; 25] = [
+    const ALL: [Self; 26] = [
         Self::AudioLines,
         Self::ChevronDown,
         Self::Eye,
+        Self::EyeOff,
         Self::GalleryHorizontal,
         Self::HeadphoneOff,
         Self::Headphones,
@@ -70,6 +72,7 @@ impl Icon {
             Self::AudioLines => include_bytes!("../../assets/icons/audio-lines.svg"),
             Self::ChevronDown => include_bytes!("../../assets/icons/chevron-down.svg"),
             Self::Eye => include_bytes!("../../assets/icons/eye.svg"),
+            Self::EyeOff => include_bytes!("../../assets/icons/eye-off.svg"),
             Self::GalleryHorizontal => include_bytes!("../../assets/icons/gallery-horizontal.svg"),
             Self::HeadphoneOff => include_bytes!("../../assets/icons/headphone-off.svg"),
             Self::Headphones => include_bytes!("../../assets/icons/headphones.svg"),

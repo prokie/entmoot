@@ -169,6 +169,7 @@ impl EntmootApp {
                 info,
                 backend_label,
                 preview,
+                hidden: false,
             } = state
             {
                 tiles.push(ActiveVideoTile {
@@ -811,7 +812,8 @@ fn view_badge<'a>(badge: &TileBadge) -> Element<'a, Message> {
     .into()
 }
 
-/// The controls shown over a hovered tile: spotlight, pop out, fullscreen, and stop.
+/// The controls shown over a hovered tile: spotlight, pop out, fullscreen, hide preview (on our
+/// own streams), and stop.
 fn view_tile_controls<'a>(tile: &ActiveVideoTile, chrome: TileChrome) -> Element<'a, Message> {
     let track_id = tile.track_id;
     let control = |icon: Icon, tip: &'a str, on_press: Message| {
@@ -841,6 +843,19 @@ fn view_tile_controls<'a>(tile: &ActiveVideoTile, chrome: TileChrome) -> Element
         "Fullscreen",
         Message::ToggleStreamFullscreen(track_id),
     ));
+    if matches!(
+        tile.source,
+        TileSource::LocalScreen | TileSource::LocalWebcam
+    ) {
+        bar = bar.push(control(
+            Icon::EyeOff,
+            "Hide Preview",
+            Message::SetOwnStreamHidden {
+                track_id,
+                hidden: true,
+            },
+        ));
+    }
     let (tip, stop) = match tile.source {
         TileSource::Remote => ("Stop Watching", Message::StopWatchingStream(track_id)),
         TileSource::LocalScreen => ("Stop Sharing", Message::StopScreenShare),

@@ -427,19 +427,23 @@ impl EntmootApp {
         out
     }
 
-    /// A chip per stream in the voice channel, to watch or stop watching it, when there is a
-    /// choice to make: several streams, or one we are not watching. With `tile_count` tiles on
-    /// the stage, the buttons arranging them come at the end.
+    /// A chip per stream in the voice channel, to watch or stop watching it (or hide and show our
+    /// own stream's preview), when there is a choice to make: several streams, or one that is
+    /// hidden or unwatched. With `tile_count` tiles on the stage, the buttons arranging them come
+    /// at the end.
     fn view_stream_switcher<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
         tile_count: usize,
     ) -> Option<Element<'a, Message>> {
         let is_watched = |track_id: u32| conn.watched_streams.iter().any(|(id, _)| *id == track_id);
-        let unwatched = conn
-            .video_streams
-            .iter()
-            .any(|s| s.owner_user_id != conn.self_user.id && !is_watched(s.video_track_id));
+        let unwatched = conn.video_streams.iter().any(|s| {
+            if let Some(hidden) = conn.local_video_hidden(s.video_track_id) {
+                hidden
+            } else {
+                s.owner_user_id != conn.self_user.id && !is_watched(s.video_track_id)
+            }
+        });
         let show_chips = conn.video_streams.len() > 1 || unwatched;
         let toggles = self.view_video_layout_toggles(tile_count);
         if !show_chips && toggles.is_none() {
@@ -455,22 +459,54 @@ impl EntmootApp {
             } else {
                 info.owner_display_name.as_str()
             };
-            let (icon, tip, on_press) = if is_self {
-                let icon = match info.kind() {
-                    VideoStreamKind::VideoStreamScreen => Icon::ScreenShare,
-                    VideoStreamKind::VideoStreamWebcam => Icon::Video,
+            let (icon, tip, active, on_press) =
+                if let Some(hidden) = conn.local_video_hidden(track_id) {
+                    if hidden {
+                        (
+                            Icon::EyeOff,
+                            "Show Preview",
+                            false,
+                            Some(Message::SetOwnStreamHidden {
+                                track_id,
+                                hidden: false,
+                            }),
+                        )
+                    } else {
+                        let icon = match info.kind() {
+                            VideoStreamKind::VideoStreamScreen => Icon::ScreenShare,
+                            VideoStreamKind::VideoStreamWebcam => Icon::Video,
+                        };
+                        (
+                            icon,
+                            "Hide Preview",
+                            true,
+                            Some(Message::SetOwnStreamHidden {
+                                track_id,
+                                hidden: true,
+                            }),
+                        )
+                    }
+                } else if is_self {
+                    let icon = match info.kind() {
+                        VideoStreamKind::VideoStreamScreen => Icon::ScreenShare,
+                        VideoStreamKind::VideoStreamWebcam => Icon::Video,
+                    };
+                    (icon, "Your stream", true, None)
+                } else if is_watched(track_id) {
+                    (
+                        Icon::Eye,
+                        "Stop Watching",
+                        true,
+                        Some(Message::StopWatchingStream(track_id)),
+                    )
+                } else {
+                    (
+                        Icon::Eye,
+                        "Watch",
+                        false,
+                        Some(Message::WatchStream(track_id)),
+                    )
                 };
-                (icon, "Your stream", None)
-            } else if is_watched(track_id) {
-                (
-                    Icon::Eye,
-                    "Stop Watching",
-                    Some(Message::StopWatchingStream(track_id)),
-                )
-            } else {
-                (Icon::Eye, "Watch", Some(Message::WatchStream(track_id)))
-            };
-            let active = is_self || is_watched(track_id);
             chips = chips.push(super::with_tooltip(
                 button(
                     row![
@@ -624,6 +660,51 @@ mod tests {
         assert!(
             app.remote_track_stats_line(5)
                 .is_some_and(|s| s.starts_with("Jitter depth: 2/3 frames"))
+        );
+    }
+
+    #[test]
+    fn stream_switcher_appears_when_single_own_stream_is_hidden() {
+        use crate::tests::connected_app;
+        use entmoot_client_core::{ClientUpdate, VideoFrameSlot};
+        use entmoot_proto::wire::{VideoStreamInfo, VideoStreamKind};
+
+        let mut app = connected_app();
+        let self_id = app.connected.as_ref().unwrap().self_user.id.clone();
+        let info = VideoStreamInfo {
+            video_track_id: 42,
+            owner_user_id: self_id,
+            owner_display_name: "Me".into(),
+            kind: VideoStreamKind::VideoStreamScreen as i32,
+            ..VideoStreamInfo::default()
+        };
+        let _ = app.update(Message::CoreUpdate(Box::new(
+            ClientUpdate::ScreenShareStarted {
+                info: info.clone(),
+                backend_label: "test".into(),
+                preview: VideoFrameSlot::default(),
+            },
+        )));
+        let _ = app.update(Message::CoreUpdate(Box::new(
+            ClientUpdate::VideoStreamsUpdated(vec![info]),
+        )));
+
+        let conn = app.connected.as_ref().unwrap();
+        assert_eq!(app.collect_video_tiles(conn).len(), 1);
+        assert!(
+            app.view_stream_switcher(conn, 1).is_none(),
+            "a lone visible own stream needs no switcher"
+        );
+
+        let _ = app.update(Message::SetOwnStreamHidden {
+            track_id: 42,
+            hidden: true,
+        });
+        let conn = app.connected.as_ref().unwrap();
+        assert!(app.collect_video_tiles(conn).is_empty());
+        assert!(
+            app.view_stream_switcher(conn, 0).is_some(),
+            "hiding the lone own stream shows the switcher so it can be unhidden"
         );
     }
 }
