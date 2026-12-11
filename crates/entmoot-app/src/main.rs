@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use attachments::{ImageCache, PendingUploads, SaveState, inline_image};
 use channel_dialog::{ChannelDialog, ChannelDialogMsg, DialogOutcome};
@@ -69,6 +69,8 @@ const MAIN_WINDOW_SIZE: Size = Size::new(1180.0, 760.0);
 const POPOUT_WINDOW_SIZE: Size = Size::new(960.0, 600.0);
 /// Minimum logical size of the video popout window (allows compact PiP resizing).
 const POPOUT_MIN_SIZE: Size = Size::new(360.0, 240.0);
+/// Maximum time to wait for the core actor to close its QUIC sessions before forcing exit.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(target_os = "linux")]
 fn window_platform_settings() -> window::settings::PlatformSpecific {
@@ -129,6 +131,10 @@ impl fmt::Display for DeviceOption {
 #[derive(Debug, Clone)]
 enum Message {
     ActorReady(mpsc::UnboundedSender<ClientCommand>),
+    /// Core actor exited after closing its QUIC sessions.
+    ActorStopped,
+    /// Safety timeout fired while waiting for the core actor to finish shutting down.
+    ShutdownTimedOut,
     CoreUpdate(Box<ClientUpdate>),
     KeyboardEvent(keyboard::Event),
     WindowClosed(window::Id),
@@ -722,6 +728,8 @@ struct EntmootApp {
     fullscreen: Option<FullscreenState>,
     /// Our windows that have focus (at most one, unless focus events arrive out of order).
     focused_windows: HashSet<window::Id>,
+    /// Waiting for the core actor to close its QUIC sessions before calling `iced::exit()`.
+    shutting_down: bool,
 }
 
 impl EntmootApp {
@@ -792,6 +800,7 @@ impl EntmootApp {
                 video_stage: VideoStageState::default(),
                 fullscreen: None,
                 focused_windows: HashSet::from([main_window]),
+                shutting_down: false,
             },
             open_main.discard(),
         )
@@ -841,6 +850,9 @@ impl EntmootApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
+        if self.shutting_down {
+            return Subscription::run(client_actor_stream);
+        }
         let mut subs = vec![
             Subscription::run(client_actor_stream),
             window::close_events().map(Message::WindowClosed),
@@ -1072,12 +1084,55 @@ impl EntmootApp {
         window::close(id)
     }
 
+    /// Begins graceful shutdown: closes any popout window, drops the core actor's command
+    /// channel so it immediately sends QUIC `CONNECTION_CLOSE` and leaves voice, and waits for
+    /// [`Message::ActorStopped`] (bounded by [`SHUTDOWN_TIMEOUT`]) before exiting.
+    fn begin_shutdown(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        if let Some(popout) = self.popout_window.take() {
+            tasks.push(window::close(popout));
+        }
+        if self.shutting_down {
+            return Task::batch(tasks);
+        }
+        self.shutting_down = true;
+        if self.cmd_tx.take().is_none() {
+            return iced::exit();
+        }
+        tasks.push(
+            Task::future(async { tokio::time::sleep(SHUTDOWN_TIMEOUT).await })
+                .map(|()| Message::ShutdownTimedOut),
+        );
+        Task::batch(tasks)
+    }
+
     fn handle_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ActorReady(tx) => {
-                self.cmd_tx = Some(tx);
+                if self.shutting_down {
+                    drop(tx);
+                } else {
+                    self.cmd_tx = Some(tx);
+                }
             }
-            Message::CoreUpdate(update) => return self.apply_core_update(*update),
+            Message::ActorStopped => {
+                if self.shutting_down {
+                    tracing::info!("client actor stopped; exiting");
+                    return iced::exit();
+                }
+            }
+            Message::ShutdownTimedOut => {
+                if self.shutting_down {
+                    tracing::warn!("shutdown timed out waiting for client actor; forcing exit");
+                    return iced::exit();
+                }
+            }
+            Message::CoreUpdate(update) => {
+                if self.shutting_down {
+                    return Task::none();
+                }
+                return self.apply_core_update(*update);
+            }
             Message::KeyboardEvent(ev) => {
                 if self.fullscreen.is_some()
                     && matches!(
@@ -1117,8 +1172,8 @@ impl EntmootApp {
             Message::WindowClosed(id) => {
                 self.focused_windows.remove(&id);
                 if id == self.main_window {
-                    tracing::info!("main window closed; exiting");
-                    return iced::exit();
+                    tracing::info!("main window closed; shutting down");
+                    return self.begin_shutdown();
                 }
                 if self.popout_window == Some(id) {
                     self.popout_window = None;
@@ -1914,7 +1969,8 @@ impl EntmootApp {
             Message::RestartToUpdate => {
                 tracing::info!("closing to restart into the updated app");
                 RESTART_AFTER_EXIT.store(true, Ordering::Relaxed);
-                return iced::exit();
+                let close_main = window::close(self.main_window);
+                return Task::batch([close_main, self.begin_shutdown()]);
             }
             Message::DismissUpdateBanner => self.update_banner_dismissed = true,
             Message::CopyReleaseLink(url) => {
@@ -2913,7 +2969,7 @@ fn client_actor_stream() -> impl Stream<Item = Message> {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ClientCommand>();
         let (update_tx, mut update_rx) = mpsc::channel::<ClientUpdate>(128);
 
-        tokio::spawn(run_client_actor(store, cmd_rx, update_tx));
+        let actor = tokio::spawn(run_client_actor(store, cmd_rx, update_tx));
 
         let _ = output.send(Message::ActorReady(cmd_tx)).await;
 
@@ -2926,6 +2982,8 @@ fn client_actor_stream() -> impl Stream<Item = Message> {
                 break;
             }
         }
+        let _ = actor.await;
+        let _ = output.send(Message::ActorStopped).await;
     })
 }
 
@@ -4008,5 +4066,25 @@ mod tests {
         );
         assert!(app.find_video_slot(10).is_some());
         let _ = app.view(app.main_window);
+    }
+
+    #[test]
+    fn closing_main_window_drops_actor_channel_for_clean_disconnect() {
+        let mut app = connected_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let _ = app.update(Message::ActorReady(tx));
+        let _ = app.update(watching(7));
+        let _ = app.update(Message::OpenPopoutWindow);
+        assert!(app.popout_window.is_some());
+        assert!(!app.shutting_down);
+
+        let _ = app.update(Message::WindowClosed(app.main_window));
+        assert!(app.shutting_down);
+        assert!(app.cmd_tx.is_none());
+        assert!(app.popout_window.is_none());
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
+            "actor command channel must close immediately so QUIC CONNECTION_CLOSE is sent"
+        );
     }
 }

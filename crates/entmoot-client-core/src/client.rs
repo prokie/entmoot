@@ -1125,11 +1125,18 @@ impl ClientSession {
         self.datagram_transport().recv_audio_datagram().await
     }
 
+    /// Queues a QUIC `CONNECTION_CLOSE` frame without waiting for the endpoint to finish draining.
+    ///
+    /// Call [`Self::close`] afterward to abort the reader task and flush the endpoint.
+    pub fn initiate_close(&mut self) {
+        let _ = self.send.finish();
+        self.connection.close(0u32.into(), b"client disconnect");
+    }
+
     /// Gracefully closes the QUIC session and releases the local UDP endpoint.
     pub async fn close(mut self) {
         info!(user_id = %self.self_user.id, "closing Entmoot client session");
-        let _ = self.send.finish();
-        self.connection.close(0u32.into(), b"client disconnect");
+        self.initiate_close();
         self.reader_task.abort();
         self.endpoint.wait_idle().await;
     }

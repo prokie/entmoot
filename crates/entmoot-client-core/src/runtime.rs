@@ -1311,20 +1311,31 @@ pub async fn run_client_actor(
         }
     }
 
-    // Clean shutdown when UI exits.
+    // Clean shutdown when UI exits: transmit QUIC CONNECTION_CLOSE first so the server removes
+    // us from voice immediately rather than waiting for local teardown or the 30s idle timeout.
+    let mut open_conns: Vec<ActiveConnection> =
+        [actor.servers.viewed.take(), actor.servers.background.take()]
+            .into_iter()
+            .flatten()
+            .collect();
+    for conn in &mut open_conns {
+        conn.attachments.stop_all();
+        conn.session.initiate_close();
+    }
+    if !open_conns.is_empty() {
+        tokio::task::yield_now().await;
+    }
+
     actor.ptt_listener = None;
     actor.sound_player.stop();
     if let Some(test) = actor.mic_test.take() {
         test.stop();
     }
-    for conn in [actor.servers.viewed.take(), actor.servers.background.take()]
-        .into_iter()
-        .flatten()
-    {
+    for conn in open_conns {
         if let Some(voice) = conn.voice {
             voice.shutdown();
         }
-        conn.session.close().await;
+        let _ = tokio::time::timeout(Duration::from_millis(500), conn.session.close()).await;
     }
 }
 
