@@ -227,31 +227,44 @@ impl ChatStore {
         self.mention_counts.get(channel_id).copied().unwrap_or(0)
     }
 
-    /// Learns the members' display names for showing mentions, and returns jobs for messages
-    /// that mention someone renamed and have code blocks (the others are parsed again now).
-    /// Members who left keep their name.
+    /// Learns the members' display names, and shows renamed members' new names on the messages
+    /// they wrote, the reply being written to them, and mentions of them. Returns jobs for
+    /// messages that mention someone renamed and have code blocks (the others are parsed again
+    /// now). Members who left keep their name.
     pub fn set_members(&mut self, users: &[UserInfo]) -> Vec<MarkdownJob> {
         let mut renamed = Vec::new();
         for user in users {
             if self.names.get(&user.id) != Some(&user.display_name) {
                 self.names
                     .insert(user.id.clone(), user.display_name.clone());
-                renamed.push(mention::token(&user.id));
+                renamed.push(user);
             }
         }
         let mut jobs = Vec::new();
         if renamed.is_empty() {
             return jobs;
         }
+        let tokens: Vec<String> = renamed.iter().map(|u| mention::token(&u.id)).collect();
         for state in self.channels.values_mut() {
             for rendered in &mut state.messages {
-                if renamed
+                if let Some(author) = renamed.iter().find(|u| u.id == rendered.msg.author_id) {
+                    rendered.msg.author_name.clone_from(&author.display_name);
+                }
+                if tokens
                     .iter()
                     .any(|token| rendered.msg.content.contains(token))
                 {
                     rendered.parse(&self.names, &mut jobs);
                 }
             }
+        }
+        if let Some(reply) = self.replying_to.as_mut()
+            && let Some(parent) = self
+                .channels
+                .get(&reply.channel_id)
+                .and_then(|state| state.messages.iter().find(|r| r.msg.id == reply.message_id))
+        {
+            reply.author_name.clone_from(&parent.msg.author_name);
         }
         jobs
     }
@@ -951,6 +964,28 @@ mod tests {
         assert_eq!(shown_text(&store, "ch-2", "01B"), "and @Bob, <@me>");
         let reply_to = store.find_message("ch-2", "01A").unwrap().clone();
         assert_eq!(store.snippet(&reply_to, 80), "hey @Me Too");
+    }
+
+    #[test]
+    fn renamed_authors_show_their_new_name_on_old_messages() {
+        let mut store = ChatStore::default();
+        store.set_members(&[member("bob", "Bob")]);
+        store.apply_chat_event(created(sample_msg("01A", "ch", "bob", "hi")), "me", None);
+        store.apply_chat_event(created(sample_msg("01B", "ch", "ann", "yo")), "me", None);
+        store.replying_to = Some(ReplyTarget {
+            channel_id: "ch".into(),
+            message_id: "01A".into(),
+            author_name: "Bob".into(),
+            snippet: "hi".into(),
+        });
+
+        store.set_members(&[member("bob", "Robert")]);
+        assert_eq!(
+            store.find_message("ch", "01A").unwrap().author_name,
+            "Robert"
+        );
+        assert_eq!(store.find_message("ch", "01B").unwrap().author_name, "ann");
+        assert_eq!(store.replying_to.as_ref().unwrap().author_name, "Robert");
     }
 
     #[test]
