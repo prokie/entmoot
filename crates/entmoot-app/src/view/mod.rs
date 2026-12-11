@@ -940,6 +940,10 @@ impl EntmootApp {
                             .padding([6, 12])
                             .style(theme::toggle_button(false, true))
                             .on_press(Message::CopyInvitePressed(inv_uri.clone())),
+                        button(text("Dismiss").size(13))
+                            .padding([6, 12])
+                            .style(theme::toggle_button(false, false))
+                            .on_press(Message::DismissInvite),
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center),

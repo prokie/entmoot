@@ -322,7 +322,10 @@ enum Message {
     /// Input to the open channel dialog.
     ChannelDialog(ChannelDialogMsg),
     CreateInvitePressed,
+    /// Copies the invite URI and closes its card.
     CopyInvitePressed(String),
+    /// Closes the invite card without copying.
+    DismissInvite,
     DismissError,
 }
 
@@ -2059,8 +2062,16 @@ impl EntmootApp {
                 });
             }
             Message::CopyInvitePressed(uri) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.latest_invite = None;
+                }
                 self.status_toast = Some("Invite URI copied to clipboard".into());
                 return clipboard::write(uri);
+            }
+            Message::DismissInvite => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.latest_invite = None;
+                }
             }
             Message::DismissError => {
                 self.error_banner = None;
@@ -3430,6 +3441,32 @@ mod tests {
         let _ = app.update(Message::ShowLeaveServer(true));
         assert!(!menu_open(&app));
         assert!(app.connected.as_ref().unwrap().confirm_leave);
+    }
+
+    #[test]
+    fn invite_card_closes_on_copy_or_dismiss() {
+        let (mut app, _) = EntmootApp::boot();
+        let _ = app.update(connected_to("10.0.0.1"));
+        let uri = InviteUri::new(
+            "10.0.0.1",
+            4433,
+            Some(CertFingerprint::from_bytes([7u8; 32])),
+            Some("inv_abc".into()),
+        );
+        let latest = |app: &EntmootApp| app.connected.as_ref().unwrap().latest_invite.clone();
+
+        let _ = app.update(core_update(ClientUpdate::InviteCreated {
+            uri: uri.clone(),
+        }));
+        let shown = latest(&app).expect("the invite card shows");
+        let _ = app.view(app.main_window);
+        let _ = app.update(Message::CopyInvitePressed(shown));
+        assert_eq!(latest(&app), None);
+
+        let _ = app.update(core_update(ClientUpdate::InviteCreated { uri }));
+        assert!(latest(&app).is_some());
+        let _ = app.update(Message::DismissInvite);
+        assert_eq!(latest(&app), None);
     }
 
     #[test]
