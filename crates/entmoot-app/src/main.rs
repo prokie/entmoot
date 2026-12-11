@@ -151,6 +151,10 @@ enum Message {
     ShowJoinView,
     /// Opens the settings at a page, or closes them if that page is open.
     ToggleSettings(SettingsPage),
+    /// Shows a page of the open settings, picked in the sidebar.
+    ShowSettingsPage(SettingsPage),
+    /// Closes the settings (Done, or Esc).
+    CloseSettings,
     DisplayNameChanged(String),
     InviteUriChanged(String),
     ConnectSubmitted,
@@ -373,13 +377,30 @@ enum LocalVideoState {
     },
 }
 
-/// Which settings the settings page shows.
+/// A page of the settings, picked from the list the sidebar shows while they are open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SettingsPage {
-    /// Every setting.
-    All,
-    /// Audio devices, input mode, voice processing, the mic test and notification sounds.
+    /// Our avatar.
+    Profile,
+    /// Audio devices, the mic test, input mode and voice processing.
     Audio,
+    /// The camera, and the quality of camera and screen streams.
+    Video,
+    /// Notification sounds.
+    Notifications,
+    /// The running version and update checks.
+    Updates,
+}
+
+impl SettingsPage {
+    /// Every page, in the order the sidebar lists them.
+    const ALL: [Self; 5] = [
+        Self::Profile,
+        Self::Audio,
+        Self::Video,
+        Self::Notifications,
+        Self::Updates,
+    ];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1004,8 +1025,8 @@ impl EntmootApp {
             Subscription::run(client_actor_stream),
             window::close_events().map(Message::WindowClosed),
         ];
-        // Push-to-Talk and Esc (to leave a fullscreen stream, close a dialog or cancel a channel
-        // drag) need key events.
+        // Push-to-Talk and Esc (to leave a fullscreen stream, close a dialog or the settings, or
+        // cancel a channel drag) need key events.
         let dialog_open = self.connected.as_ref().is_some_and(|c| {
             c.channel_dialog.is_some()
                 || c.channel_drag.is_some()
@@ -1013,7 +1034,10 @@ impl EntmootApp {
                 || c.confirm_leave
                 || c.server_menu_open
         });
-        if self.input_mode == SavedInputMode::PushToTalk || self.fullscreen.is_some() || dialog_open
+        if self.input_mode == SavedInputMode::PushToTalk
+            || self.fullscreen.is_some()
+            || dialog_open
+            || self.settings_page.is_some()
         {
             subs.push(keyboard::listen().map(Message::KeyboardEvent));
         }
@@ -1090,6 +1114,25 @@ impl EntmootApp {
     /// one, or else the viewed one.
     fn voice_server_mut(&mut self) -> Option<&mut ConnectedServerState> {
         self.background.as_mut().or(self.connected.as_mut())
+    }
+
+    /// Shows the settings at `page`, refreshing the devices it lists.
+    fn show_settings_page(&mut self, page: SettingsPage) {
+        if self.settings_page == Some(page) {
+            return;
+        }
+        self.settings_page = Some(page);
+        match page {
+            SettingsPage::Audio => self.send_cmd(ClientCommand::RefreshDevices),
+            SettingsPage::Video => self.send_cmd(ClientCommand::RefreshVideoSources),
+            SettingsPage::Profile | SettingsPage::Notifications | SettingsPage::Updates => {}
+        }
+    }
+
+    /// Closes the settings, back to the channel (or join panel) they covered.
+    fn close_settings(&mut self) {
+        self.settings_page = None;
+        self.mark_visible_channel_read();
     }
 
     fn visible_text_channel_id(&self) -> Option<String> {
@@ -1332,6 +1375,18 @@ impl EntmootApp {
                 {
                     return Task::none();
                 }
+                if self.settings_page.is_some()
+                    && matches!(
+                        &ev,
+                        keyboard::Event::KeyPressed {
+                            key: Key::Named(keyboard::key::Named::Escape),
+                            ..
+                        }
+                    )
+                {
+                    self.close_settings();
+                    return Task::none();
+                }
                 if self.input_mode == SavedInputMode::PushToTalk {
                     self.handle_keyboard_ptt(ev);
                 }
@@ -1357,16 +1412,13 @@ impl EntmootApp {
             }
             Message::ToggleSettings(page) => {
                 if self.settings_page == Some(page) {
-                    self.settings_page = None;
-                    self.mark_visible_channel_read();
+                    self.close_settings();
                 } else {
-                    self.settings_page = Some(page);
-                    self.send_cmd(ClientCommand::RefreshDevices);
-                    if page == SettingsPage::All {
-                        self.send_cmd(ClientCommand::RefreshVideoSources);
-                    }
+                    self.show_settings_page(page);
                 }
             }
+            Message::ShowSettingsPage(page) => self.show_settings_page(page),
+            Message::CloseSettings => self.close_settings(),
             Message::DisplayNameChanged(v) => {
                 self.display_name_input = v;
             }
@@ -3592,6 +3644,37 @@ mod tests {
             repeat: false,
         }));
         assert_eq!(app.fullscreen, None);
+    }
+
+    #[test]
+    fn settings_pages_switch_and_close_with_escape() {
+        let mut app = connected_app();
+        let _ = app.update(Message::ToggleSettings(SettingsPage::Audio));
+        assert_eq!(app.settings_page, Some(SettingsPage::Audio));
+        for page in SettingsPage::ALL {
+            let _ = app.update(Message::ShowSettingsPage(page));
+            assert_eq!(app.settings_page, Some(page));
+            let _ = app.view(app.main_window);
+        }
+
+        // A dock button opens its page from another one, and closes the settings from its own.
+        let _ = app.update(Message::ToggleSettings(SettingsPage::Audio));
+        assert_eq!(app.settings_page, Some(SettingsPage::Audio));
+        let _ = app.update(Message::ToggleSettings(SettingsPage::Audio));
+        assert_eq!(app.settings_page, None);
+
+        let _ = app.update(Message::ShowSettingsPage(SettingsPage::Video));
+        let escape = Key::Named(keyboard::key::Named::Escape);
+        let _ = app.update(Message::KeyboardEvent(keyboard::Event::KeyPressed {
+            key: escape.clone(),
+            modified_key: escape,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }));
+        assert_eq!(app.settings_page, None);
     }
 
     #[test]

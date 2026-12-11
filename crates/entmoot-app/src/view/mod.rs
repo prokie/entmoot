@@ -551,7 +551,19 @@ impl EntmootApp {
             .padding(SIDEBAR_PADDING)
             .height(Length::Fill);
 
-        if let Some(conn) = &self.connected {
+        if let Some(page) = self.settings_page {
+            // The settings' pages take the place of the channels, under a header level with the
+            // stage's.
+            sidebar = sidebar
+                .push(
+                    container(text("Settings").size(16).color(theme::TEXT_PRIMARY))
+                        .width(Length::Fill)
+                        .center_y(HEADER_BAR_HEIGHT)
+                        .padding([0.0, SIDEBAR_PADDING + 10.0]),
+                )
+                .push(divider());
+            body = body.push(settings::view_settings_nav(page));
+        } else if let Some(conn) = &self.connected {
             // The server menu (see `view_server_menu`) opens just below this button.
             let menu_open = conn.server_menu_open;
             let server_button = button(
@@ -858,6 +870,9 @@ impl EntmootApp {
         } else {
             (Icon::Headphones, "Deafen")
         };
+        let other_settings_page = self
+            .settings_page
+            .filter(|&page| page != SettingsPage::Audio);
         col = col.push(
             row![
                 self.own_avatar_view(name_label, 30.0),
@@ -892,12 +907,16 @@ impl EntmootApp {
                         self.settings_page == Some(SettingsPage::Audio),
                         Message::ToggleSettings(SettingsPage::Audio),
                     ),
+                    // Lit on every page but the one the audio button opens; closes the
+                    // settings from there, or opens them at the profile.
                     dock_button(
                         Icon::Settings,
                         "Settings",
                         false,
-                        self.settings_page == Some(SettingsPage::All),
-                        Message::ToggleSettings(SettingsPage::All),
+                        other_settings_page.is_some(),
+                        Message::ToggleSettings(
+                            other_settings_page.unwrap_or(SettingsPage::Profile)
+                        ),
                     ),
                 ]
                 .spacing(2),
@@ -1079,8 +1098,8 @@ impl EntmootApp {
         avatar::avatar(self.own_avatar.as_ref(), seed, name, size)
     }
 
-    /// Our avatar with buttons choosing and removing it.
-    fn view_avatar_picker(&self) -> Element<'_, Message> {
+    /// Our avatar with buttons choosing and removing it, and `note` under them.
+    fn view_avatar_picker(&self, note: &'static str) -> Element<'_, Message> {
         let name = self.display_name_input.trim();
         let mut buttons = row![
             button(text("Choose Image…").size(12))
@@ -1093,19 +1112,13 @@ impl EntmootApp {
             buttons = buttons.push(
                 button(text("Remove").size(12))
                     .padding([5, 10])
-                    .style(theme::toggle_button(false, false))
+                    .style(theme::ghost_danger_button)
                     .on_press(Message::RemoveAvatar),
             );
         }
         row![
             self.own_avatar_view(if name.is_empty() { "Ent" } else { name }, 56.0),
-            column![
-                buttons,
-                text("Shown on every server you join. The middle square of the image is used.")
-                    .size(11)
-                    .color(theme::TEXT_MUTED),
-            ]
-            .spacing(6),
+            column![buttons, text(note).size(11).color(theme::TEXT_MUTED),].spacing(6),
         ]
         .spacing(14)
         .align_y(Alignment::Center)
@@ -1151,7 +1164,9 @@ impl EntmootApp {
                 .on_input(Message::DisplayNameChanged)
                 .padding(10),
             text("Avatar").size(12).color(theme::TEXT_MUTED),
-            self.view_avatar_picker(),
+            self.view_avatar_picker(
+                "Shown on every server you join. The middle square of the image is used.",
+            ),
             text("Server / Invite URI")
                 .size(12)
                 .color(theme::TEXT_MUTED),

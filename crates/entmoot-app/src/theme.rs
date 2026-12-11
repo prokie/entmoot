@@ -1,6 +1,6 @@
 //! Dark-slate visual palette and widget styling helpers for the Entmoot desktop client.
 
-use iced::widget::{button, container, slider};
+use iced::widget::{button, container, progress_bar, slider, toggler};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
 pub const BG_RAIL: Color = Color::from_rgb(0.08, 0.09, 0.11);
@@ -27,6 +27,11 @@ pub const ICON: Color = Color::from_rgb(0.74, 0.77, 0.84);
 pub const MENTION_TEXT: Color = Color::from_rgb(0.78, 0.85, 1.0);
 /// Background of a mention pill in a message.
 pub const MENTION_PILL: Color = Color::from_rgba(0.35, 0.56, 0.96, 0.28);
+
+/// Fill of a control's "on" part: a slider's filled rail, a switch while on.
+const CONTROL_FILL: Color = Color::from_rgb(0.54, 0.61, 0.73);
+/// [`CONTROL_FILL`] while the control is hovered or dragged.
+const CONTROL_FILL_ACTIVE: Color = Color::from_rgb(0.68, 0.75, 0.86);
 
 /// Background of a hovered channel row.
 const CHANNEL_HOVER: Color = Color::from_rgb(0.16, 0.18, 0.23);
@@ -645,9 +650,9 @@ pub fn live_badge_button(_theme: &Theme, status: button::Status) -> button::Styl
 pub fn slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
     let active = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
     let fill = if active {
-        Color::from_rgb(0.68, 0.75, 0.86)
+        CONTROL_FILL_ACTIVE
     } else {
-        Color::from_rgb(0.54, 0.61, 0.73)
+        CONTROL_FILL
     };
     let handle_color = if active {
         TEXT_PRIMARY
@@ -671,6 +676,205 @@ pub fn slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
             background: Background::Color(handle_color),
             border_width: 0.0,
             border_color: Color::TRANSPARENT,
+        },
+    }
+}
+
+/// Fill of a primary action button (Start Mic Test, Connect, Update): the only solid green fill
+/// on a page, so the main action stands out from switches and selections.
+const PRIMARY_GREEN: Color = Color::from_rgb(0.18, 0.52, 0.34);
+
+/// A page's main action: solid green, or solid red when `danger` (it stops something running).
+pub fn primary_button(danger: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = match (danger, hovered) {
+            (true, true) => Color::from_rgb(0.94, 0.38, 0.40),
+            (true, false) => DANGER_RED,
+            (false, true) => Color::from_rgb(0.21, 0.60, 0.39),
+            (false, false) => PRIMARY_GREEN,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: TEXT_PRIMARY,
+            border: Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// A button that closes a page (Done): brighter than secondary buttons, without the green of a
+/// primary action.
+pub fn done_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.34, 0.38, 0.47),
+        _ => Color::from_rgb(0.28, 0.32, 0.40),
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: TEXT_PRIMARY,
+        border: Border {
+            color: Color::from_rgb(0.42, 0.47, 0.58),
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// A quiet text button for an action that deletes something (Remove): muted until hovered, then
+/// red.
+pub fn ghost_danger_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(Background::Color(if hovered {
+            Color {
+                a: 0.14,
+                ..DANGER_RED
+            }
+        } else {
+            Color::TRANSPARENT
+        })),
+        text_color: if hovered { DANGER_RED } else { TEXT_MUTED },
+        border: Border {
+            radius: 6.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+/// The sunken bar holding a segmented control's options.
+pub fn segmented_bar_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.13, 0.14, 0.18))),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// One option of a segmented control: the `selected` one is raised out of the bar.
+pub fn segment_button(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = match (selected, hovered) {
+            (true, _) => Color::from_rgb(0.30, 0.34, 0.43),
+            (false, true) => Color::from_rgb(0.20, 0.22, 0.28),
+            (false, false) => Color::TRANSPARENT,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if selected || hovered {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            },
+            border: Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            },
+            shadow: if selected {
+                Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.3),
+                    offset: Vector::new(0.0, 1.0),
+                    blur_radius: 2.0,
+                }
+            } else {
+                Shadow::default()
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// An on/off switch: filled with the same slate-blue as a slider's rail while on.
+pub fn toggler_style(_theme: &Theme, status: toggler::Status) -> toggler::Style {
+    let (on, hovered) = match status {
+        toggler::Status::Active { is_toggled } | toggler::Status::Disabled { is_toggled } => {
+            (is_toggled, false)
+        }
+        toggler::Status::Hovered { is_toggled } => (is_toggled, true),
+    };
+    let background = match (on, hovered) {
+        (true, true) => CONTROL_FILL_ACTIVE,
+        (true, false) => CONTROL_FILL,
+        (false, true) => Color::from_rgb(0.32, 0.36, 0.44),
+        (false, false) => Color::from_rgb(0.27, 0.30, 0.37),
+    };
+    toggler::Style {
+        background: Background::Color(background),
+        background_border_width: 0.0,
+        background_border_color: Color::TRANSPARENT,
+        foreground: Background::Color(if on {
+            TEXT_PRIMARY
+        } else {
+            Color::from_rgb(0.72, 0.76, 0.83)
+        }),
+        foreground_border_width: 0.0,
+        foreground_border_color: Color::TRANSPARENT,
+        text_color: None,
+        border_radius: None,
+        padding_ratio: 0.15,
+    }
+}
+
+/// A key name shown as a hint beside the button it triggers, such as `Esc` beside Done.
+pub fn keycap_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        text_color: Some(TEXT_MUTED),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// The empty track of a live level meter; the bar is `level_color`.
+pub fn level_meter_style(level_color: Color) -> impl Fn(&Theme) -> progress_bar::Style {
+    move |_theme: &Theme| progress_bar::Style {
+        background: Background::Color(Color::from_rgb(0.25, 0.28, 0.35)),
+        bar: Background::Color(level_color),
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
+        },
+    }
+}
+
+/// A slider drawn over a level meter: no rail of its own, only a bar-shaped handle that marks
+/// the threshold on the meter.
+pub fn threshold_slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
+    let active = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (
+                Background::Color(Color::TRANSPARENT),
+                Background::Color(Color::TRANSPARENT),
+            ),
+            width: 0.0,
+            border: Border::default(),
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Rectangle {
+                width: 4,
+                border_radius: 2.0.into(),
+            },
+            background: Background::Color(if active {
+                TEXT_PRIMARY
+            } else {
+                Color::from_rgb(0.84, 0.87, 0.92)
+            }),
+            border_width: 1.0,
+            border_color: BG_CARD,
         },
     }
 }

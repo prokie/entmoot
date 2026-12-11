@@ -4,13 +4,21 @@ use entmoot_client_core::{AvailableUpdate, CURRENT_VERSION, UpdateStatus};
 use iced::widget::{Column, Row, Space, button, column, container, progress_bar, row, text};
 use iced::{Alignment, Element, Length};
 
+use super::divider;
+use super::settings::switch_setting;
 use crate::{EntmootApp, Message, theme};
 
 /// A small banner or card button; `primary` highlights it.
 fn action<'a>(label: &'a str, message: Message, primary: bool) -> Element<'a, Message> {
     button(text(label).size(12))
         .padding([4, 10])
-        .style(theme::toggle_button(false, primary))
+        .style(move |iced_theme, status| {
+            if primary {
+                theme::primary_button(false)(iced_theme, status)
+            } else {
+                theme::toggle_button(false, false)(iced_theme, status)
+            }
+        })
         .on_press(message)
         .into()
 }
@@ -174,7 +182,9 @@ impl EntmootApp {
 
         let mut col = column![
             row![
-                text("Updates").size(16).color(theme::TEXT_PRIMARY),
+                text(format!("Entmoot {CURRENT_VERSION}"))
+                    .size(16)
+                    .color(theme::TEXT_PRIMARY),
                 Space::new().width(Length::Fill),
                 button(text("Check Now").size(12))
                     .padding([5, 10])
@@ -182,9 +192,7 @@ impl EntmootApp {
                     .on_press_maybe((!busy).then_some(Message::CheckForUpdates)),
             ]
             .align_y(Alignment::Center),
-            text(format!("Entmoot {CURRENT_VERSION}. {status}"))
-                .size(12)
-                .color(theme::TEXT_MUTED),
+            text(status).size(12).color(theme::TEXT_MUTED),
         ]
         .spacing(10);
         if let UpdateStatus::Downloading {
@@ -194,19 +202,12 @@ impl EntmootApp {
             col =
                 col.push(progress_bar(0.0..=1.0, downloaded as f32 / total.max(1) as f32).girth(6));
         }
-        col = col.push(actions).push(
-            row![
-                button(text("Check Automatically").size(12))
-                    .padding([5, 10])
-                    .style(theme::toggle_button(false, self.check_for_updates))
-                    .on_press(Message::ToggleCheckForUpdates),
-                text("Looks for a new release on GitHub at startup and every 12 hours.")
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        );
+        col = col.push(actions).push(divider()).push(switch_setting(
+            "Check Automatically",
+            "Looks for a new release on GitHub at startup and every 12 hours.",
+            self.check_for_updates,
+            Message::ToggleCheckForUpdates,
+        ));
 
         container(col)
             .padding(18)

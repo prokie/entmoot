@@ -8,6 +8,7 @@ use iced::widget::{Svg, svg};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Icon {
     AudioLines,
+    Bell,
     ChevronDown,
     Eye,
     EyeOff,
@@ -24,10 +25,13 @@ pub(super) enum Icon {
     PhoneOff,
     PictureInPicture2,
     Pin,
+    Play,
+    RefreshCw,
     ScreenShare,
     Server,
     Settings,
     Unplug,
+    User,
     UserPlus,
     Video,
     Volume2,
@@ -38,8 +42,9 @@ pub(super) enum Icon {
 impl Icon {
     /// Every icon.
     #[cfg(test)]
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 30] = [
         Self::AudioLines,
+        Self::Bell,
         Self::ChevronDown,
         Self::Eye,
         Self::EyeOff,
@@ -56,10 +61,13 @@ impl Icon {
         Self::PhoneOff,
         Self::PictureInPicture2,
         Self::Pin,
+        Self::Play,
+        Self::RefreshCw,
         Self::ScreenShare,
         Self::Server,
         Self::Settings,
         Self::Unplug,
+        Self::User,
         Self::UserPlus,
         Self::Video,
         Self::Volume2,
@@ -70,6 +78,7 @@ impl Icon {
     const fn svg(self) -> &'static [u8] {
         match self {
             Self::AudioLines => include_bytes!("../../assets/icons/audio-lines.svg"),
+            Self::Bell => include_bytes!("../../assets/icons/bell.svg"),
             Self::ChevronDown => include_bytes!("../../assets/icons/chevron-down.svg"),
             Self::Eye => include_bytes!("../../assets/icons/eye.svg"),
             Self::EyeOff => include_bytes!("../../assets/icons/eye-off.svg"),
@@ -88,10 +97,13 @@ impl Icon {
                 include_bytes!("../../assets/icons/picture-in-picture-2.svg")
             }
             Self::Pin => include_bytes!("../../assets/icons/pin.svg"),
+            Self::Play => include_bytes!("../../assets/icons/play.svg"),
+            Self::RefreshCw => include_bytes!("../../assets/icons/refresh-cw.svg"),
             Self::ScreenShare => include_bytes!("../../assets/icons/screen-share.svg"),
             Self::Server => include_bytes!("../../assets/icons/server.svg"),
             Self::Settings => include_bytes!("../../assets/icons/settings.svg"),
             Self::Unplug => include_bytes!("../../assets/icons/unplug.svg"),
+            Self::User => include_bytes!("../../assets/icons/user.svg"),
             Self::UserPlus => include_bytes!("../../assets/icons/user-plus.svg"),
             Self::Video => include_bytes!("../../assets/icons/video.svg"),
             Self::Volume2 => include_bytes!("../../assets/icons/volume-2.svg"),
