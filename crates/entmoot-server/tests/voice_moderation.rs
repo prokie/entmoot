@@ -161,3 +161,82 @@ async fn a_server_has_at_most_one_afk_channel() {
     owner.close().await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn admins_move_members_between_voice_channels_but_not_owners() {
+    let server = TestServer::start("MoveVoice").await;
+    let mut owner = server.connect_owner("Olive").await;
+    let admin_invite = owner.create_invite(Role::Admin, 1, 0).await.unwrap();
+    let mut admin = server
+        .connect(
+            &server.uri(Some(admin_invite.code)),
+            &ClientIdentity::generate(),
+            "Ada",
+        )
+        .await;
+    let mut member = server.connect_member(&mut owner, "Max").await;
+    let lounge = first_channel(owner.initial_channels(), ChannelKind::ChannelVoice).id;
+    let general = first_channel(owner.initial_channels(), ChannelKind::ChannelText).id;
+    let gaming = owner
+        .create_channel("Gaming", ChannelKind::ChannelVoice, 0)
+        .await
+        .unwrap()
+        .id;
+    let member_id = member.self_user().id.clone();
+    let owner_id = owner.self_user().id.clone();
+    let admin_id = admin.self_user().id.clone();
+
+    member.join_voice(&lounge, false, false).await.unwrap();
+    owner.join_voice(&lounge, false, false).await.unwrap();
+
+    // Permissions and validation checks.
+    assert_eq!(
+        rejection_code(member.move_voice_user(&owner_id, &gaming).await),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        rejection_code(admin.move_voice_user(&owner_id, &gaming).await),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        rejection_code(owner.move_voice_user(&owner_id, &gaming).await),
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(
+        rejection_code(admin.move_voice_user("nobody", &gaming).await),
+        "NOT_FOUND"
+    );
+    assert_eq!(
+        rejection_code(admin.move_voice_user(&member_id, &general).await),
+        "INVALID_ARGUMENT"
+    );
+    assert_eq!(
+        rejection_code(admin.move_voice_user(&member_id, "missing-ch").await),
+        "NOT_FOUND"
+    );
+
+    // Admin moves member to Gaming: member receives VoiceMoved and joins Gaming.
+    admin.move_voice_user(&member_id, &gaming).await.unwrap();
+    let (target, by) = next_matching(&mut member, |ev| match ev {
+        ServerEvent::VoiceRoom(VoiceRoomEvent {
+            channel_id,
+            event: Some(voice_room_event::Event::Moved(moved)),
+        }) if channel_id == lounge => Some((moved.target_channel_id, moved.by_user_id)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(target, gaming);
+    assert_eq!(by, admin_id);
+
+    // Moving someone not in voice is rejected.
+    member.leave_voice().await.unwrap();
+    assert_eq!(
+        rejection_code(owner.move_voice_user(&member_id, &gaming).await),
+        "NOT_IN_VOICE"
+    );
+
+    member.close().await;
+    admin.close().await;
+    owner.close().await;
+    server.shutdown().await;
+}

@@ -14,8 +14,8 @@ use bytes::Bytes;
 use entmoot_proto::media::{AudioPacketHeader, VideoGopHeader};
 use entmoot_proto::wire::{
     ActiveSpeakers, ClientCapabilities, StreamViewers, VideoCodec, VideoStreamInfo,
-    VideoStreamKind, VoiceChannelParticipants, VoiceKicked, VoiceParticipant, VoiceRoomEvent,
-    voice_room_event,
+    VideoStreamKind, VoiceChannelParticipants, VoiceKicked, VoiceMoved, VoiceParticipant,
+    VoiceRoomEvent, voice_room_event,
 };
 use thiserror::Error;
 use tokio::sync::{RwLock, broadcast, mpsc};
@@ -536,6 +536,39 @@ impl SfuRegistry {
         self.publish_voice_channel(&inner.rooms, &channel_id);
         info!(%user_id, %by_user_id, %channel_id, "peer kicked from voice room");
         Some(channel_id)
+    }
+
+    /// Instructs `user_id` to move from their current voice room to `target_channel_id` on
+    /// `by_user_id`'s behalf via [`voice_room_event::Event::Moved`]. Returns their current room's
+    /// channel ID, or `None` if they are not in voice. If they are already in `target_channel_id`,
+    /// no event is sent.
+    pub async fn move_voice_user(
+        &self,
+        user_id: &str,
+        target_channel_id: &str,
+        by_user_id: &str,
+    ) -> Option<String> {
+        let inner = self.inner.read().await;
+        let from_channel_id = inner.user_room.get(user_id)?.clone();
+        if from_channel_id == target_channel_id {
+            return Some(from_channel_id);
+        }
+        if let Some(peer) = inner
+            .rooms
+            .get(&from_channel_id)
+            .and_then(|room| room.peers.get(user_id))
+        {
+            let event = VoiceRoomEvent {
+                channel_id: from_channel_id.clone(),
+                event: Some(voice_room_event::Event::Moved(VoiceMoved {
+                    target_channel_id: target_channel_id.to_string(),
+                    by_user_id: by_user_id.to_string(),
+                })),
+            };
+            send_room_event(&peer.events_tx, user_id, event);
+        }
+        info!(%user_id, %by_user_id, %from_channel_id, %target_channel_id, "requested peer move to another voice room");
+        Some(from_channel_id)
     }
 
     /// Removes everyone from `channel_id`'s voice room (for a deleted channel), ending their
@@ -2056,6 +2089,43 @@ mod tests {
             sfu.join_voice("lounge", bob_peer).await.participants.len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn moving_tells_the_peer_which_channel_to_join() {
+        let sfu = SfuRegistry::new();
+        let (bob_peer, mut bob_ev, _bob_vrx) = join_peer("bob", 1);
+        sfu.join_voice("lounge", bob_peer).await;
+        while bob_ev.try_recv().is_ok() {}
+
+        // Moving to the same channel is a no-op with no event.
+        assert_eq!(
+            sfu.move_voice_user("bob", "lounge", "alice")
+                .await
+                .as_deref(),
+            Some("lounge")
+        );
+        assert!(bob_ev.try_recv().is_err());
+
+        // Moving to another channel delivers VoiceMoved only to that peer.
+        assert_eq!(
+            sfu.move_voice_user("bob", "gaming", "alice")
+                .await
+                .as_deref(),
+            Some("lounge")
+        );
+        let moved = bob_ev.try_recv().unwrap();
+        assert_eq!(moved.channel_id, "lounge");
+        assert!(matches!(
+            moved.event,
+            Some(voice_room_event::Event::Moved(VoiceMoved {
+                target_channel_id,
+                by_user_id,
+            })) if target_channel_id == "gaming" && by_user_id == "alice"
+        ));
+
+        // Someone not in voice returns None.
+        assert_eq!(sfu.move_voice_user("carol", "gaming", "alice").await, None);
     }
 
     #[tokio::test]

@@ -472,6 +472,30 @@ impl EntmootApp {
         )
     }
 
+    /// `item`, the sidebar entry of voice channel `channel_id`: acts as a drop target while a
+    /// voice participant is dragged, otherwise as a reorderable channel for admins/owners.
+    fn voice_channel_item<'a>(
+        conn: &ConnectedServerState,
+        item: impl Into<Element<'a, Message>>,
+        channel_id: &str,
+        siblings: &[&str],
+        can_manage: bool,
+    ) -> Element<'a, Message> {
+        if let Some(drag) = &conn.voice_user_drag {
+            if drag.from_channel_id == channel_id {
+                return item.into();
+            }
+            let over_id = channel_id.to_string();
+            let leave_id = channel_id.to_string();
+            return reorderable(item, CHANNEL_LIST_SPACING)
+                .on_hover(move |_| Message::VoiceUserDragOver(over_id.clone()))
+                .on_leave(Message::VoiceUserDragLeave(leave_id))
+                .drop_highlight(drag.over_channel_id.as_deref() == Some(channel_id))
+                .into();
+        }
+        Self::draggable_channel(conn, item, channel_id, siblings, can_manage)
+    }
+
     /// `item`, the sidebar entry of the channel `channel_id`, made draggable to reorder the
     /// channel for those who may manage channels. `siblings` are the IDs of the channels of
     /// its kind, in order.
@@ -718,12 +742,33 @@ impl EntmootApp {
                         ));
                     }
                     // The right padding centers the icons under a hovered channel's gear.
-                    let member_row = container(member_row).width(Length::Fill).padding(Padding {
-                        top: 1.0,
-                        right: 9.0,
-                        bottom: 1.0,
-                        left: 18.0,
-                    });
+                    let member_row: Element<'_, Message> = container(member_row)
+                        .width(Length::Fill)
+                        .padding(Padding {
+                            top: 1.0,
+                            right: 9.0,
+                            bottom: 1.0,
+                            left: 18.0,
+                        })
+                        .into();
+                    let member_row = if voice_ids.len() > 1 && conn.can_move_voice_user(&p.user_id)
+                    {
+                        let mut draggable =
+                            reorderable(member_row, 0.0).on_drag(Message::VoiceUserDragStarted {
+                                user_id: p.user_id.clone(),
+                                from_channel_id: ch.id.clone(),
+                            });
+                        if conn
+                            .voice_user_drag
+                            .as_ref()
+                            .is_some_and(|d| d.user_id == p.user_id && d.from_channel_id == ch.id)
+                        {
+                            draggable = draggable.on_drop(Message::VoiceUserDropped).lifted(true);
+                        }
+                        draggable.into()
+                    } else {
+                        member_row
+                    };
                     item = item.push(self.participant_context(
                         conn,
                         member_row,
@@ -731,7 +776,7 @@ impl EntmootApp {
                         MenuPlace::Sidebar,
                     ));
                 }
-                voice_list = voice_list.push(Self::draggable_channel(
+                voice_list = voice_list.push(Self::voice_channel_item(
                     conn, item, &ch.id, &voice_ids, can_manage,
                 ));
             }

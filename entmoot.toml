@@ -1,4 +1,4 @@
-server_name = "Entmoot"
+server_name = "Lokal"
 bind_addr = "0.0.0.0:4433"
 public_host = "127.0.0.1"
 data_dir = "./data"

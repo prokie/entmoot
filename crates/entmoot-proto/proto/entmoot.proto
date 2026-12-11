@@ -289,6 +289,22 @@ message VoiceKicked {
   string by_user_id = 1;
 }
 
+// Moves a member from their current voice channel to `target_channel_id` (Admin/Owner only;
+// Admins cannot move Owners). The member gets `VoiceRoomEvent.moved` and their client joins
+// `target_channel_id`.
+message MoveVoiceUserRequest {
+  string user_id = 1;
+  string target_channel_id = 2;
+}
+
+message MoveVoiceUserResponse {}
+
+// You were moved to `target_channel_id` by `by_user_id`.
+message VoiceMoved {
+  string target_channel_id = 1;
+  string by_user_id = 2;
+}
+
 enum VideoStreamKind {
   VIDEO_STREAM_SCREEN = 0;
   VIDEO_STREAM_WEBCAM = 1;
@@ -370,6 +386,8 @@ message VoiceRoomEvent {
     StreamViewers stream_viewers = 9;
     // Sent only to the member removed with `KickFromVoiceRequest`.
     VoiceKicked kicked = 10;
+    // Sent only to the member moved with `MoveVoiceUserRequest`.
+    VoiceMoved moved = 11;
   }
 }
 
@@ -570,6 +588,7 @@ message ClientEnvelope {
     LeaveServerRequest leave_server = 23;
     SetAvatarRequest set_avatar = 24;
     KickFromVoiceRequest kick_from_voice = 25;
+    MoveVoiceUserRequest move_voice_user = 26;
   }
 }
 
@@ -610,5 +629,6 @@ message ServerEnvelope {
     MemberLeft member_left = 29;
     SetAvatarResponse set_avatar = 30;
     KickFromVoiceResponse kick_from_voice = 31;
+    MoveVoiceUserResponse move_voice_user = 32;
   }
 }

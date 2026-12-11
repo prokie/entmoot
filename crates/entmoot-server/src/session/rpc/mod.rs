@@ -103,6 +103,7 @@ impl RpcCtx<'_> {
             Request::LeaveVoice(_) => self.leave_voice().await,
             Request::SetVoiceState(req) => self.set_voice_state(req).await,
             Request::KickFromVoice(req) => self.kick_from_voice(req).await,
+            Request::MoveVoiceUser(req) => self.move_voice_user(req).await,
             Request::StartVideoStream(req) => self.start_video_stream(req).await,
             Request::StopVideoStream(req) => self.stop_video_stream(req).await,
             Request::SubscribeVideo(req) => self.subscribe_video(req).await,

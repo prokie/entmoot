@@ -136,6 +136,14 @@ pub enum ClientCommand {
         /// Who to remove.
         user_id: String,
     },
+    /// Move a member from their current voice channel to `target_channel_id` on the viewed server
+    /// (Admin/Owner only; Admins cannot move Owners).
+    MoveVoiceUser {
+        /// Who to move.
+        user_id: String,
+        /// Destination voice channel ID.
+        target_channel_id: String,
+    },
     /// Request the server to mint a new invite code (Admin/Owner only).
     CreateInvite {
         /// Role assigned to users redeeming the invite.
@@ -465,6 +473,14 @@ pub enum ClientUpdate {
         /// The channel we were removed from.
         channel_id: String,
         /// The admin or owner who removed us.
+        by_user_id: String,
+    },
+    /// An admin moved us to another voice channel; [`Self::VoiceJoined`] for that channel came
+    /// just before.
+    MovedInVoice {
+        /// The channel we were moved to.
+        channel_id: String,
+        /// The admin or owner who moved us.
         by_user_id: String,
     },
     /// We had not spoken for the server's AFK timeout, so we moved to its AFK channel;
@@ -2159,6 +2175,24 @@ impl ActorState {
                 }
             }
 
+            ClientCommand::MoveVoiceUser {
+                user_id,
+                target_channel_id,
+            } => {
+                let Some(conn) = self.servers.viewed.as_mut() else {
+                    return;
+                };
+                if let Err(e) = conn
+                    .session
+                    .move_voice_user(user_id, target_channel_id)
+                    .await
+                {
+                    self.update_tx
+                        .emit(ClientUpdate::Error(format!("Move voice user failed: {e}")))
+                        .await;
+                }
+            }
+
             ClientCommand::DeleteChannel { channel_id } => {
                 let Some(conn) = self.servers.viewed.as_mut() else {
                     return;
@@ -3671,6 +3705,30 @@ impl ActorState {
             }
             return;
         }
+        if let Some(voice_room_event::Event::Moved(moved)) = ev.event {
+            let still_in_from = conn
+                .voice
+                .as_ref()
+                .is_some_and(|v| v.channel_id == ev.channel_id);
+            if still_in_from && moved.target_channel_id != ev.channel_id {
+                info!(
+                    from_channel_id = %ev.channel_id,
+                    target_channel_id = %moved.target_channel_id,
+                    by_user_id = %moved.by_user_id,
+                    "moved to another voice channel by an admin"
+                );
+                if self.join_voice(slot, moved.target_channel_id.clone()).await {
+                    self.play_sound(SoundEffect::VoiceJoin);
+                    self.update_tx
+                        .emit(ClientUpdate::MovedInVoice {
+                            channel_id: moved.target_channel_id,
+                            by_user_id: moved.by_user_id,
+                        })
+                        .await;
+                }
+            }
+            return;
+        }
         let Some(voice) = conn.voice.as_mut() else {
             return;
         };
@@ -3805,7 +3863,8 @@ impl ActorState {
                     .await;
             }
             // Handled before the room's state is borrowed.
-            Some(voice_room_event::Event::Kicked(_)) | None => {}
+            Some(voice_room_event::Event::Kicked(_) | voice_room_event::Event::Moved(_)) | None => {
+            }
         }
 
         if let Some(effect) = cue {

@@ -21,12 +21,12 @@ use entmoot_proto::wire::{
     CreateInviteResponse, DeleteChannelRequest, DeleteMessageRequest, EditMessageRequest,
     JoinVoiceRequest, JoinVoiceResponse, KickFromVoiceRequest, LeaveServerRequest,
     LeaveVoiceRequest, ListChannelsRequest, ListMessagesRequest, ListUsersRequest, MarkReadRequest,
-    NewAttachment, Ping, ReactionSummary, ReadStateInfo, RequestKeyframe, Role, SendMessageRequest,
-    ServerAuthResponse, ServerChallenge, ServerEnvelope, SetAvatarRequest, SetVoiceStateRequest,
-    StartVideoStreamRequest, StopVideoStreamRequest, SubscribeVideoRequest, ToggleReactionRequest,
-    UnsubscribeVideoRequest, UpdateChannelRequest, UserInfo, VideoStreamInfo,
-    VoiceChannelParticipants, VoiceRoomEvent, client_envelope, server_auth_response,
-    server_envelope,
+    MoveVoiceUserRequest, NewAttachment, Ping, ReactionSummary, ReadStateInfo, RequestKeyframe,
+    Role, SendMessageRequest, ServerAuthResponse, ServerChallenge, ServerEnvelope,
+    SetAvatarRequest, SetVoiceStateRequest, StartVideoStreamRequest, StopVideoStreamRequest,
+    SubscribeVideoRequest, ToggleReactionRequest, UnsubscribeVideoRequest, UpdateChannelRequest,
+    UserInfo, VideoStreamInfo, VoiceChannelParticipants, VoiceRoomEvent, client_envelope,
+    server_auth_response, server_envelope,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -837,6 +837,29 @@ impl ClientSession {
             server_envelope::Payload::KickFromVoice(_) => Ok(()),
             other => Err(ClientError::UnexpectedResponse(format!(
                 "expected KickFromVoiceResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Moves `user_id` from their current voice channel to `target_channel_id` (requires Admin or
+    /// Owner role; Admins cannot move Owners).
+    pub async fn move_voice_user(
+        &mut self,
+        user_id: impl Into<String>,
+        target_channel_id: impl Into<String>,
+    ) -> Result<(), ClientError> {
+        match self
+            .request(client_envelope::Payload::MoveVoiceUser(
+                MoveVoiceUserRequest {
+                    user_id: user_id.into(),
+                    target_channel_id: target_channel_id.into(),
+                },
+            ))
+            .await?
+        {
+            server_envelope::Payload::MoveVoiceUser(_) => Ok(()),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected MoveVoiceUserResponse, got {other:?}"
             ))),
         }
     }

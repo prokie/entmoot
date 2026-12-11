@@ -28,9 +28,11 @@ pub(super) fn reorderable<'a, Message>(
         gap,
         on_drag: None,
         on_hover: None,
+        on_leave: None,
         on_drop: None,
         lifted: false,
         drop_edge: None,
+        drop_highlight: false,
     }
 }
 
@@ -41,9 +43,11 @@ pub(super) struct Reorderable<'a, Message> {
     gap: f32,
     on_drag: Option<Message>,
     on_hover: Option<Box<dyn Fn(DropEdge) -> Message + 'a>>,
+    on_leave: Option<Message>,
     on_drop: Option<Message>,
     lifted: bool,
     drop_edge: Option<DropEdge>,
+    drop_highlight: bool,
 }
 
 impl<'a, Message> Reorderable<'a, Message> {
@@ -58,6 +62,12 @@ impl<'a, Message> Reorderable<'a, Message> {
     /// a drag that could land here is on.
     pub(super) fn on_hover(mut self, on_hover: impl Fn(DropEdge) -> Message + 'a) -> Self {
         self.on_hover = Some(Box::new(on_hover));
+        self
+    }
+
+    /// Sent when the cursor leaves the row while [`Self::on_hover`] is set.
+    pub(super) fn on_leave(mut self, message: Message) -> Self {
+        self.on_leave = Some(message);
         self
     }
 
@@ -76,6 +86,13 @@ impl<'a, Message> Reorderable<'a, Message> {
     /// Draws the drop line in the gap on this side of the row.
     pub(super) fn drop_edge(mut self, edge: Option<DropEdge>) -> Self {
         self.drop_edge = edge;
+        self
+    }
+
+    /// Highlights the whole row as an active drop target (e.g. a voice channel while dragging a
+    /// participant onto it).
+    pub(super) fn drop_highlight(mut self, highlight: bool) -> Self {
+        self.drop_highlight = highlight;
         self
     }
 }
@@ -189,8 +206,13 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Reorderabl
                 });
                 if edge != state.hovered {
                     state.hovered = edge;
-                    if let Some(edge) = edge {
-                        shell.publish(on_hover(edge));
+                    match edge {
+                        Some(edge) => shell.publish(on_hover(edge)),
+                        None => {
+                            if let Some(on_leave) = &self.on_leave {
+                                shell.publish(on_leave.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -218,16 +240,23 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Reorderabl
         viewport: &Rectangle,
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
-        if tree.state.downcast_ref::<State>().dragging {
+        if self.lifted {
             return mouse::Interaction::Grabbing;
         }
-        self.content.as_widget().mouse_interaction(
+        let inner = self.content.as_widget().mouse_interaction(
             &tree.children[0],
             layout,
             cursor,
             viewport,
             renderer,
-        )
+        );
+        if inner == mouse::Interaction::None
+            && self.on_drag.is_some()
+            && cursor.is_over(layout.bounds())
+        {
+            return mouse::Interaction::Grab;
+        }
+        inner
     }
 
     fn draw(
@@ -265,6 +294,25 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for Reorderabl
                     Color {
                         a: 0.6,
                         ..theme::BG_SIDEBAR
+                    },
+                );
+            });
+        }
+        if self.drop_highlight {
+            renderer.with_layer(bounds, |renderer| {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: Border {
+                            color: theme::ACCENT,
+                            width: 1.5,
+                            radius: 6.0.into(),
+                        },
+                        ..renderer::Quad::default()
+                    },
+                    Color {
+                        a: 0.14,
+                        ..theme::ACCENT
                     },
                 );
             });

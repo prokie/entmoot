@@ -360,6 +360,17 @@ enum Message {
     ChannelDragOver(String, DropEdge),
     /// The dragged channel was let go.
     ChannelDropped,
+    /// A voice participant row was dragged far enough to start moving them to another channel.
+    VoiceUserDragStarted {
+        user_id: String,
+        from_channel_id: String,
+    },
+    /// While a voice participant is dragged: the cursor is over this voice channel.
+    VoiceUserDragOver(String),
+    /// While a voice participant is dragged: the cursor left this voice channel.
+    VoiceUserDragLeave(String),
+    /// The dragged voice participant was let go.
+    VoiceUserDropped,
     CreateInvitePressed,
     /// Copies the invite URI and closes its card.
     CopyInvitePressed(String),
@@ -417,6 +428,14 @@ impl SettingsPage {
 enum MenuPlace {
     Sidebar,
     Stage,
+}
+
+/// A voice participant being dragged in the sidebar from one voice channel to another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VoiceUserDrag {
+    user_id: String,
+    from_channel_id: String,
+    over_channel_id: Option<String>,
 }
 
 /// A voice participant's menu (profile, mute, kick), opened by right-clicking them.
@@ -511,6 +530,8 @@ struct ConnectedServerState {
     channel_dialog: Option<ChannelDialog>,
     /// The channel being dragged in the sidebar to reorder it, while a drag is on.
     channel_drag: Option<ChannelDrag>,
+    /// The voice participant being dragged in the sidebar to another voice channel, while on.
+    voice_user_drag: Option<VoiceUserDrag>,
     /// Share Screen source & audio picker dialog, while open.
     share_dialog: Option<ShareDialog>,
     /// Whether the dialog confirming that we leave this server is open.
@@ -623,6 +644,32 @@ impl ConnectedServerState {
                 .is_some_and(|u| u.role <= self.self_user.role)
     }
 
+    /// Whether we may drag `user_id` between voice channels: anyone can drag themselves, and
+    /// Admins/Owners can move anyone they may kick from voice.
+    fn can_move_voice_user(&self, user_id: &str) -> bool {
+        user_id == self.self_user.id || self.can_kick_from_voice(user_id)
+    }
+
+    /// Cancels `voice_user_drag` if the dragged user is no longer in `from_channel_id`.
+    fn sync_voice_user_drag(&mut self) {
+        let Some(drag) = &self.voice_user_drag else {
+            return;
+        };
+        let in_source =
+            if self.active_voice_channel.as_deref() == Some(drag.from_channel_id.as_str()) {
+                self.voice_participants
+                    .iter()
+                    .any(|p| p.user_id == drag.user_id)
+            } else {
+                self.voice_channel_participants
+                    .get(&drag.from_channel_id)
+                    .is_some_and(|people| people.iter().any(|p| p.user_id == drag.user_id))
+            };
+        if !in_source {
+            self.voice_user_drag = None;
+        }
+    }
+
     /// The voice channel `user_id` is in, if any.
     fn voice_channel_of(&self, user_id: &str) -> Option<&ChannelInfo> {
         let ours = self
@@ -677,6 +724,17 @@ impl ConnectedServerState {
             .is_some_and(|drag| !ids.contains(drag.channel_id.as_str()))
         {
             self.channel_drag = None;
+        }
+        if let Some(drag) = &mut self.voice_user_drag {
+            if !ids.contains(drag.from_channel_id.as_str()) {
+                self.voice_user_drag = None;
+            } else if drag
+                .over_channel_id
+                .as_deref()
+                .is_some_and(|id| !ids.contains(id))
+            {
+                drag.over_channel_id = None;
+            }
         }
         if self
             .channel_dialog
@@ -849,6 +907,8 @@ impl ConnectedServerState {
         self.uploads = PendingUploads::default();
         self.saves.clear();
         self.channel_dialog = None;
+        self.channel_drag = None;
+        self.voice_user_drag = None;
         self.share_dialog = None;
         self.confirm_leave = false;
         self.server_menu_open = false;
@@ -864,6 +924,8 @@ impl ConnectedServerState {
         self.saves.clear();
         self.image_viewer = None;
         self.channel_dialog = None;
+        self.channel_drag = None;
+        self.voice_user_drag = None;
         self.share_dialog = None;
         self.confirm_leave = false;
         self.server_menu_open = false;
@@ -1099,6 +1161,7 @@ impl EntmootApp {
         let dialog_open = self.connected.as_ref().is_some_and(|c| {
             c.channel_dialog.is_some()
                 || c.channel_drag.is_some()
+                || c.voice_user_drag.is_some()
                 || c.share_dialog.is_some()
                 || c.confirm_leave
                 || c.server_menu_open
@@ -1441,6 +1504,7 @@ impl EntmootApp {
                             || conn.profile.take().is_some()
                             || conn.channel_dialog.take().is_some()
                             || conn.channel_drag.take().is_some()
+                            || conn.voice_user_drag.take().is_some()
                             || closed_share
                             || std::mem::take(&mut conn.confirm_leave)
                             || std::mem::take(&mut conn.server_menu_open)
@@ -2422,6 +2486,7 @@ impl EntmootApp {
             Message::ChannelDragStarted(channel_id) => {
                 if let Some(conn) = self.connected.as_mut()
                     && conn.can_manage_channels()
+                    && conn.voice_user_drag.is_none()
                 {
                     conn.channel_drag = Some(ChannelDrag::new(channel_id));
                 }
@@ -2457,6 +2522,71 @@ impl EntmootApp {
                             ..ChannelChanges::default()
                         },
                     });
+                }
+            }
+            Message::VoiceUserDragStarted {
+                user_id,
+                from_channel_id,
+            } => {
+                if let Some(conn) = self.connected.as_mut()
+                    && conn.can_move_voice_user(&user_id)
+                {
+                    conn.channel_drag = None;
+                    conn.voice_user_drag = Some(VoiceUserDrag {
+                        user_id,
+                        from_channel_id,
+                        over_channel_id: None,
+                    });
+                }
+            }
+            Message::VoiceUserDragOver(channel_id) => {
+                if let Some(drag) = self
+                    .connected
+                    .as_mut()
+                    .and_then(|conn| conn.voice_user_drag.as_mut())
+                {
+                    drag.over_channel_id =
+                        (channel_id != drag.from_channel_id).then_some(channel_id);
+                }
+            }
+            Message::VoiceUserDragLeave(channel_id) => {
+                if let Some(drag) = self
+                    .connected
+                    .as_mut()
+                    .and_then(|conn| conn.voice_user_drag.as_mut())
+                    && drag.over_channel_id.as_deref() == Some(channel_id.as_str())
+                {
+                    drag.over_channel_id = None;
+                }
+            }
+            Message::VoiceUserDropped => {
+                let action = self.connected.as_mut().and_then(|conn| {
+                    let drag = conn.voice_user_drag.take()?;
+                    let target_channel_id = drag.over_channel_id?;
+                    if target_channel_id == drag.from_channel_id {
+                        return None;
+                    }
+                    let is_voice = conn.channels.iter().any(|c| {
+                        c.id == target_channel_id && c.kind == ChannelKind::ChannelVoice as i32
+                    });
+                    if !is_voice {
+                        return None;
+                    }
+                    if drag.user_id == conn.self_user.id {
+                        Some(ClientCommand::JoinVoice {
+                            channel_id: target_channel_id,
+                        })
+                    } else if conn.can_move_voice_user(&drag.user_id) {
+                        Some(ClientCommand::MoveVoiceUser {
+                            user_id: drag.user_id,
+                            target_channel_id,
+                        })
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cmd) = action {
+                    self.send_cmd(cmd);
                 }
             }
             Message::CreateInvitePressed => {
@@ -2725,6 +2855,7 @@ impl EntmootApp {
                     latest_invite: None,
                     channel_dialog: None,
                     channel_drag: None,
+                    voice_user_drag: None,
                     share_dialog: None,
                     confirm_leave: false,
                     server_menu_open: false,
@@ -2926,6 +3057,7 @@ impl EntmootApp {
             ClientUpdate::VoiceParticipantsUpdated(participants) => {
                 if let Some(conn) = self.voice_server_mut() {
                     conn.voice_participants = participants;
+                    conn.sync_voice_user_drag();
                 }
             }
             ClientUpdate::VoiceChannelParticipantsUpdated(VoiceChannelParticipants {
@@ -2939,6 +3071,7 @@ impl EntmootApp {
                         conn.voice_channel_participants
                             .insert(channel_id, participants);
                     }
+                    conn.sync_voice_user_drag();
                 }
             }
             ClientUpdate::ActiveSpeakersUpdated(speakers) => {
@@ -2962,6 +3095,25 @@ impl EntmootApp {
                         .find(|u| u.id == by_user_id)
                         .map_or("an admin", |u| u.display_name.as_str());
                     let text = format!("{by} removed you from {channel}.");
+                    self.show_toast(text);
+                }
+            }
+            ClientUpdate::MovedInVoice {
+                channel_id,
+                by_user_id,
+            } => {
+                if let Some(conn) = self.voice_server() {
+                    let channel = conn
+                        .channels
+                        .iter()
+                        .find(|c| c.id == channel_id)
+                        .map_or("another voice channel", |c| c.name.as_str());
+                    let by = conn
+                        .users
+                        .iter()
+                        .find(|u| u.id == by_user_id)
+                        .map_or("an admin", |u| u.display_name.as_str());
+                    let text = format!("{by} moved you to {channel}.");
                     self.show_toast(text);
                 }
             }
@@ -5271,6 +5423,117 @@ mod tests {
         assert!(
             matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
             "actor command channel must close immediately so QUIC CONNECTION_CLOSE is sent"
+        );
+    }
+
+    #[test]
+    fn dragging_voice_users_moves_them_or_joins_for_self() {
+        let mut app = connected_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+
+        let voice = |id: &str, name: &str| ChannelInfo {
+            id: id.into(),
+            name: name.into(),
+            kind: ChannelKind::ChannelVoice as i32,
+            ..ChannelInfo::default()
+        };
+        let user = |id: &str, name: &str, role: Role| UserInfo {
+            id: id.into(),
+            display_name: name.into(),
+            role: role as i32,
+            online: true,
+            ..UserInfo::default()
+        };
+        {
+            let conn = app.connected.as_mut().unwrap();
+            conn.self_user = user("me", "Ada", Role::Admin);
+            conn.channels = vec![voice("lounge", "Lounge"), voice("gaming", "Gaming")];
+            conn.users = vec![
+                user("me", "Ada", Role::Admin),
+                user("bob", "Bob", Role::Member),
+                user("olive", "Olive", Role::Owner),
+            ];
+            conn.active_voice_channel = Some("lounge".into());
+            conn.voice_participants = vec![
+                VoiceParticipant {
+                    user_id: "me".into(),
+                    display_name: "Ada".into(),
+                    voice_track_id: 1,
+                    ..VoiceParticipant::default()
+                },
+                VoiceParticipant {
+                    user_id: "bob".into(),
+                    display_name: "Bob".into(),
+                    voice_track_id: 2,
+                    ..VoiceParticipant::default()
+                },
+                VoiceParticipant {
+                    user_id: "olive".into(),
+                    display_name: "Olive".into(),
+                    voice_track_id: 3,
+                    ..VoiceParticipant::default()
+                },
+            ];
+        }
+        sent_commands(&mut rx);
+
+        // Admin cannot drag an Owner.
+        let _ = app.update(Message::VoiceUserDragStarted {
+            user_id: "olive".into(),
+            from_channel_id: "lounge".into(),
+        });
+        assert!(app.connected.as_ref().unwrap().voice_user_drag.is_none());
+
+        // Dragging Bob onto Gaming sends MoveVoiceUser.
+        let _ = app.update(Message::VoiceUserDragStarted {
+            user_id: "bob".into(),
+            from_channel_id: "lounge".into(),
+        });
+        let _ = app.update(Message::VoiceUserDragOver("gaming".into()));
+        let _ = app.view(app.main_window);
+        let _ = app.update(Message::VoiceUserDropped);
+        assert!(matches!(
+            sent_commands(&mut rx).as_slice(),
+            [ClientCommand::MoveVoiceUser {
+                user_id,
+                target_channel_id,
+            }] if user_id == "bob" && target_channel_id == "gaming"
+        ));
+
+        // Leaving the target channel before dropping cancels without sending a command.
+        let _ = app.update(Message::VoiceUserDragStarted {
+            user_id: "bob".into(),
+            from_channel_id: "lounge".into(),
+        });
+        let _ = app.update(Message::VoiceUserDragOver("gaming".into()));
+        let _ = app.update(Message::VoiceUserDragLeave("gaming".into()));
+        let _ = app.update(Message::VoiceUserDropped);
+        assert!(sent_commands(&mut rx).is_empty());
+
+        // Dragging yourself onto another voice channel sends JoinVoice (works for Members too).
+        app.connected.as_mut().unwrap().self_user.role = Role::Member as i32;
+        assert!(!app.connected.as_ref().unwrap().can_move_voice_user("bob"));
+        assert!(app.connected.as_ref().unwrap().can_move_voice_user("me"));
+        let _ = app.update(Message::VoiceUserDragStarted {
+            user_id: "me".into(),
+            from_channel_id: "lounge".into(),
+        });
+        let _ = app.update(Message::VoiceUserDragOver("gaming".into()));
+        let _ = app.update(Message::VoiceUserDropped);
+        assert!(matches!(
+            sent_commands(&mut rx).as_slice(),
+            [ClientCommand::JoinVoice { channel_id }] if channel_id == "gaming"
+        ));
+
+        // MovedInVoice shows a toast naming who moved us and where.
+        let _ = app.update(core_update(ClientUpdate::MovedInVoice {
+            channel_id: "gaming".into(),
+            by_user_id: "olive".into(),
+        }));
+        assert_eq!(
+            app.status_toast.as_ref().map(|t| t.text.as_str()),
+            Some("Olive moved you to Gaming.")
         );
     }
 }

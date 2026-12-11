@@ -6,9 +6,9 @@ use std::sync::Arc;
 use entmoot_proto::wire::server_envelope::Payload as Reply;
 use entmoot_proto::wire::{
     ChannelKind, JoinVoiceRequest, JoinVoiceResponse, KickFromVoiceRequest, KickFromVoiceResponse,
-    LeaveVoiceResponse, RequestKeyframe, SetVoiceStateRequest, SetVoiceStateResponse,
-    StartVideoStreamRequest, StartVideoStreamResponse, StopVideoStreamRequest,
-    StopVideoStreamResponse, SubscribeVideoRequest, SubscribeVideoResponse,
+    LeaveVoiceResponse, MoveVoiceUserRequest, MoveVoiceUserResponse, RequestKeyframe,
+    SetVoiceStateRequest, SetVoiceStateResponse, StartVideoStreamRequest, StartVideoStreamResponse,
+    StopVideoStreamRequest, StopVideoStreamResponse, SubscribeVideoRequest, SubscribeVideoResponse,
     UnsubscribeVideoRequest, UnsubscribeVideoResponse, VideoCodec, VideoStreamKind,
 };
 use entmoot_sfu::{JoinVoicePeer, SfuError, StartVideoStreamParams};
@@ -106,6 +106,73 @@ impl RpcCtx<'_> {
             Some(channel_id) => {
                 info!(user_id = %actor.id, target_user_id = %target.id, %channel_id, "kicked member from voice");
                 Reply::KickFromVoice(KickFromVoiceResponse {})
+            }
+            None => error_payload("NOT_IN_VOICE", "that member is not in a voice channel"),
+        }
+    }
+
+    /// Moves another member from their current voice channel to another voice channel. Admins and
+    /// Owners only, and Admins cannot move Owners.
+    pub(super) async fn move_voice_user(&self, req: MoveVoiceUserRequest) -> Reply {
+        let actor = self.user;
+        if !is_admin_or_owner(actor.role) {
+            warn!(user_id = %actor.id, target_user_id = %req.user_id, "non-admin attempted to move member in voice");
+            return error_payload(
+                "FORBIDDEN",
+                "only admins and owners can move people between voice channels",
+            );
+        }
+        if req.user_id == actor.id {
+            return error_payload(
+                "INVALID_ARGUMENT",
+                "join the channel instead of moving yourself",
+            );
+        }
+        let target = match self.state.db.find_user_by_id(&req.user_id).await {
+            Ok(Some(target)) => target,
+            Ok(None) => return error_payload("NOT_FOUND", "no such member"),
+            Err(e) => return db_err_payload(&actor.id, "move voice user", e),
+        };
+        // Roles are numbered by rank: Member < Admin < Owner.
+        if (target.role as i32) > (actor.role as i32) {
+            warn!(user_id = %actor.id, target_user_id = %target.id, "admin attempted to move an owner in voice");
+            return error_payload(
+                "FORBIDDEN",
+                "admins cannot move owners between voice channels",
+            );
+        }
+        let ch = match self
+            .state
+            .db
+            .find_channel_by_id(&req.target_channel_id)
+            .await
+        {
+            Ok(Some(ch)) if ch.kind == ChannelKind::ChannelVoice => ch,
+            Ok(Some(_)) => {
+                warn!(user_id = %actor.id, target_channel_id = %req.target_channel_id, "attempted to move member to non-voice channel");
+                return error_payload("INVALID_ARGUMENT", "target channel is not a voice channel");
+            }
+            Ok(None) => {
+                warn!(user_id = %actor.id, target_channel_id = %req.target_channel_id, "attempted to move member to unknown channel");
+                return error_payload("NOT_FOUND", "voice channel does not exist");
+            }
+            Err(e) => return db_err_payload(&actor.id, "move voice user", e),
+        };
+        match self
+            .state
+            .sfu
+            .move_voice_user(&target.id, &ch.id, &actor.id)
+            .await
+        {
+            Some(from_channel_id) => {
+                info!(
+                    user_id = %actor.id,
+                    target_user_id = %target.id,
+                    %from_channel_id,
+                    target_channel_id = %ch.id,
+                    "moved member between voice channels"
+                );
+                Reply::MoveVoiceUser(MoveVoiceUserResponse {})
             }
             None => error_payload("NOT_IN_VOICE", "that member is not in a voice channel"),
         }
