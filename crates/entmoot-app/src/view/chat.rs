@@ -22,9 +22,12 @@ const INLINE_IMAGE_MAX: (f32, f32) = (400.0, 300.0);
 const FILE_CARD_MAX_WIDTH: f32 = 420.0;
 
 impl EntmootApp {
+    /// The selected text channel: its header bar, then `banners`, then the timeline, composer
+    /// and members drawer.
     pub(super) fn view_text_chat_stage<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
+        banners: Option<Element<'a, Message>>,
     ) -> Element<'a, Message> {
         let selected_ch = conn
             .selected_text_channel
@@ -62,10 +65,7 @@ impl EntmootApp {
                 .on_press(Message::ToggleMembersDrawer),
         );
 
-        let header = container(header_row)
-            .padding([12, 18])
-            .width(Length::Fill)
-            .style(theme::chat_header_style);
+        let header = super::header_bar(header_row);
 
         // Message history timeline
         let ch_state = conn.chat.channel(ch_id);
@@ -243,7 +243,9 @@ impl EntmootApp {
             body_row = body_row.push(self.view_members_drawer(conn));
         }
 
-        let stage = column![header, body_row]
+        let stage = column![header]
+            .push(banners)
+            .push(body_row)
             .width(Length::Fill)
             .height(Length::Fill);
         if !conn.files_hovering {

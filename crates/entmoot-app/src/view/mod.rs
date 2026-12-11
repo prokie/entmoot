@@ -33,7 +33,9 @@ const RAIL_WIDTH: f32 = 64.0;
 const SIDEBAR_WIDTH: f32 = 260.0;
 /// Padding around the sidebar's channel list and server header.
 const SIDEBAR_PADDING: f32 = 14.0;
-/// Height of the server name button at the top of the sidebar, which opens the server menu.
+/// Height of the bars across the top of the sidebar and the stage, which line up.
+const HEADER_BAR_HEIGHT: f32 = 56.0;
+/// Height of the server name button in the sidebar's header bar, which opens the server menu.
 const SERVER_HEADER_HEIGHT: f32 = 40.0;
 /// Width and height of the settings button shown over a hovered channel row.
 const CHANNEL_ACTION_SIZE: f32 = 24.0;
@@ -71,6 +73,46 @@ fn dropdown<'a>(
     stack![base, opaque(backdrop)].into()
 }
 
+/// `content` with `tip` shown next to it, at `position`, while hovered.
+fn with_tooltip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    tip: &'a str,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(tip).size(12))
+            .padding([4, 8])
+            .style(theme::tooltip_style),
+        position,
+    )
+    .gap(6)
+    .into()
+}
+
+/// A bar across the top of the stage holding `content` (a channel's name and actions), level
+/// with the sidebar's header bar and underlined like it.
+fn header_bar<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    column![
+        container(content)
+            .width(Length::Fill)
+            .center_y(HEADER_BAR_HEIGHT)
+            .padding([0, 18])
+            .style(theme::header_bar_style),
+        divider(),
+    ]
+    .into()
+}
+
+/// A faint one-pixel line across the available width.
+fn divider<'a>() -> Element<'a, Message> {
+    container(Space::new())
+        .width(Length::Fill)
+        .height(1)
+        .style(theme::divider_style)
+        .into()
+}
+
 /// A borderless icon button with `tip` shown above it on hover. `danger` draws the icon red
 /// (muted, deafened); `active` highlights the button while what it opens is shown.
 fn dock_button<'a>(
@@ -87,18 +129,25 @@ fn dock_button<'a>(
     } else {
         theme::ICON
     };
-    tooltip(
+    with_tooltip(
         button(icons::icon(icon, 16.0, color))
             .padding(6)
             .style(theme::icon_button(active))
             .on_press(on_press),
-        container(text(tip).size(12))
-            .padding([4, 8])
-            .style(theme::tooltip_style),
+        tip,
         tooltip::Position::Top,
     )
-    .gap(6)
-    .into()
+}
+
+/// The voice dock's button leaving the call: a quiet hang-up icon that turns red on hover.
+fn hangup_button<'a>() -> Element<'a, Message> {
+    let base = button(icons::icon(Icon::PhoneOff, 16.0, theme::ICON))
+        .padding(6)
+        .style(theme::hangup_button)
+        .on_press(Message::LeaveVoicePressed);
+    // Drawn over the base's icon while hovered; it takes no input, so clicks reach the button.
+    let red = container(icons::icon(Icon::PhoneOff, 16.0, theme::DANGER_RED)).center(Length::Fill);
+    with_tooltip(hover(base, red), "Leave Voice", tooltip::Position::Top)
 }
 
 impl EntmootApp {
@@ -149,7 +198,7 @@ impl EntmootApp {
                 shell,
                 Self::view_server_menu(conn),
                 Padding {
-                    top: SIDEBAR_PADDING + SERVER_HEADER_HEIGHT + 4.0,
+                    top: (HEADER_BAR_HEIGHT + SERVER_HEADER_HEIGHT) / 2.0 + 4.0,
                     right: 0.0,
                     bottom: 0.0,
                     left: RAIL_WIDTH + SIDEBAR_PADDING,
@@ -445,6 +494,7 @@ impl EntmootApp {
     }
 
     fn view_sidebar(&self) -> Element<'_, Message> {
+        let mut sidebar = Column::new().height(Length::Fill);
         let mut body = Column::new()
             .spacing(12)
             .padding(SIDEBAR_PADDING)
@@ -453,29 +503,35 @@ impl EntmootApp {
         if let Some(conn) = &self.connected {
             // The server menu (see `view_server_menu`) opens just below this button.
             let menu_open = conn.server_menu_open;
-            body = body.push(
-                button(
-                    row![
-                        container(
-                            text(&conn.server_name)
-                                .size(16)
-                                .color(theme::TEXT_PRIMARY)
-                                .wrapping(Wrapping::None),
-                        )
+            let server_button = button(
+                row![
+                    container(
+                        text(&conn.server_name)
+                            .size(16)
+                            .color(theme::TEXT_PRIMARY)
+                            .wrapping(Wrapping::None),
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
+                    icons::icon(Icon::ChevronDown, 16.0, theme::ICON),
+                ]
+                .spacing(6)
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(SERVER_HEADER_HEIGHT)
+            .padding([0, 10])
+            .style(theme::channel_button(menu_open))
+            .on_press(Message::ShowServerMenu(!menu_open));
+            sidebar = sidebar
+                .push(
+                    container(server_button)
                         .width(Length::Fill)
-                        .clip(true),
-                        icons::icon(Icon::ChevronDown, 16.0, theme::ICON),
-                    ]
-                    .spacing(6)
-                    .height(Length::Fill)
-                    .align_y(Alignment::Center),
+                        .center_y(HEADER_BAR_HEIGHT)
+                        .padding([0.0, SIDEBAR_PADDING]),
                 )
-                .width(Length::Fill)
-                .height(SERVER_HEADER_HEIGHT)
-                .padding([0, 10])
-                .style(theme::channel_button(menu_open))
-                .on_press(Message::ShowServerMenu(!menu_open)),
-            );
+                .push(divider());
 
             let can_manage = conn.can_manage_channels();
 
@@ -528,32 +584,46 @@ impl EntmootApp {
                     let is_self = p.user_id == conn.self_user.id;
                     // Speaking state is only known for the room we are in.
                     let speaking = in_this_voice && self.is_participant_speaking(p, is_self);
-                    let mut status_tags = String::new();
-                    if p.self_deafened {
-                        status_tags.push_str(" [deaf]");
-                    } else if p.self_muted {
-                        status_tags.push_str(" [muted]");
-                    }
                     let face = avatar::with_speaking_ring(
                         avatar::member_avatar(conn, &p.user_id, &p.display_name, 18.0),
                         speaking,
                     );
-                    voice_list = voice_list.push(
+                    let mut member_row = row![
+                        face,
                         container(
-                            row![
-                                face,
-                                text(format!("{}{}", p.display_name, status_tags))
-                                    .size(13)
-                                    .color(if speaking {
-                                        theme::SPEAKING_GREEN
-                                    } else {
-                                        theme::TEXT_MUTED
-                                    }),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
+                            text(&p.display_name)
+                                .size(13)
+                                .color(if speaking {
+                                    theme::SPEAKING_GREEN
+                                } else {
+                                    theme::TEXT_MUTED
+                                })
+                                .wrapping(Wrapping::None),
                         )
-                        .padding([1, 18]),
+                        .width(Length::Fill)
+                        .clip(true),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center);
+                    if p.self_muted {
+                        member_row =
+                            member_row.push(icons::icon(Icon::MicOff, 14.0, theme::DANGER_RED));
+                    }
+                    if p.self_deafened {
+                        member_row = member_row.push(icons::icon(
+                            Icon::HeadphoneOff,
+                            14.0,
+                            theme::DANGER_RED,
+                        ));
+                    }
+                    // The right padding centers the icons under a hovered channel's gear.
+                    voice_list = voice_list.push(
+                        container(member_row).width(Length::Fill).padding(Padding {
+                            top: 1.0,
+                            right: 9.0,
+                            bottom: 1.0,
+                            left: 18.0,
+                        }),
                     );
                 }
             }
@@ -623,7 +693,7 @@ impl EntmootApp {
 
         let voice_bar = self.view_bottom_voice_bar();
 
-        container(column![body, voice_bar].height(Length::Fill))
+        container(sidebar.push(body).push(voice_bar))
             .width(SIDEBAR_WIDTH)
             .height(Length::Fill)
             .style(theme::sidebar_style)
@@ -660,17 +730,12 @@ impl EntmootApp {
             if !viewed || conn.active_stage != ActiveStage::VoiceStage {
                 voice_hdr = voice_hdr.push(
                     button(text("Stage").size(11))
-                        .padding([3, 7])
-                        .style(theme::toggle_button(false, true))
+                        .padding([4, 7])
+                        .style(theme::subtle_action_button)
                         .on_press(Message::ShowVoiceStage),
                 );
             }
-            voice_hdr = voice_hdr.push(
-                button(text("Leave").size(11))
-                    .padding([3, 7])
-                    .style(theme::toggle_button(true, false))
-                    .on_press(Message::LeaveVoicePressed),
-            );
+            voice_hdr = voice_hdr.push(hangup_button());
             col = col.push(voice_hdr);
             let capped = if conn.voice_bitrate_kbps < self.bitrate_kbps {
                 " (channel cap)"
@@ -858,20 +923,23 @@ impl EntmootApp {
             );
         }
 
-        let is_text_chat = self.settings_page.is_none()
+        // A channel's stage starts with its header bar, level with the sidebar's; the banners
+        // go below it.
+        if self.settings_page.is_none()
             && !self.show_join_panel
-            && self
-                .connected
-                .as_ref()
-                .is_some_and(|c| c.active_stage == ActiveStage::TextChat);
-
-        if is_text_chat && let Some(conn) = &self.connected {
-            let mut root = Column::new().width(Length::Fill).height(Length::Fill);
-            if has_banners {
-                root = root.push(container(banners).padding([12, 16]).width(Length::Fill));
-            }
-            root = root.push(self.view_text_chat_stage(conn));
-            return container(root)
+            && let Some(conn) = &self.connected
+        {
+            let banners = has_banners.then(|| {
+                container(banners)
+                    .padding([12, 16])
+                    .width(Length::Fill)
+                    .into()
+            });
+            let stage = match conn.active_stage {
+                ActiveStage::TextChat => self.view_text_chat_stage(conn, banners),
+                ActiveStage::VoiceStage => self.view_voice_stage(conn, banners),
+            };
+            return container(stage)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(theme::stage_style)
@@ -885,10 +953,8 @@ impl EntmootApp {
 
         if let Some(page) = self.settings_page {
             content = content.push(self.view_settings(page));
-        } else if self.show_join_panel || self.connected.is_none() {
+        } else {
             content = content.push(self.view_join_panel());
-        } else if let Some(conn) = &self.connected {
-            content = content.push(self.view_voice_stage(conn));
         }
 
         container(scrollable(content))

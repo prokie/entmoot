@@ -10,6 +10,9 @@ pub const BG_CARD: Color = Color::from_rgb(0.18, 0.20, 0.25);
 pub const BG_VOICE_BAR: Color = Color::from_rgb(0.09, 0.10, 0.13);
 
 pub const BORDER_SUBTLE: Color = Color::from_rgb(0.24, 0.27, 0.33);
+/// Lines between the window's panels (rail, sidebar, stage, headers, docks): faint enough that
+/// the panels' backgrounds, not their outlines, set them apart.
+pub const DIVIDER: Color = Color::from_rgba(0.24, 0.27, 0.33, 0.4);
 pub const ACCENT: Color = Color::from_rgb(0.35, 0.56, 0.96);
 pub const SPEAKING_GREEN: Color = Color::from_rgb(0.22, 0.84, 0.49);
 pub const DANGER_RED: Color = Color::from_rgb(0.88, 0.30, 0.32);
@@ -36,7 +39,7 @@ pub fn sidebar_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(BG_SIDEBAR)),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: DIVIDER,
             width: 1.0,
             radius: 0.0.into(),
         },
@@ -55,7 +58,7 @@ pub fn voice_bar_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(BG_VOICE_BAR)),
         border: Border {
-            color: BORDER_SUBTLE,
+            color: DIVIDER,
             width: 1.0,
             radius: 0.0.into(),
         },
@@ -79,11 +82,7 @@ pub fn participant_card_style(speaking: bool) -> impl Fn(&Theme) -> container::S
     move |_theme: &Theme| container::Style {
         background: Some(Background::Color(BG_CARD)),
         border: Border {
-            color: if speaking {
-                SPEAKING_GREEN
-            } else {
-                BORDER_SUBTLE
-            },
+            color: if speaking { SPEAKING_GREEN } else { DIVIDER },
             width: if speaking { 2.5 } else { 1.0 },
             radius: 12.0.into(),
         },
@@ -191,14 +190,19 @@ pub fn toggle_button(
     }
 }
 
-pub fn chat_header_style(_theme: &Theme) -> container::Style {
+/// The bar across the top of the stage (channel name and its actions), level with the
+/// sidebar's server name.
+pub fn header_bar_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(BG_SIDEBAR)),
-        border: Border {
-            color: BORDER_SUBTLE,
-            width: 1.0,
-            radius: 0.0.into(),
-        },
+        ..container::Style::default()
+    }
+}
+
+/// A one-pixel line between panels, such as under a header bar.
+pub fn divider_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(DIVIDER)),
         ..container::Style::default()
     }
 }
@@ -315,6 +319,69 @@ pub fn channel_row_action_button(
             background: Some(Background::Color(bg)),
             border: Border {
                 radius: 4.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// The voice dock's hang-up button: quiet until hovered, then red.
+pub fn hangup_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered | button::Status::Pressed => Color {
+            a: 0.16,
+            ..DANGER_RED
+        },
+        _ => Color::TRANSPARENT,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        border: Border {
+            radius: 6.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+/// The bar of call controls floating at the bottom of the voice stage.
+pub fn control_bar_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color { a: 0.94, ..BG_RAIL })),
+        border: Border {
+            color: DIVIDER,
+            width: 1.0,
+            radius: 14.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.4),
+            offset: Vector::new(0.0, 4.0),
+            blur_radius: 16.0,
+        },
+        ..container::Style::default()
+    }
+}
+
+/// A button of the voice stage's control bar; `live` while what it starts (camera, screen
+/// share) is running.
+pub fn control_button(live: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let bg = match (live, status) {
+            (true, button::Status::Hovered | button::Status::Pressed) => {
+                Color::from_rgb(0.21, 0.60, 0.39)
+            }
+            (true, _) => Color::from_rgb(0.18, 0.52, 0.34),
+            (false, button::Status::Hovered | button::Status::Pressed) => {
+                Color::from_rgb(0.25, 0.28, 0.35)
+            }
+            (false, button::Status::Disabled) => Color { a: 0.5, ..BG_CARD },
+            (false, _) => BG_CARD,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                radius: 10.0.into(),
                 ..Border::default()
             },
             ..button::Style::default()

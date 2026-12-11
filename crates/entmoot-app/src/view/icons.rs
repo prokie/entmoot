@@ -14,13 +14,41 @@ pub(super) enum Icon {
     LogOut,
     Mic,
     MicOff,
+    MonitorCog,
+    PhoneOff,
+    ScreenShare,
     Server,
     Settings,
     Unplug,
     UserPlus,
+    Video,
+    Volume2,
+    VolumeX,
 }
 
 impl Icon {
+    /// Every icon.
+    #[cfg(test)]
+    const ALL: [Self; 17] = [
+        Self::AudioLines,
+        Self::ChevronDown,
+        Self::HeadphoneOff,
+        Self::Headphones,
+        Self::LogOut,
+        Self::Mic,
+        Self::MicOff,
+        Self::MonitorCog,
+        Self::PhoneOff,
+        Self::ScreenShare,
+        Self::Server,
+        Self::Settings,
+        Self::Unplug,
+        Self::UserPlus,
+        Self::Video,
+        Self::Volume2,
+        Self::VolumeX,
+    ];
+
     const fn svg(self) -> &'static [u8] {
         match self {
             Self::AudioLines => include_bytes!("../../assets/icons/audio-lines.svg"),
@@ -30,10 +58,16 @@ impl Icon {
             Self::LogOut => include_bytes!("../../assets/icons/log-out.svg"),
             Self::Mic => include_bytes!("../../assets/icons/mic.svg"),
             Self::MicOff => include_bytes!("../../assets/icons/mic-off.svg"),
+            Self::MonitorCog => include_bytes!("../../assets/icons/monitor-cog.svg"),
+            Self::PhoneOff => include_bytes!("../../assets/icons/phone-off.svg"),
+            Self::ScreenShare => include_bytes!("../../assets/icons/screen-share.svg"),
             Self::Server => include_bytes!("../../assets/icons/server.svg"),
             Self::Settings => include_bytes!("../../assets/icons/settings.svg"),
             Self::Unplug => include_bytes!("../../assets/icons/unplug.svg"),
             Self::UserPlus => include_bytes!("../../assets/icons/user-plus.svg"),
+            Self::Video => include_bytes!("../../assets/icons/video.svg"),
+            Self::Volume2 => include_bytes!("../../assets/icons/volume-2.svg"),
+            Self::VolumeX => include_bytes!("../../assets/icons/volume-x.svg"),
         }
     }
 }
@@ -52,19 +86,7 @@ mod tests {
 
     #[test]
     fn icons_are_tintable_svgs() {
-        for icon in [
-            Icon::AudioLines,
-            Icon::ChevronDown,
-            Icon::HeadphoneOff,
-            Icon::Headphones,
-            Icon::LogOut,
-            Icon::Mic,
-            Icon::MicOff,
-            Icon::Server,
-            Icon::Settings,
-            Icon::Unplug,
-            Icon::UserPlus,
-        ] {
+        for icon in Icon::ALL {
             let svg = std::str::from_utf8(icon.svg()).unwrap();
             assert!(svg.trim_start().starts_with("<svg"), "{icon:?}");
             assert!(svg.contains(r#"stroke="currentColor""#), "{icon:?}");
