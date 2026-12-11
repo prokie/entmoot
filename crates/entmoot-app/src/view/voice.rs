@@ -5,10 +5,10 @@ use crate::stats::{Counter, format_bitrate};
 use entmoot_proto::wire::{VideoCodec, VideoStreamKind, VoiceParticipant};
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Row, Space, button, column, container, responsive, row, scrollable, slider, stack, text,
-    tooltip,
+    Row, Space, button, column, container, mouse_area, responsive, row, scrollable, slider, stack,
+    text, tooltip,
 };
-use iced::{Alignment, Element, Length, Padding};
+use iced::{Alignment, Color, Element, Length, Padding};
 
 use super::avatar;
 use super::icons::{self, Icon};
@@ -200,8 +200,8 @@ impl EntmootApp {
         .into()
     }
 
-    /// `p`'s tile: their avatar (ringed green while speaking), name and mute state, and for
-    /// others how loud we hear them.
+    /// `p`'s tile: their avatar (ringed green while speaking), name and mute state, a clickable
+    /// `LIVE` badge when they are sharing a stream, and (on hover) how loud we hear them.
     fn view_participant_tile<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
@@ -239,61 +239,190 @@ impl EntmootApp {
             text(" ").size(12)
         };
 
-        let mut col = column![
-            avatar::with_speaking_ring(
-                avatar::member_avatar(conn, &p.user_id, &p.display_name, 64.0),
-                speaking,
-            ),
-            column![name_row, subtitle]
-                .spacing(2)
-                .align_x(Alignment::Center),
-        ]
-        .spacing(10)
-        .align_x(Alignment::Center);
+        // Keep avatar + name at the exact same vertical position on every card.
+        let identity = container(
+            column![
+                avatar::with_speaking_ring(
+                    avatar::member_avatar(conn, &p.user_id, &p.display_name, 64.0),
+                    speaking,
+                ),
+                column![name_row, subtitle]
+                    .spacing(2)
+                    .align_x(Alignment::Center),
+            ]
+            .spacing(10)
+            .align_x(Alignment::Center),
+        )
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .padding(Padding {
+            top: 0.0,
+            right: 14.0,
+            bottom: if self.show_audio_info { 42.0 } else { 14.0 },
+            left: 14.0,
+        });
+
+        let mut layers = stack![identity].width(Length::Fill).height(Length::Fill);
+
+        if let Some((tip, on_press)) = self.participant_live_action(conn, p, is_self) {
+            let live_badge = container(super::with_tooltip(
+                button(
+                    row![
+                        container(Space::new().width(6).height(6))
+                            .style(theme::status_dot_style(theme::DANGER_RED)),
+                        text("LIVE").size(10).color(theme::TEXT_PRIMARY),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([3, 7])
+                .style(theme::live_badge_button)
+                .on_press(on_press),
+                tip,
+                tooltip::Position::Top,
+            ))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::Start)
+            .padding(10);
+            layers = layers.push(live_badge);
+        }
 
         if !is_self {
             let track_id = p.voice_track_id;
             let vol = self.track_volumes.get(&track_id).copied().unwrap_or(1.0);
             let muted = self.track_mutes.get(&track_id).copied().unwrap_or(false);
-            let (mute_icon, mute_color, mute_tip) = if muted {
-                (Icon::VolumeX, theme::DANGER_RED, "Unmute for Me")
-            } else {
-                (Icon::Volume2, theme::ICON, "Mute for Me")
-            };
-            col = col.push(
-                row![
-                    super::with_tooltip(
-                        button(icons::icon(mute_icon, 16.0, mute_color))
-                            .padding(5)
-                            .style(theme::icon_button(false))
-                            .on_press(Message::ToggleTrackMute(track_id)),
-                        mute_tip,
-                        tooltip::Position::Top,
-                    ),
-                    slider(0.0..=2.0, vol, move |v| Message::TrackVolumeChanged {
-                        track_id,
-                        volume: v,
-                    })
-                    .step(0.05_f32),
-                    text(format!("{}%", (vol * 100.0).round() as u32))
-                        .size(11)
-                        .color(theme::TEXT_MUTED)
-                        .width(32),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            );
-            if let Some(jitter_line) = self.remote_track_stats_line(track_id) {
-                col = col.push(text(jitter_line).size(10).color(theme::TEXT_MUTED));
+            let show_volume = self.hovered_participant == Some(track_id)
+                || self.dragging_volume_track == Some(track_id);
+            let jitter_line = self.remote_track_stats_line(track_id);
+
+            let mut footer = column![].spacing(4).align_x(Alignment::Center);
+            if show_volume {
+                let (mute_icon, mute_color, mute_tip) = if muted {
+                    (Icon::VolumeX, theme::DANGER_RED, "Unmute for Me")
+                } else {
+                    (Icon::Volume2, theme::ICON, "Mute for Me")
+                };
+                footer = footer.push(
+                    row![
+                        super::with_tooltip(
+                            button(icons::icon(mute_icon, 16.0, mute_color))
+                                .padding(5)
+                                .style(theme::icon_button(false))
+                                .on_press(Message::ToggleTrackMute(track_id)),
+                            mute_tip,
+                            tooltip::Position::Top,
+                        ),
+                        slider(0.0..=2.0, vol, move |v| Message::TrackVolumeChanged {
+                            track_id,
+                            volume: v,
+                        })
+                        .step(0.05_f32)
+                        .style(theme::slider_style)
+                        .on_release(Message::TrackVolumeReleased(track_id)),
+                        text(format!("{}%", (vol * 100.0).round() as u32))
+                            .size(11)
+                            .color(theme::TEXT_MUTED)
+                            .width(32),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                );
+            } else if muted {
+                footer = footer.push(
+                    row![
+                        icons::icon(Icon::VolumeX, 13.0, theme::DANGER_RED),
+                        text("Muted for you").size(11).color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                );
+            }
+            if let Some(jitter_line) = jitter_line {
+                footer = footer.push(text(jitter_line).size(10).color(theme::TEXT_MUTED));
+            }
+
+            if show_volume || muted || self.show_audio_info {
+                layers = layers.push(
+                    container(footer)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .align_y(Alignment::End)
+                        .padding(Padding {
+                            top: 0.0,
+                            right: 12.0,
+                            bottom: 10.0,
+                            left: 12.0,
+                        }),
+                );
             }
         }
 
-        container(col)
-            .center_x(TILE_WIDTH)
-            .center_y(self.tile_height())
-            .padding(14)
-            .style(theme::participant_card_style(speaking))
-            .into()
+        let card = container(layers)
+            .width(TILE_WIDTH)
+            .height(self.tile_height())
+            .style(theme::participant_card_style(speaking));
+
+        if is_self {
+            card.into()
+        } else {
+            let track_id = p.voice_track_id;
+            mouse_area(card)
+                .on_enter(Message::ParticipantCardEntered(track_id))
+                .on_exit(Message::ParticipantCardExited(track_id))
+                .into()
+        }
+    }
+
+    /// Tooltip and click action for a streaming participant's `LIVE` badge, or `None` if `p` is
+    /// not sharing a stream we can open or focus.
+    fn participant_live_action(
+        &self,
+        conn: &ConnectedServerState,
+        p: &VoiceParticipant,
+        is_self: bool,
+    ) -> Option<(&'static str, Message)> {
+        let mut owned = conn
+            .video_streams
+            .iter()
+            .filter(|s| s.owner_user_id == p.user_id)
+            .collect::<Vec<_>>();
+        if owned.is_empty() {
+            return None;
+        }
+        // Prefer screen shares over cameras when a participant shares both.
+        owned.sort_by_key(|s| usize::from(s.kind() != VideoStreamKind::VideoStreamScreen));
+
+        if is_self {
+            if let Some(hidden) = owned
+                .iter()
+                .find(|s| conn.local_video_hidden(s.video_track_id) == Some(true))
+            {
+                return Some((
+                    "Show Preview",
+                    Message::SetOwnStreamHidden {
+                        track_id: hidden.video_track_id,
+                        hidden: false,
+                    },
+                ));
+            }
+            return self
+                .popout_window
+                .map(|_| ("Focus Popout", Message::FocusPopoutWindow));
+        }
+
+        let is_watched = |track_id: u32| conn.watched_streams.iter().any(|(id, _)| *id == track_id);
+        if let Some(unwatched) = owned.iter().find(|s| !is_watched(s.video_track_id)) {
+            let tip = match unwatched.kind() {
+                VideoStreamKind::VideoStreamScreen => "Watch Screen",
+                VideoStreamKind::VideoStreamWebcam => "Watch Camera",
+            };
+            return Some((tip, Message::WatchStream(unwatched.video_track_id)));
+        }
+        self.popout_window
+            .map(|_| ("Focus Popout", Message::FocusPopoutWindow))
     }
 
     /// The call controls floating at the bottom of the voice stage: camera, screen share and,
@@ -507,9 +636,19 @@ impl EntmootApp {
                         Some(Message::WatchStream(track_id)),
                     )
                 };
+            let live_dot = if !active && conn.local_video_hidden(track_id) == Some(true) {
+                Color {
+                    a: 0.45,
+                    ..theme::DANGER_RED
+                }
+            } else {
+                theme::DANGER_RED
+            };
             chips = chips.push(super::with_tooltip(
                 button(
                     row![
+                        container(Space::new().width(6).height(6))
+                            .style(theme::status_dot_style(live_dot)),
                         icons::icon(
                             icon,
                             14.0,
@@ -706,5 +845,145 @@ mod tests {
             app.view_stream_switcher(conn, 0).is_some(),
             "hiding the lone own stream shows the switcher so it can be unhidden"
         );
+    }
+
+    #[test]
+    fn participant_live_badge_ties_streams_to_their_owner() {
+        use crate::tests::{connected_app, watching};
+        use entmoot_client_core::{ClientUpdate, VideoFrameSlot};
+        use entmoot_proto::wire::{VideoStreamInfo, VideoStreamKind, VoiceParticipant};
+
+        let mut app = connected_app();
+        let self_id = app.connected.as_ref().unwrap().self_user.id.clone();
+        let remote = VoiceParticipant {
+            user_id: "laptop".into(),
+            display_name: "Laptop".into(),
+            voice_track_id: 2,
+            ..VoiceParticipant::default()
+        };
+        let me = VoiceParticipant {
+            user_id: self_id.clone(),
+            display_name: "pontus".into(),
+            voice_track_id: 1,
+            ..VoiceParticipant::default()
+        };
+        let cam = VideoStreamInfo {
+            video_track_id: 10,
+            owner_user_id: "laptop".into(),
+            owner_display_name: "Laptop".into(),
+            kind: VideoStreamKind::VideoStreamWebcam as i32,
+            ..VideoStreamInfo::default()
+        };
+        let screen = VideoStreamInfo {
+            video_track_id: 11,
+            owner_user_id: "laptop".into(),
+            owner_display_name: "Laptop".into(),
+            kind: VideoStreamKind::VideoStreamScreen as i32,
+            ..VideoStreamInfo::default()
+        };
+        let own_screen = VideoStreamInfo {
+            video_track_id: 12,
+            owner_user_id: self_id,
+            owner_display_name: "pontus".into(),
+            kind: VideoStreamKind::VideoStreamScreen as i32,
+            ..VideoStreamInfo::default()
+        };
+        let _ = app.update(Message::CoreUpdate(Box::new(ClientUpdate::VoiceJoined {
+            channel_id: "lounge".into(),
+            assigned_track_id: 1,
+            participants: vec![remote.clone(), me.clone()],
+            active_streams: vec![cam, screen],
+            active_speakers: Vec::new(),
+            bitrate_kbps: 192,
+        })));
+
+        // Remote card prefers screen share over camera when both are unwatched.
+        let conn = app.connected.as_ref().unwrap();
+        assert!(matches!(
+            app.participant_live_action(conn, &remote, false),
+            Some(("Watch Screen", Message::WatchStream(11)))
+        ));
+        assert!(app.participant_live_action(conn, &me, true).is_none());
+
+        // Watching the screen falls through to the unwatched camera.
+        let _ = app.update(watching(11));
+        let conn = app.connected.as_ref().unwrap();
+        assert!(matches!(
+            app.participant_live_action(conn, &remote, false),
+            Some(("Watch Camera", Message::WatchStream(10)))
+        ));
+
+        // Own hidden stream offers Show Preview on our own card.
+        let _ = app.update(Message::CoreUpdate(Box::new(
+            ClientUpdate::ScreenShareStarted {
+                info: own_screen.clone(),
+                backend_label: "test".into(),
+                preview: VideoFrameSlot::default(),
+            },
+        )));
+        let _ = app.update(Message::CoreUpdate(Box::new(
+            ClientUpdate::VideoStreamsUpdated(vec![own_screen]),
+        )));
+        let _ = app.update(Message::SetOwnStreamHidden {
+            track_id: 12,
+            hidden: true,
+        });
+        let conn = app.connected.as_ref().unwrap();
+        assert!(matches!(
+            app.participant_live_action(conn, &me, true),
+            Some((
+                "Show Preview",
+                Message::SetOwnStreamHidden {
+                    track_id: 12,
+                    hidden: false
+                }
+            ))
+        ));
+    }
+
+    #[test]
+    fn participant_hover_and_volume_drag_state_stay_clean() {
+        use crate::tests::connected_app;
+        use entmoot_client_core::ClientUpdate;
+        use entmoot_proto::wire::VoiceParticipant;
+
+        let mut app = connected_app();
+        let remote = VoiceParticipant {
+            user_id: "laptop".into(),
+            display_name: "Laptop".into(),
+            voice_track_id: 2,
+            ..VoiceParticipant::default()
+        };
+        let _ = app.update(Message::CoreUpdate(Box::new(ClientUpdate::VoiceJoined {
+            channel_id: "lounge".into(),
+            assigned_track_id: 1,
+            participants: vec![remote],
+            active_streams: Vec::new(),
+            active_speakers: Vec::new(),
+            bitrate_kbps: 192,
+        })));
+
+        // Moving directly from card 2 to card 3 doesn't let a stale exit clear card 3.
+        let _ = app.update(Message::ParticipantCardEntered(2));
+        assert_eq!(app.hovered_participant, Some(2));
+        let _ = app.view(app.main_window);
+        let _ = app.update(Message::ParticipantCardEntered(3));
+        let _ = app.update(Message::ParticipantCardExited(2));
+        assert_eq!(app.hovered_participant, Some(3));
+
+        // Dragging volume keeps controls mounted even after leaving the card, until released.
+        let _ = app.update(Message::TrackVolumeChanged {
+            track_id: 2,
+            volume: 0.75,
+        });
+        assert_eq!(app.dragging_volume_track, Some(2));
+        let _ = app.view(app.main_window);
+        let _ = app.update(Message::TrackVolumeReleased(2));
+        assert_eq!(app.dragging_volume_track, None);
+
+        // Leaving voice resets hover and drag state.
+        let _ = app.update(Message::CoreUpdate(Box::new(ClientUpdate::VoiceLeft)));
+        assert_eq!(app.hovered_participant, None);
+        assert_eq!(app.dragging_volume_track, None);
     }
 }

@@ -1,6 +1,6 @@
 //! Dark-slate visual palette and widget styling helpers for the Entmoot desktop client.
 
-use iced::widget::{button, container};
+use iced::widget::{button, container, slider};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
 pub const BG_RAIL: Color = Color::from_rgb(0.08, 0.09, 0.11);
@@ -561,21 +561,87 @@ pub fn status_dot_style(color: Color) -> impl Fn(&Theme) -> container::Style {
 /// stands for is shown.
 pub fn chip_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
-        let bg = match status {
-            _ if active => CHANNEL_ACTIVE,
-            button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.25, 0.28, 0.35),
-            _ => BG_CARD,
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = match (active, hovered) {
+            (true, true) => Color::from_rgb(0.28, 0.33, 0.43),
+            (true, false) => CHANNEL_ACTIVE,
+            (false, true) => Color::from_rgb(0.26, 0.30, 0.38),
+            (false, false) => BG_CARD,
+        };
+        let border_color = if hovered {
+            Color::from_rgb(0.42, 0.47, 0.58)
+        } else {
+            BORDER_SUBTLE
         };
         button::Style {
             background: Some(Background::Color(bg)),
-            text_color: if active { TEXT_PRIMARY } else { ICON },
+            text_color: if active || hovered {
+                TEXT_PRIMARY
+            } else {
+                Color::from_rgb(0.84, 0.87, 0.92)
+            },
             border: Border {
-                color: DIVIDER,
+                color: border_color,
                 width: 1.0,
                 radius: 999.0.into(),
             },
             ..button::Style::default()
         }
+    }
+}
+
+/// Interactive `LIVE` badge button shown on a streaming participant's card.
+pub fn live_badge_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(Background::Color(Color {
+            a: if hovered { 0.34 } else { 0.18 },
+            ..DANGER_RED
+        })),
+        text_color: TEXT_PRIMARY,
+        border: Border {
+            color: Color {
+                a: if hovered { 0.85 } else { 0.45 },
+                ..DANGER_RED
+            },
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// Subtle dark-slate slider matching the stage surface, with a soft muted fill and compact thumb.
+pub fn slider_style(_theme: &Theme, status: slider::Status) -> slider::Style {
+    let active = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
+    let fill = if active {
+        Color::from_rgb(0.68, 0.75, 0.86)
+    } else {
+        Color::from_rgb(0.54, 0.61, 0.73)
+    };
+    let handle_color = if active {
+        TEXT_PRIMARY
+    } else {
+        Color::from_rgb(0.84, 0.87, 0.92)
+    };
+    slider::Style {
+        rail: slider::Rail {
+            backgrounds: (
+                Background::Color(fill),
+                Background::Color(Color::from_rgb(0.25, 0.28, 0.35)),
+            ),
+            width: 4.0,
+            border: Border {
+                radius: 999.0.into(),
+                ..Border::default()
+            },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: 5.5 },
+            background: Background::Color(handle_color),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
     }
 }
 

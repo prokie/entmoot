@@ -135,6 +135,7 @@ impl EntmootApp {
                 move |kbps| Message::StreamBitrateDragged(kind, kbps),
             )
             .step(step)
+            .style(theme::slider_style)
             .on_release(Message::StreamBitrateReleased(kind)),
             text(format!(
                 "{:.1} Mbps",
@@ -282,7 +283,8 @@ impl EntmootApp {
                             self.vad_threshold_dbfs,
                             Message::SetVadThresholdDbfs,
                         )
-                        .step(1.0_f32),
+                        .step(1.0_f32)
+                        .style(theme::slider_style),
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center),
@@ -532,6 +534,7 @@ impl EntmootApp {
                         Message::SoundVolumeDragged,
                     )
                     .step(0.05_f32)
+                    .style(theme::slider_style)
                     .on_release(Message::SoundVolumeReleased),
                     text(format!("{:.0}%", self.sound_volume * 100.0))
                         .size(12)

@@ -266,6 +266,12 @@ enum Message {
         track_id: u32,
         volume: f32,
     },
+    /// Releases a participant volume slider drag so its hover-only controls can hide again.
+    TrackVolumeReleased(u32),
+    /// Cursor entered a remote participant's card (`voice_track_id`).
+    ParticipantCardEntered(u32),
+    /// Cursor left a remote participant's card (`voice_track_id`).
+    ParticipantCardExited(u32),
     ToggleTrackMute(u32),
     /// Opens the Share Screen picker dialog. `new_source` forces picking a fresh source on Linux
     /// even when the last shared source is remembered.
@@ -699,6 +705,11 @@ struct EntmootApp {
     mic_test_snapshot: MicTestSnapshot,
     track_volumes: HashMap<u32, f32>,
     track_mutes: HashMap<u32, bool>,
+    /// Voice track ID of the participant card currently hovered, to reveal its volume controls.
+    hovered_participant: Option<u32>,
+    /// Voice track ID whose volume slider is currently being dragged, keeping it mounted even
+    /// if the pointer drifts outside the card.
+    dragging_volume_track: Option<u32>,
     telemetry: VoiceTelemetrySnapshot,
     video_telemetry: VideoTelemetrySnapshot,
     /// Per-second rates of the voice and video telemetry counters.
@@ -771,6 +782,8 @@ impl EntmootApp {
                 mic_test_snapshot: MicTestSnapshot::default(),
                 track_volumes: HashMap::new(),
                 track_mutes: HashMap::new(),
+                hovered_participant: None,
+                dragging_volume_track: None,
                 telemetry: VoiceTelemetrySnapshot::default(),
                 video_telemetry: VideoTelemetrySnapshot::default(),
                 rates: RateMeter::default(),
@@ -1921,8 +1934,22 @@ impl EntmootApp {
                 }
             }
             Message::TrackVolumeChanged { track_id, volume } => {
+                self.dragging_volume_track = Some(track_id);
                 self.track_volumes.insert(track_id, volume);
                 self.send_cmd(ClientCommand::SetTrackVolume { track_id, volume });
+            }
+            Message::TrackVolumeReleased(track_id) => {
+                if self.dragging_volume_track == Some(track_id) {
+                    self.dragging_volume_track = None;
+                }
+            }
+            Message::ParticipantCardEntered(track_id) => {
+                self.hovered_participant = Some(track_id);
+            }
+            Message::ParticipantCardExited(track_id) => {
+                if self.hovered_participant == Some(track_id) {
+                    self.hovered_participant = None;
+                }
             }
             Message::ToggleTrackMute(track_id) => {
                 let muted = !self.track_mutes.get(&track_id).copied().unwrap_or(false);
@@ -2238,6 +2265,8 @@ impl EntmootApp {
                 {
                     self.track_volumes.clear();
                     self.track_mutes.clear();
+                    self.hovered_participant = None;
+                    self.dragging_volume_track = None;
                     self.telemetry = VoiceTelemetrySnapshot::default();
                     self.video_telemetry = VideoTelemetrySnapshot::default();
                     self.rates.clear();
@@ -2273,6 +2302,8 @@ impl EntmootApp {
                 if self.background.is_none() {
                     self.track_volumes.clear();
                     self.track_mutes.clear();
+                    self.hovered_participant = None;
+                    self.dragging_volume_track = None;
                     self.telemetry = VoiceTelemetrySnapshot::default();
                     self.video_telemetry = VideoTelemetrySnapshot::default();
                     self.rates.clear();
@@ -2383,6 +2414,8 @@ impl EntmootApp {
                 }
                 self.track_volumes.clear();
                 self.track_mutes.clear();
+                self.hovered_participant = None;
+                self.dragging_volume_track = None;
                 self.telemetry = VoiceTelemetrySnapshot::default();
                 self.video_telemetry = VideoTelemetrySnapshot::default();
                 self.rates.clear();
@@ -2435,6 +2468,8 @@ impl EntmootApp {
                 }
                 self.track_volumes.clear();
                 self.track_mutes.clear();
+                self.hovered_participant = None;
+                self.dragging_volume_track = None;
                 self.telemetry = VoiceTelemetrySnapshot::default();
                 self.video_telemetry = VideoTelemetrySnapshot::default();
                 self.rates.clear();
