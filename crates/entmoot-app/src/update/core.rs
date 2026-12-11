@@ -1,0 +1,817 @@
+//! Applying [`ClientUpdate`] events emitted by `entmoot-client-core`.
+
+use std::collections::HashMap;
+use std::time::Instant;
+
+use entmoot_client_core::{
+    ClientCommand, ClientUpdate, UpdateStatus, VideoTelemetrySnapshot, VoiceTelemetrySnapshot,
+};
+use entmoot_proto::wire::{ChannelKind, UserInfo, VideoStreamKind, VoiceChannelParticipants};
+use iced::Task;
+use iced::widget::operation;
+
+use crate::COMPOSER_INPUT_ID;
+use crate::attachments::{self, ImageCache, PendingUploads, SaveState};
+use crate::chat::{ChatStore, MESSAGE_PAGE_LIMIT};
+use crate::message::{ActiveStage, Message};
+use crate::state::{ConnectedServerState, EntmootApp, LocalVideoState, MentionPicker};
+use crate::stats::Counter;
+use crate::subscription::parse_markdown;
+
+impl EntmootApp {
+    pub(super) fn apply_core_update(&mut self, update: ClientUpdate) -> Task<Message> {
+        match update {
+            ClientUpdate::UpdateStatus(status) => {
+                if update_news(&self.update_status, &status) {
+                    self.update_banner_dismissed = false;
+                }
+                self.update_status = status;
+            }
+            ClientUpdate::ProfileLoaded {
+                config,
+                public_key_short,
+            } => {
+                self.display_name_input = config.display_name;
+                self.bitrate_kbps = config.audio_bitrate_kbps;
+                self.input_mode = config.input_mode;
+                self.vad_threshold_dbfs = config.vad_threshold_dbfs;
+                self.ptt_key = config.ptt_key;
+                self.dsp_config = config.dsp;
+                self.capture_device_id = config.capture_device_id;
+                self.playback_device_id = config.playback_device_id;
+                self.webcam_device_id = config.webcam_device_id;
+                self.sounds_enabled = config.sounds_enabled;
+                self.sound_volume = config.sound_volume.clamp(0.0, 1.0);
+                self.screen_quality = config
+                    .screen_share_quality
+                    .sanitized(VideoStreamKind::VideoStreamScreen);
+                self.webcam_quality = config
+                    .webcam_quality
+                    .sanitized(VideoStreamKind::VideoStreamWebcam);
+                self.show_stream_info = config.show_stream_info;
+                self.show_audio_info = config.show_audio_info;
+                self.check_for_updates = config.check_for_updates;
+                self.screen_source_remembered = config.screen_share_restore_token.is_some();
+                self.saved_servers = config.servers;
+                self.public_key_short = public_key_short;
+            }
+            ClientUpdate::DevicesUpdated(devices) => {
+                self.audio_devices = devices;
+            }
+            ClientUpdate::PttStatusChanged(status) => {
+                self.ptt_status = status;
+            }
+            ClientUpdate::PttPressedChanged(pressed) => {
+                self.ptt_pressed = pressed;
+            }
+            ClientUpdate::MicTestUpdate { running, snapshot } => {
+                self.mic_test_running = running;
+                self.mic_test_snapshot = snapshot;
+            }
+            ClientUpdate::Connecting { target } => {
+                self.connecting_target = Some(target);
+                self.error_banner = None;
+            }
+            ClientUpdate::Connected {
+                server_name,
+                host,
+                port,
+                server_fingerprint,
+                self_user,
+                channels,
+                users,
+                read_states,
+                voice_channels,
+                saved_servers,
+            } => {
+                self.connecting_target = None;
+                self.show_join_panel = false;
+                self.settings_page = None;
+                self.saved_servers = saved_servers;
+                let same_server = |c: &ConnectedServerState| c.host == host && c.port == port;
+                // Back to the server of our call as we left it, or to the viewed server after
+                // reconnecting to it.
+                let kept = match self.background.take_if(|c| same_server(c)) {
+                    Some(conn) => Some(conn),
+                    None => self
+                        .connected
+                        .take_if(|c| same_server(c) && c.reconnect_attempt.is_some())
+                        .map(|mut conn| {
+                            conn.set_aside();
+                            conn
+                        }),
+                };
+                let previous = self.connected.take();
+                if let Some(mut conn) = kept {
+                    conn.reconnect_attempt = None;
+                    conn.server_name = server_name;
+                    conn.fingerprint = server_fingerprint;
+                    conn.self_user = self_user;
+                    conn.channels = channels;
+                    conn.users = users;
+                    let renamed = conn.chat.set_members(&conn.users);
+                    conn.voice_channel_participants = voice_channels
+                        .into_iter()
+                        .map(|c| (c.channel_id, c.participants))
+                        .collect();
+                    let (load, _) = conn.forget_deleted_channels();
+                    let load = load.or_else(|| {
+                        conn.selected_text_channel
+                            .clone()
+                            .filter(|id| conn.chat.begin_initial_load(id))
+                    });
+                    self.connected = Some(conn);
+                    if let Some(channel_id) = load {
+                        self.send_cmd(ClientCommand::LoadMessages {
+                            channel_id,
+                            before_message_id: None,
+                            limit: MESSAGE_PAGE_LIMIT,
+                        });
+                    }
+                    self.sync_images();
+                    // Keeps the error that brought us back, if any.
+                    return Task::batch(renamed.into_iter().map(parse_markdown));
+                }
+                self.error_banner = None;
+                match previous {
+                    // Our call continues while we look at another server.
+                    Some(mut prev) if prev.active_voice_channel.is_some() => {
+                        prev.set_aside();
+                        self.background = Some(prev);
+                    }
+                    _ if self.background.is_none() => {
+                        self.telemetry = VoiceTelemetrySnapshot::default();
+                        self.rates.clear();
+                    }
+                    _ => {}
+                }
+                let first_text = channels
+                    .iter()
+                    .find(|c| c.kind == ChannelKind::ChannelText as i32)
+                    .map(|c| c.id.clone());
+                let mut chat = ChatStore::from_read_states(read_states);
+                chat.set_members(&users);
+                let initial_load = first_text
+                    .as_ref()
+                    .filter(|id| chat.begin_initial_load(id))
+                    .cloned();
+
+                self.connected = Some(ConnectedServerState {
+                    server_name,
+                    host,
+                    port,
+                    fingerprint: server_fingerprint,
+                    self_user,
+                    channels,
+                    users,
+                    selected_text_channel: first_text,
+                    active_stage: ActiveStage::TextChat,
+                    show_members: true,
+                    chat,
+                    active_voice_channel: None,
+                    assigned_track_id: None,
+                    voice_participants: Vec::new(),
+                    voice_channel_participants: voice_channels
+                        .into_iter()
+                        .map(|c| (c.channel_id, c.participants))
+                        .collect(),
+                    active_speakers: Vec::new(),
+                    voice_bitrate_kbps: 0,
+                    video_streams: Vec::new(),
+                    watched_streams: Vec::new(),
+                    stream_viewers: HashMap::new(),
+                    screen_share: LocalVideoState::Idle,
+                    webcam: LocalVideoState::Idle,
+                    latest_invite: None,
+                    channel_dialog: None,
+                    channel_drag: None,
+                    voice_user_drag: None,
+                    share_dialog: None,
+                    confirm_leave: false,
+                    server_menu_open: false,
+                    participant_menu: None,
+                    profile: None,
+                    uploads: PendingUploads::default(),
+                    images: ImageCache::default(),
+                    saves: HashMap::new(),
+                    animation_now: Instant::now(),
+                    image_viewer: None,
+                    files_hovering: false,
+                    composer_paste: None,
+                    mention_picker: MentionPicker::default(),
+                    send_after_uploads: None,
+                    reconnect_attempt: None,
+                });
+
+                if let Some(channel_id) = initial_load {
+                    self.send_cmd(ClientCommand::LoadMessages {
+                        channel_id,
+                        before_message_id: None,
+                        limit: MESSAGE_PAGE_LIMIT,
+                    });
+                }
+            }
+            ClientUpdate::ConnectionLost { host, port } => {
+                if self
+                    .voice_server()
+                    .is_some_and(|c| c.host == host && c.port == port)
+                {
+                    self.reset_voice_ui_state();
+                }
+                for conn in [self.connected.as_mut(), self.background.as_mut()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c.host == host && c.port == port)
+                {
+                    conn.connection_lost();
+                }
+            }
+            ClientUpdate::Reconnecting {
+                host,
+                port,
+                attempt,
+            } => {
+                for conn in [self.connected.as_mut(), self.background.as_mut()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c.host == host && c.port == port && c.reconnect_attempt.is_some())
+                {
+                    conn.reconnect_attempt = Some(attempt);
+                }
+            }
+            ClientUpdate::Disconnected { reason } => {
+                self.connecting_target = None;
+                self.connected = None;
+                self.capture_thumbnails.clear();
+                self.show_join_panel = true;
+                // A call on a background server continues.
+                if self.background.is_none() {
+                    self.reset_voice_ui_state();
+                }
+                if let Some(msg) = reason {
+                    self.error_banner = Some(msg);
+                }
+            }
+            ClientUpdate::LeftServer {
+                server_name,
+                saved_servers,
+            } => {
+                self.saved_servers = saved_servers;
+                self.show_toast(format!("You left {server_name}."));
+            }
+            ClientUpdate::SavedServerRemoved {
+                server_name,
+                saved_servers,
+            } => {
+                self.saved_servers = saved_servers;
+                self.show_toast(format!("Removed {server_name} from your servers."));
+            }
+            ClientUpdate::ChannelsUpdated(channels) => {
+                let Some(conn) = self.connected.as_mut() else {
+                    return Task::none();
+                };
+                conn.channels = channels;
+                let (load, cancelled) = conn.forget_deleted_channels();
+                for upload_id in cancelled {
+                    self.send_cmd(ClientCommand::CancelUpload { upload_id });
+                }
+                if let Some(channel_id) = load {
+                    self.send_cmd(ClientCommand::LoadMessages {
+                        channel_id,
+                        before_message_id: None,
+                        limit: MESSAGE_PAGE_LIMIT,
+                    });
+                }
+                self.sync_images();
+            }
+            ClientUpdate::ChannelCreated(channel) => {
+                let Some(conn) = self.connected.as_mut() else {
+                    return Task::none();
+                };
+                let text_channel_id =
+                    (channel.kind == ChannelKind::ChannelText as i32).then(|| channel.id.clone());
+                // The pushed channel list usually comes first; until it does, show the channel
+                // last in its section, where the server puts new channels.
+                if !conn.channels.iter().any(|c| c.id == channel.id) {
+                    conn.channels.push(channel);
+                    conn.channels.sort_by_key(|c| c.kind);
+                }
+                if let Some(channel_id) = text_channel_id {
+                    return self.handle_message(Message::SelectTextChannel(channel_id));
+                }
+            }
+            ClientUpdate::UsersUpdated(users) => {
+                let renamed = self.connected.as_mut().map(|conn| {
+                    conn.users = users;
+                    conn.chat.set_members(&conn.users)
+                });
+                self.sync_images();
+                return Task::batch(renamed.into_iter().flatten().map(parse_markdown));
+            }
+            ClientUpdate::MemberLeft { user_id } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.users.retain(|u| u.id != user_id);
+                }
+                self.sync_images();
+            }
+            ClientUpdate::UserUpdated(user) => {
+                let renamed = self.connected.as_mut().map(|conn| {
+                    if user.id == conn.self_user.id {
+                        // Another device of ours may have renamed us; we stay online here.
+                        conn.self_user = UserInfo {
+                            online: true,
+                            ..user.clone()
+                        };
+                    }
+                    let renamed = conn.chat.set_members(std::slice::from_ref(&user));
+                    match conn.users.iter_mut().find(|u| u.id == user.id) {
+                        Some(existing) => *existing = user,
+                        None => conn.users.push(user),
+                    }
+                    renamed
+                });
+                self.sync_images();
+                return Task::batch(renamed.into_iter().flatten().map(parse_markdown));
+            }
+            ClientUpdate::VoiceJoined {
+                channel_id,
+                assigned_track_id,
+                participants,
+                active_streams,
+                active_speakers,
+                bitrate_kbps,
+            } => {
+                // The background server's only while rejoining its call after reconnecting.
+                if let Some(conn) = self.voice_server_mut() {
+                    // Rejoining after a reconnect keeps what the user was looking at.
+                    if conn.active_voice_channel.as_deref() != Some(channel_id.as_str()) {
+                        conn.active_stage = ActiveStage::VoiceStage;
+                    }
+                    conn.reconnect_attempt = None;
+                    conn.active_voice_channel = Some(channel_id);
+                    conn.voice_bitrate_kbps = bitrate_kbps;
+                    conn.assigned_track_id = Some(assigned_track_id);
+                    conn.voice_participants = participants;
+                    conn.active_speakers = active_speakers;
+                    conn.reset_video();
+                    conn.video_streams = active_streams;
+                }
+                self.reset_voice_ui_state();
+            }
+            ClientUpdate::VoiceBitrateChanged(kbps) => {
+                if let Some(conn) = self.voice_server_mut() {
+                    conn.voice_bitrate_kbps = kbps;
+                }
+            }
+            ClientUpdate::VoiceParticipantsUpdated(participants) => {
+                if let Some(conn) = self.voice_server_mut() {
+                    conn.voice_participants = participants;
+                    conn.sync_voice_user_drag();
+                }
+            }
+            ClientUpdate::VoiceChannelParticipantsUpdated(VoiceChannelParticipants {
+                channel_id,
+                participants,
+            }) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    if participants.is_empty() {
+                        conn.voice_channel_participants.remove(&channel_id);
+                    } else {
+                        conn.voice_channel_participants
+                            .insert(channel_id, participants);
+                    }
+                    conn.sync_voice_user_drag();
+                }
+            }
+            ClientUpdate::ActiveSpeakersUpdated(speakers) => {
+                if let Some(conn) = self.voice_server_mut() {
+                    conn.active_speakers = speakers;
+                }
+            }
+            ClientUpdate::KickedFromVoice {
+                channel_id,
+                by_user_id,
+            } => {
+                if let Some(conn) = self.voice_server() {
+                    let channel = conn
+                        .channels
+                        .iter()
+                        .find(|c| c.id == channel_id)
+                        .map_or("voice", |c| c.name.as_str());
+                    let by = conn
+                        .users
+                        .iter()
+                        .find(|u| u.id == by_user_id)
+                        .map_or("an admin", |u| u.display_name.as_str());
+                    let text = format!("{by} removed you from {channel}.");
+                    self.show_toast(text);
+                }
+            }
+            ClientUpdate::MovedInVoice {
+                channel_id,
+                by_user_id,
+            } => {
+                if let Some(conn) = self.voice_server() {
+                    let channel = conn
+                        .channels
+                        .iter()
+                        .find(|c| c.id == channel_id)
+                        .map_or("another voice channel", |c| c.name.as_str());
+                    let by = conn
+                        .users
+                        .iter()
+                        .find(|u| u.id == by_user_id)
+                        .map_or("an admin", |u| u.display_name.as_str());
+                    let text = format!("{by} moved you to {channel}.");
+                    self.show_toast(text);
+                }
+            }
+            ClientUpdate::MovedToAfk { channel_name, idle } => {
+                let minutes = idle.as_secs() / 60;
+                let idle = if minutes == 1 {
+                    "a minute".to_string()
+                } else {
+                    format!("{minutes} minutes")
+                };
+                self.show_toast(format!(
+                    "Moved to {channel_name} after {idle} without speaking."
+                ));
+            }
+            ClientUpdate::VoiceLeft => {
+                let mut mark_read = None;
+                self.capture_thumbnails.clear();
+                // A background server is kept only for its call.
+                if self.background.take().is_none()
+                    && let Some(conn) = self.connected.as_mut()
+                {
+                    conn.active_voice_channel = None;
+                    conn.assigned_track_id = None;
+                    conn.voice_participants.clear();
+                    conn.active_speakers.clear();
+                    conn.reset_video();
+                    conn.active_stage = ActiveStage::TextChat;
+                    if let Some(ch_id) = conn.selected_text_channel.clone() {
+                        mark_read = conn.chat.mark_channel_visible(&ch_id);
+                    }
+                }
+                self.reset_voice_ui_state();
+                if let Some((channel_id, last_read_message_id)) = mark_read {
+                    self.send_cmd(ClientCommand::MarkRead {
+                        channel_id,
+                        last_read_message_id,
+                    });
+                }
+            }
+            ClientUpdate::VoiceTelemetry(snap) => {
+                let now = Instant::now();
+                let path = &snap.path;
+                self.rates
+                    .sample(Counter::PathSentPackets, path.sent_packets, now);
+                self.rates
+                    .sample(Counter::PathLostPackets, path.lost_packets, now);
+                self.rates.sample(Counter::PathTxBytes, path.tx_bytes, now);
+                self.rates.sample(Counter::PathRxBytes, path.rx_bytes, now);
+                self.telemetry = snap;
+            }
+            ClientUpdate::VideoStreamsUpdated(streams) => {
+                if let Some(conn) = self.voice_server_mut() {
+                    conn.video_streams = streams;
+                }
+            }
+            ClientUpdate::StreamViewersUpdated { track_id, user_ids } => {
+                if let Some(conn) = self.voice_server_mut() {
+                    conn.stream_viewers.insert(track_id, user_ids);
+                }
+            }
+            ClientUpdate::VideoTelemetry(snap) => {
+                let now = Instant::now();
+                if let Some(publishing) = &snap.publishing {
+                    self.rates
+                        .sample(Counter::PublishFrames, publishing.frames_sent, now);
+                    self.rates
+                        .sample(Counter::PublishBytes, publishing.bytes_sent, now);
+                    self.rates
+                        .sample(Counter::PublishCaptured, publishing.frames_captured, now);
+                }
+                if let Some(webcam) = &snap.webcam_publishing {
+                    self.rates
+                        .sample(Counter::WebcamFrames, webcam.frames_sent, now);
+                    self.rates
+                        .sample(Counter::WebcamBytes, webcam.bytes_sent, now);
+                    self.rates
+                        .sample(Counter::WebcamCaptured, webcam.frames_captured, now);
+                }
+                for (track_id, watching) in &snap.watching {
+                    self.rates.sample(
+                        Counter::WatchFrames(*track_id),
+                        watching.frames_decoded,
+                        now,
+                    );
+                }
+                self.video_telemetry = snap;
+            }
+            ClientUpdate::VideoSourcesUpdated {
+                capture_targets,
+                webcam_devices,
+                app_audio_sources,
+                ..
+            } => {
+                self.capture_targets = capture_targets;
+                self.webcam_devices = webcam_devices;
+                self.app_audio_sources = app_audio_sources;
+                if let Some(conn) = self.connected.as_mut()
+                    && let Some(dialog) = conn.share_dialog.as_mut()
+                {
+                    dialog.sync_sources(&self.capture_targets, &self.app_audio_sources);
+                }
+            }
+            ClientUpdate::CaptureThumbnails(thumbs) => {
+                if self
+                    .connected
+                    .as_ref()
+                    .is_some_and(|conn| conn.share_dialog.is_some())
+                {
+                    self.capture_thumbnails = thumbs
+                        .into_iter()
+                        .map(|(id, t)| {
+                            (
+                                id,
+                                iced::widget::image::Handle::from_rgba(
+                                    t.width,
+                                    t.height,
+                                    t.rgba.to_vec(),
+                                ),
+                            )
+                        })
+                        .collect();
+                }
+            }
+            ClientUpdate::ScreenShareStarted {
+                info,
+                backend_label,
+                preview,
+            } => {
+                if let Some(conn) = self.voice_server_mut() {
+                    conn.screen_share = LocalVideoState::Live {
+                        info,
+                        backend_label,
+                        preview,
+                        hidden: false,
+                    };
+                }
+            }
+            ClientUpdate::ScreenShareSourceRemembered(remembered) => {
+                self.screen_source_remembered = remembered;
+            }
+            ClientUpdate::ScreenShareCancelled | ClientUpdate::ScreenShareStopped => {
+                if let Some(conn) = self.voice_server_mut() {
+                    let ended = std::mem::replace(&mut conn.screen_share, LocalVideoState::Idle);
+                    conn.forget_viewers(&ended);
+                }
+                self.rates.forget(Counter::PublishFrames);
+                self.rates.forget(Counter::PublishBytes);
+                self.rates.forget(Counter::PublishCaptured);
+            }
+            ClientUpdate::WebcamStarted {
+                info,
+                backend_label,
+                preview,
+            } => {
+                if let Some(conn) = self.voice_server_mut() {
+                    conn.webcam = LocalVideoState::Live {
+                        info,
+                        backend_label,
+                        preview,
+                        hidden: false,
+                    };
+                }
+            }
+            ClientUpdate::WebcamCancelled | ClientUpdate::WebcamStopped => {
+                if let Some(conn) = self.voice_server_mut() {
+                    let ended = std::mem::replace(&mut conn.webcam, LocalVideoState::Idle);
+                    conn.forget_viewers(&ended);
+                }
+                self.rates.forget(Counter::WebcamFrames);
+                self.rates.forget(Counter::WebcamBytes);
+                self.rates.forget(Counter::WebcamCaptured);
+            }
+            ClientUpdate::VideoStreamWatching {
+                track_id,
+                frame_slot,
+            } => {
+                if let Some(conn) = self.voice_server_mut() {
+                    match conn
+                        .watched_streams
+                        .iter_mut()
+                        .find(|(id, _)| *id == track_id)
+                    {
+                        Some(entry) => entry.1 = frame_slot,
+                        None => conn.watched_streams.push((track_id, frame_slot)),
+                    }
+                }
+            }
+            ClientUpdate::VideoStreamUnwatched { track_id } => {
+                if let Some(conn) = self.voice_server_mut() {
+                    conn.watched_streams.retain(|(id, _)| *id != track_id);
+                }
+                self.rates.forget(Counter::WatchFrames(track_id));
+            }
+            ClientUpdate::InviteCreated { uri } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.latest_invite = Some(uri.to_string());
+                }
+            }
+            ClientUpdate::MessagesLoaded {
+                channel_id,
+                before_message_id,
+                messages,
+                has_more,
+            } => {
+                let visible = self.visible_text_channel_id();
+                let outcome = self.connected.as_mut().map(|conn| {
+                    conn.chat.apply_messages_loaded(
+                        channel_id,
+                        before_message_id,
+                        messages,
+                        has_more,
+                        visible.as_deref(),
+                    )
+                });
+                if let Some(outcome) = outcome {
+                    return self.apply_chat_outcome(outcome);
+                }
+            }
+            ClientUpdate::ChatEvent(ev) => {
+                let visible = self.visible_text_channel_id();
+                let outcome = self.connected.as_mut().map(|conn| {
+                    let self_id = conn.self_user.id.clone();
+                    conn.chat.apply_chat_event(ev, &self_id, visible.as_deref())
+                });
+                if let Some(outcome) = outcome {
+                    return self.apply_chat_outcome(outcome);
+                }
+            }
+            ClientUpdate::FilesPasted { channel_id, paths } => {
+                let Some(conn) = self.connected.as_mut() else {
+                    return Task::none();
+                };
+                if let Some(paste) = conn.composer_paste.take()
+                    && paste.channel_id == channel_id
+                    && conn.chat.draft(&channel_id) == paste.after
+                {
+                    conn.chat.set_draft(&channel_id, paste.before);
+                }
+                self.send_cmd(ClientCommand::AttachFiles { channel_id, paths });
+            }
+            ClientUpdate::UploadStarted {
+                upload_id,
+                channel_id,
+                filename,
+                size_bytes,
+            } => {
+                let visible =
+                    self.visible_text_channel_id().as_deref() == Some(channel_id.as_str());
+                let Some(conn) = self.connected.as_mut() else {
+                    return Task::none();
+                };
+                if !conn
+                    .uploads
+                    .start(channel_id, upload_id, filename, size_bytes)
+                {
+                    self.send_cmd(ClientCommand::CancelUpload { upload_id });
+                    self.error_banner = Some(format!(
+                        "A message can attach at most {} files",
+                        attachments::MAX_ATTACHMENTS_PER_MESSAGE
+                    ));
+                } else if visible {
+                    // Attaching with the + button, a drop or a paste outside the composer leaves
+                    // it without focus; focus it so Enter sends the files.
+                    return operation::is_focused(COMPOSER_INPUT_ID).then(|focused| {
+                        if focused {
+                            Task::none()
+                        } else {
+                            operation::focus(COMPOSER_INPUT_ID)
+                        }
+                    });
+                }
+            }
+            ClientUpdate::UploadProgress {
+                upload_id,
+                sent_bytes,
+            } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.uploads.progress(upload_id, sent_bytes);
+                }
+            }
+            ClientUpdate::UploadFinished { upload_id, hash } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.uploads.finish(upload_id, Ok(hash));
+                }
+                self.send_after_uploads();
+            }
+            ClientUpdate::UploadFailed { upload_id, error } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.uploads.finish(upload_id, Err(error));
+                }
+                self.send_after_uploads();
+            }
+            ClientUpdate::ImageLoaded { hash, result } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.images.loaded(hash, result, Instant::now());
+                }
+            }
+            ClientUpdate::SaveProgress {
+                attachment_id,
+                received_bytes,
+            } => {
+                if let Some(conn) = self.connected.as_mut()
+                    && let Some(SaveState::Saving { received_bytes: r }) =
+                        conn.saves.get_mut(&attachment_id)
+                {
+                    *r = received_bytes;
+                }
+            }
+            ClientUpdate::SaveFinished {
+                attachment_id,
+                path,
+            } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.saves.insert(attachment_id, SaveState::Saved(path));
+                }
+            }
+            ClientUpdate::SaveFailed {
+                attachment_id,
+                error,
+            } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.saves.insert(attachment_id, SaveState::Failed(error));
+                }
+            }
+            ClientUpdate::AvatarChanged(image) => {
+                self.own_avatar = image.and_then(|image| {
+                    let frame = image.frames.into_iter().next()?;
+                    Some(iced::widget::image::Handle::from_rgba(
+                        image.width,
+                        image.height,
+                        frame.rgba,
+                    ))
+                });
+            }
+            ClientUpdate::Error(err) => {
+                self.connecting_target = None;
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.chat.clear_loading_flags();
+                }
+                if let Some(conn) = self.voice_server_mut() {
+                    // A failed share or camera start is reported only as an error.
+                    if matches!(conn.screen_share, LocalVideoState::Starting) {
+                        conn.screen_share = LocalVideoState::Idle;
+                    }
+                    if matches!(conn.webcam, LocalVideoState::Starting) {
+                        conn.webcam = LocalVideoState::Idle;
+                    }
+                }
+                self.error_banner = Some(err);
+            }
+        }
+        Task::none()
+    }
+
+    /// Clears per-call track volumes, mutes, hover/drag state, telemetry, rates, and video stage.
+    fn reset_voice_ui_state(&mut self) {
+        self.track_volumes.clear();
+        self.track_mutes.clear();
+        self.hovered_participant = None;
+        self.dragging_volume_track = None;
+        self.telemetry = VoiceTelemetrySnapshot::default();
+        self.video_telemetry = VideoTelemetrySnapshot::default();
+        self.rates.clear();
+        self.video_stage.reset();
+    }
+}
+
+/// Whether `new` says something the user hasn't put off yet: another version, or that an update
+/// finished or failed installing.
+fn update_news(old: &UpdateStatus, new: &UpdateStatus) -> bool {
+    let version = |status: &UpdateStatus| match status {
+        UpdateStatus::Available(u)
+        | UpdateStatus::Installing(u)
+        | UpdateStatus::Ready(u)
+        | UpdateStatus::Downloading { update: u, .. }
+        | UpdateStatus::Failed {
+            update: Some(u), ..
+        } => Some(u.version.clone()),
+        _ => None,
+    };
+    let finished = |status: &UpdateStatus| {
+        matches!(
+            status,
+            UpdateStatus::Ready(_)
+                | UpdateStatus::Failed {
+                    update: Some(_),
+                    ..
+                }
+        )
+    };
+    version(new).is_some() && (version(old) != version(new) || (finished(new) && old != new))
+}

@@ -1,0 +1,344 @@
+//! Elm messages and small UI mode/selection types passed between views and update handlers.
+
+use std::fmt;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use entmoot_audio::{NoiseSuppressionMode, SoundEffect};
+use entmoot_client_core::{
+    ClientCommand, ClientUpdate, PttKey, SavedInputMode, StreamQuality, UploadId,
+};
+use entmoot_proto::wire::{AttachmentInfo, ChannelKind, VideoStreamKind};
+use iced::keyboard;
+use iced::widget::markdown;
+use iced::window;
+use tokio::sync::mpsc;
+
+use crate::channel_dialog::ChannelDialogMsg;
+use crate::channel_drag::DropEdge;
+use crate::chat::ParsedMarkdown;
+use crate::share_dialog::ShareDialogMsg;
+use crate::video_stage::VideoLayout;
+
+/// An audio or webcam device entry shown in Settings pick lists (`id: None` = System Default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeviceOption {
+    pub(crate) id: Option<String>,
+    pub(crate) label: String,
+}
+
+impl DeviceOption {
+    pub(crate) fn system_default() -> Self {
+        Self {
+            id: None,
+            label: "System Default".to_string(),
+        }
+    }
+}
+
+impl fmt::Display for DeviceOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// A page of the settings, picked from the list the sidebar shows while they are open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettingsPage {
+    /// Our avatar.
+    Profile,
+    /// Audio devices, the mic test, input mode and voice processing.
+    Audio,
+    /// The camera, and the quality of camera and screen streams.
+    Video,
+    /// Notification sounds.
+    Notifications,
+    /// The running version and update checks.
+    Updates,
+}
+
+impl SettingsPage {
+    /// Every page, in the order the sidebar lists them.
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Profile,
+        Self::Audio,
+        Self::Video,
+        Self::Notifications,
+        Self::Updates,
+    ];
+}
+
+/// Where a voice participant's menu was opened: everyone in voice shows in the sidebar, and
+/// the people in our own channel on the stage too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MenuPlace {
+    Sidebar,
+    Stage,
+}
+
+/// A voice participant's menu (profile, mute, kick), opened by right-clicking them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParticipantMenu {
+    pub(crate) user_id: String,
+    pub(crate) place: MenuPlace,
+}
+
+/// Which main view fills the stage while connected to a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActiveStage {
+    TextChat,
+    VoiceStage,
+}
+
+/// Keys for the members suggested while an `@name` is typed in the composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MentionKey {
+    /// Up: selects the suggestion above, wrapping around.
+    Previous,
+    /// Down: selects the suggestion below, wrapping around.
+    Next,
+    /// Tab (or Enter, through `SendChat`): completes the `@name` to the selected member.
+    Accept,
+}
+
+/// All Iced UI, subscription, and core-actor events processed by [`crate::EntmootApp::update`].
+#[derive(Debug, Clone)]
+pub(crate) enum Message {
+    ActorReady(mpsc::UnboundedSender<ClientCommand>),
+    /// Core actor exited after closing its QUIC sessions.
+    ActorStopped,
+    /// Safety timeout fired while waiting for the core actor to finish shutting down.
+    ShutdownTimedOut,
+    CoreUpdate(Box<ClientUpdate>),
+    KeyboardEvent(keyboard::Event),
+    WindowClosed(window::Id),
+    ShowJoinView,
+    /// Opens the settings at a page, or closes them if that page is open.
+    ToggleSettings(SettingsPage),
+    /// Shows a page of the open settings, picked in the sidebar.
+    ShowSettingsPage(SettingsPage),
+    /// Closes the settings (Done, or Esc).
+    CloseSettings,
+    DisplayNameChanged(String),
+    InviteUriChanged(String),
+    ConnectSubmitted,
+    ConnectSavedServer(usize),
+    DisconnectPressed,
+    /// Tries to reconnect to the viewed server now, rather than after the current delay.
+    RetryReconnect,
+    /// Opens (`true`) or closes the viewed server's menu (invite, disconnect, leave).
+    ShowServerMenu(bool),
+    /// Opens (`true`) or closes the dialog confirming that we leave the viewed server.
+    ShowLeaveServer(bool),
+    /// Opens a voice participant's menu, right-clicked in the sidebar or on the stage.
+    OpenParticipantMenu(ParticipantMenu),
+    /// Closes the voice participant menu.
+    CloseParticipantMenu,
+    /// Opens the profile card of the member with this user ID, or closes it (`None`).
+    ShowProfile(Option<String>),
+    /// Removes the member with this user ID from their voice channel (Admins and Owners).
+    KickFromVoice(String),
+    /// Leaves the viewed server, as confirmed in its dialog.
+    ConfirmLeaveServer,
+    /// Opens the dialog confirming that we remove the saved server at this index, without
+    /// connecting to it.
+    ShowRemoveSavedServer(usize),
+    /// Closes that dialog without removing the server.
+    CancelRemoveSavedServer,
+    /// Removes the saved server, as confirmed in its dialog.
+    ConfirmRemoveSavedServer,
+    SelectTextChannel(String),
+    ShowVoiceStage,
+    ToggleMembersDrawer,
+    ChatDraftChanged(String),
+    /// Ctrl+V (Cmd+V) in the composer: the draft with the clipboard's text pasted. The
+    /// clipboard's files or image are attached too.
+    ChatDraftPasted(String),
+    SendChat,
+    /// Completes the `@name` being typed in the composer to the member with this user ID.
+    PickMention(String),
+    /// A key that moves through or accepts the mention suggestions, when they show.
+    MentionKey(MentionKey),
+    /// Esc while connected: closes the image viewer, or else hides the mention suggestions.
+    EscapePressed,
+    LoadOlderMessages,
+    StartReply {
+        channel_id: String,
+        message_id: String,
+        author_name: String,
+        snippet: String,
+    },
+    CancelReply,
+    StartEdit {
+        message_id: String,
+        content: String,
+    },
+    EditDraftChanged(String),
+    SubmitEdit,
+    CancelEdit,
+    DeleteChat(String),
+    ToggleReactionPicker(String),
+    ToggleReaction {
+        message_id: String,
+        emoji: String,
+    },
+    MarkdownLinkClicked(markdown::Uri),
+    /// Opens the file picker to choose our avatar.
+    PickAvatar,
+    /// An image was chosen as our avatar (`None` if the dialog was cancelled).
+    AvatarPicked(Option<PathBuf>),
+    /// Removes our avatar.
+    RemoveAvatar,
+    /// Opens the file picker to attach files to the next message.
+    PickFiles,
+    /// Files chosen in the file picker or dropped on the window, to attach.
+    AttachFiles(Vec<PathBuf>),
+    /// Ctrl+V (Cmd+V) outside any text field: attaches the clipboard's files or image.
+    PasteShortcut,
+    /// Removes an upload from the composer, cancelling it if it is still sending.
+    RemoveUpload(UploadId),
+    /// Files are dragged over a window.
+    FilesHovered(window::Id),
+    /// Dragged files left the window without being dropped.
+    FilesHoveredLeft,
+    /// A file was dropped on a window.
+    FileDropped(window::Id, PathBuf),
+    /// Opens an image attachment in the viewer.
+    OpenImageViewer(Box<AttachmentInfo>),
+    CloseImageViewer,
+    /// Time to draw the next frames of the animated images on screen.
+    AnimationTick(Instant),
+    /// Time to fade the status toast, or to hide it once it has faded.
+    ToastTick(Instant),
+    /// A window gained (`true`) or lost focus.
+    WindowFocusChanged(window::Id, bool),
+    /// Asks where to save an attachment.
+    SaveAttachment(Box<AttachmentInfo>),
+    /// Where to save an attachment was chosen (`None` if the dialog was cancelled).
+    SaveTargetChosen(Box<AttachmentInfo>, Option<PathBuf>),
+    /// A message's Markdown was parsed off the UI thread.
+    MarkdownParsed(Box<ParsedMarkdown>),
+    JoinVoiceChannel(String),
+    LeaveVoicePressed,
+    ToggleSelfMute,
+    ToggleSelfDeafen,
+    SetBitrateKbps(u32),
+    SetInputMode(SavedInputMode),
+    SetVadThresholdDbfs(f32),
+    SetPttKey(PttKey),
+    SetNoiseSuppression(NoiseSuppressionMode),
+    ToggleAec,
+    ToggleAgc,
+    ToggleHpf,
+    SelectCaptureDevice(DeviceOption),
+    SelectPlaybackDevice(DeviceOption),
+    SelectWebcamDevice(DeviceOption),
+    /// Turns local notification sounds on or off.
+    ToggleSoundsEnabled,
+    /// Moves the notification sound volume slider; saved on release.
+    SoundVolumeDragged(f32),
+    /// Releases the notification sound volume slider, saving it and playing a preview cue.
+    SoundVolumeReleased,
+    /// Plays a sample notification sound from Settings.
+    PreviewSound(SoundEffect),
+    /// Saves new resolution, framerate and bitrate settings for screen shares or the camera.
+    SetStreamQuality(VideoStreamKind, StreamQuality),
+    /// Moves a stream bitrate slider; saved when it is released.
+    StreamBitrateDragged(VideoStreamKind, u32),
+    /// Releases a stream bitrate slider, saving the bitrate it was moved to.
+    StreamBitrateReleased(VideoStreamKind),
+    /// Shows or hides each stream's format, encoder, frame rates, bitrate and timings.
+    ToggleStreamInfo,
+    /// Shows or hides voice diagnostics (packet counts, xruns, RTT, jitter) in the voice stage.
+    ToggleAudioInfo,
+    /// Looks for a new release now.
+    CheckForUpdates,
+    /// Turns the automatic update checks on or off.
+    ToggleCheckForUpdates,
+    /// Downloads and installs the update the last check found.
+    InstallUpdate,
+    /// Closes the app and starts the updated one.
+    RestartToUpdate,
+    /// Hides the update banner until there is news about another update.
+    DismissUpdateBanner,
+    /// Copies the link to an update's release page.
+    CopyReleaseLink(String),
+    RefreshDevicesPressed,
+    ToggleMicTest,
+    TrackVolumeChanged {
+        track_id: u32,
+        volume: f32,
+    },
+    /// Releases a participant volume slider drag so its hover-only controls can hide again.
+    TrackVolumeReleased(u32),
+    /// Cursor entered a remote participant's card (`voice_track_id`).
+    ParticipantCardEntered(u32),
+    /// Cursor left a remote participant's card (`voice_track_id`).
+    ParticipantCardExited(u32),
+    ToggleTrackMute(u32),
+    /// Opens the Share Screen picker dialog. `new_source` forces picking a fresh source on Linux
+    /// even when the last shared source is remembered.
+    OpenShareDialog {
+        new_source: bool,
+    },
+    /// Input to the open Share Screen picker dialog.
+    ShareDialog(ShareDialogMsg),
+    StopScreenShare,
+    StartWebcam,
+    StopWebcam,
+    WatchStream(u32),
+    StopWatchingStream(u32),
+    /// Hides or shows our own live stream's self-preview on the video stage without stopping it.
+    SetOwnStreamHidden {
+        track_id: u32,
+        hidden: bool,
+    },
+    /// Switches the multi-tile video stage between Grid and Spotlight layouts.
+    SetVideoLayout(VideoLayout),
+    /// Pins a specific video tile into Spotlight mode (and switches to Spotlight).
+    SpotlightStream(u32),
+    /// Shows or hides the horizontal filmstrip below the spotlighted tile.
+    ToggleFilmstrip,
+    /// Opens the video popout window (or focuses it if already open).
+    OpenPopoutWindow,
+    /// Opens the popout window focused on a specific video tile.
+    PopOutStream(u32),
+    /// Closes the video popout window and returns video tiles to the main window.
+    ClosePopoutWindow,
+    /// Brings an already-open popout window to the front.
+    FocusPopoutWindow,
+    /// Toggles always-on-top for the popout window.
+    TogglePopoutOnTop,
+    /// Shows a video tile fullscreen in the active video window, or leaves fullscreen if it already is.
+    ToggleStreamFullscreen(u32),
+    ExitStreamFullscreen,
+    /// Opens the dialog creating a channel of this kind.
+    OpenCreateChannel(ChannelKind),
+    /// Opens the settings dialog of the channel with this ID.
+    OpenChannelSettings(String),
+    /// Input to the open channel dialog.
+    ChannelDialog(ChannelDialogMsg),
+    /// A channel row was dragged far enough to start moving the channel.
+    ChannelDragStarted(String),
+    /// While a channel is dragged: the cursor is over this half of this channel's row.
+    ChannelDragOver(String, DropEdge),
+    /// The dragged channel was let go.
+    ChannelDropped,
+    /// A voice participant row was dragged far enough to start moving them to another channel.
+    VoiceUserDragStarted {
+        user_id: String,
+        from_channel_id: String,
+    },
+    /// While a voice participant is dragged: the cursor is over this voice channel.
+    VoiceUserDragOver(String),
+    /// While a voice participant is dragged: the cursor left this voice channel.
+    VoiceUserDragLeave(String),
+    /// The dragged voice participant was let go.
+    VoiceUserDropped,
+    CreateInvitePressed,
+    /// Copies the invite URI and closes its card.
+    CopyInvitePressed(String),
+    /// Closes the invite card without copying.
+    DismissInvite,
+    DismissError,
+}
