@@ -171,3 +171,8 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.zlib-rs]
 opt-level = 3
+
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"

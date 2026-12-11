@@ -22,7 +22,7 @@ use entmoot_proto::wire::{
     MessageDeleted, Pong, ReactionsUpdated, Role, SendMessageResponse, ServerAuthResponse,
     ServerChallenge, ServerEnvelope, SetAvatarResponse, SetVoiceStateResponse,
     StartVideoStreamResponse, StopVideoStreamResponse, SubscribeVideoResponse,
-    ToggleReactionResponse, UnsubscribeVideoResponse, UpdateChannelResponse, VideoCodec,
+    ToggleReactionResponse, UnsubscribeVideoResponse, UpdateChannelResponse, UserInfo, VideoCodec,
     VideoStreamKind, VoiceChannelParticipants, VoiceRoomEvent, chat_event, client_envelope,
     server_auth_response, server_envelope,
 };
@@ -133,7 +133,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
             user,
             capabilities,
             voice_channels,
-            mut presence_rx,
+            presence,
             mut channels_rx,
         },
     ) = match handshake {
@@ -180,6 +180,10 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
         rx: mut voice_channels_rx,
         mut occupied,
     } = voice_channels;
+    let PresenceFeed {
+        rx: mut presence_rx,
+        mut members,
+    } = presence;
     let mut voice_channels_open = true;
     let mut presence_open = true;
     let mut channels_open = true;
@@ -228,7 +232,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
                             // Subscribe before reading the roster again, as at auth.
                             presence_rx = bridge_state.roster.subscribe();
                             match build_user_list(&bridge_state, None).await {
-                                Ok(users) => users.into_iter().map(MemberUpdate::Updated).collect(),
+                                Ok(users) => resync_members(&members, users),
                                 Err(e) => {
                                     warn!(error = %e, "failed to list members for presence resync");
                                     Vec::new()
@@ -243,9 +247,11 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
                     for update in updates {
                         let (payload, we_left) = match update {
                             MemberUpdate::Updated(user) => {
+                                members.insert(user.id.clone());
                                 (server_envelope::Payload::UserUpdated(user), false)
                             }
                             MemberUpdate::Left { user_id } => {
+                                members.remove(&user_id);
                                 let we_left = user_id == bridge_user_id;
                                 let left = MemberLeft { user_id };
                                 (server_envelope::Payload::MemberLeft(left), we_left)
@@ -314,7 +320,16 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
                             }
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            warn!(skipped, "chat event subscriber lagged; dropped old events");
+                            // The client cannot tell which messages, edits or deletions it
+                            // missed. Reconnecting makes it load the history again.
+                            warn!(
+                                connection_id,
+                                user_id = %bridge_user_id,
+                                skipped,
+                                "chat event subscriber lagged; closing the connection"
+                            );
+                            bridge_conn.close(0u32.into(), b"fell behind on events");
+                            break;
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -405,8 +420,7 @@ struct Authenticated {
     user: UserRow,
     capabilities: Option<ClientCapabilities>,
     voice_channels: VoiceChannelFeed,
-    /// Presence, profile and membership updates after the member list sent in `AuthSuccess`.
-    presence_rx: broadcast::Receiver<MemberUpdate>,
+    presence: PresenceFeed,
     /// Channel list changes after the channels sent in `AuthSuccess`.
     channels_rx: watch::Receiver<Vec<ChannelInfo>>,
 }
@@ -433,6 +447,31 @@ fn resync_voice_channels(
         })
         .collect();
     snapshot.into_iter().chain(emptied).collect()
+}
+
+/// Presence, profile and membership updates after the member list sent in `AuthSuccess`.
+struct PresenceFeed {
+    rx: broadcast::Receiver<MemberUpdate>,
+    /// Members the client was last told about.
+    members: HashSet<String>,
+}
+
+/// Updates that bring a client that last saw `members` in step with `users`, the full member
+/// list: every member, plus a [`MemberUpdate::Left`] for each one who left meanwhile.
+fn resync_members(members: &HashSet<String>, users: Vec<UserInfo>) -> Vec<MemberUpdate> {
+    let current: HashSet<&str> = users.iter().map(|u| u.id.as_str()).collect();
+    let left: Vec<MemberUpdate> = members
+        .iter()
+        .filter(|id| !current.contains(id.as_str()))
+        .map(|id| MemberUpdate::Left {
+            user_id: id.clone(),
+        })
+        .collect();
+    users
+        .into_iter()
+        .map(MemberUpdate::Updated)
+        .chain(left)
+        .collect()
 }
 
 async fn authenticate(
@@ -624,6 +663,7 @@ async fn authenticate(
         }
     };
 
+    let members = users.iter().map(|u| u.id.clone()).collect();
     let (voice_channels_rx, voice_channels) = state.sfu.subscribe_voice_channels().await;
     let occupied = voice_channels
         .iter()
@@ -652,7 +692,10 @@ async fn authenticate(
             rx: voice_channels_rx,
             occupied,
         },
-        presence_rx,
+        presence: PresenceFeed {
+            rx: presence_rx,
+            members,
+        },
         channels_rx,
     }))
 }
@@ -710,7 +753,7 @@ async fn control_loop(
                 Ok(channels) => server_envelope::Payload::ListChannels(ListChannelsResponse {
                     channels: channels.into_iter().map(|c| c.to_wire()).collect(),
                 }),
-                Err(e) => error_payload("INTERNAL", e.to_string()),
+                Err(e) => db_err_payload(&user.id, "list channels", e),
             },
 
             Some(client_envelope::Payload::CreateChannel(req)) => {
@@ -824,17 +867,14 @@ async fn control_loop(
                             "the server's last owner cannot leave; invite another owner first",
                         )
                     }
-                    Err(LeaveServerError::Sqlx(e)) => {
-                        warn!(user_id = %user.id, error = %e, "failed to leave the server");
-                        error_payload("INTERNAL", "internal database error")
-                    }
+                    Err(LeaveServerError::Sqlx(e)) => db_err_payload(&user.id, "leave server", e),
                 }
             }
 
             Some(client_envelope::Payload::ListUsers(_)) => {
                 match build_user_list(state, None).await {
                     Ok(users) => server_envelope::Payload::ListUsers(ListUsersResponse { users }),
-                    Err(e) => error_payload("INTERNAL", e.to_string()),
+                    Err(e) => db_err_payload(&user.id, "list users", e),
                 }
             }
 
@@ -871,7 +911,7 @@ async fn control_loop(
                             public_host: state.public_host.clone(),
                             public_port: u32::from(state.public_port),
                         }),
-                        Err(e) => error_payload("INTERNAL", e.to_string()),
+                        Err(e) => db_err_payload(&user.id, "create invite", e),
                     }
                 }
             }
@@ -923,7 +963,7 @@ async fn control_loop(
                         warn!(user_id = %user.id, channel_id = %req.channel_id, "attempted to join unknown channel");
                         error_payload("NOT_FOUND", "voice channel does not exist")
                     }
-                    Err(e) => error_payload("INTERNAL", e.to_string()),
+                    Err(e) => db_err_payload(&user.id, "join voice", e),
                 }
             }
 
@@ -1172,7 +1212,7 @@ async fn control_loop(
 async fn build_user_list(
     state: &ServerState,
     assume_online_user_id: Option<&str>,
-) -> anyhow::Result<Vec<entmoot_proto::wire::UserInfo>> {
+) -> anyhow::Result<Vec<UserInfo>> {
     let rows = state.db.list_users().await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -1205,6 +1245,17 @@ fn error_payload(code: &str, message: impl Into<String>) -> server_envelope::Pay
         code: code.to_string(),
         message: message.into(),
     })
+}
+
+/// Logs a failed database query behind `request` and answers with a generic error, so the
+/// client never sees SQLite's messages.
+fn db_err_payload(
+    user_id: &str,
+    request: &'static str,
+    err: impl std::fmt::Display,
+) -> server_envelope::Payload {
+    warn!(%user_id, request, error = %err, "database query failed");
+    error_payload("INTERNAL", "internal database error")
 }
 
 fn sfu_err_payload(user_id: &str, err: SfuError) -> server_envelope::Payload {
@@ -1368,6 +1419,29 @@ mod tests {
                 channel("lobby", &["bob"]),
                 channel("lounge", &[]),
                 channel("studio", &["carol"]),
+            ]
+        );
+    }
+
+    fn member(id: &str) -> UserInfo {
+        UserInfo {
+            id: id.to_string(),
+            ..UserInfo::default()
+        }
+    }
+
+    #[test]
+    fn member_resync_resends_members_and_reports_who_left() {
+        let members: HashSet<String> = ["alice".to_string(), "bob".to_string()].into();
+        let updates = resync_members(&members, vec![member("alice"), member("carol")]);
+        assert_eq!(
+            updates,
+            vec![
+                MemberUpdate::Updated(member("alice")),
+                MemberUpdate::Updated(member("carol")),
+                MemberUpdate::Left {
+                    user_id: "bob".to_string()
+                },
             ]
         );
     }
