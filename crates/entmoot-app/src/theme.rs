@@ -516,10 +516,57 @@ pub fn video_tile_frame_style(speaking: bool) -> impl Fn(&Theme) -> container::S
             color: if speaking {
                 SPEAKING_GREEN
             } else {
-                BORDER_SUBTLE
+                Color::TRANSPARENT
             },
-            width: if speaking { 2.0 } else { 1.0 },
+            width: 2.0,
             radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// A small round status light, such as the dot on a stream's format badge.
+pub fn status_dot_style(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(color)),
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// A pill-shaped toggle, such as a stream in the voice stage's switcher; `active` while what it
+/// stands for is shown.
+pub fn chip_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let bg = match status {
+            _ if active => CHANNEL_ACTIVE,
+            button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.25, 0.28, 0.35),
+            _ => BG_CARD,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if active { TEXT_PRIMARY } else { ICON },
+            border: Border {
+                color: DIVIDER,
+                width: 1.0,
+                radius: 999.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// A participant in the compact strip under a watched stream, outlined green while speaking.
+pub fn participant_chip_style(speaking: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(BG_CARD)),
+        border: Border {
+            color: if speaking { SPEAKING_GREEN } else { DIVIDER },
+            width: if speaking { 2.0 } else { 1.0 },
+            radius: 999.0.into(),
         },
         ..container::Style::default()
     }

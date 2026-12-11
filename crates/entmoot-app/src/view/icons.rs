@@ -9,13 +9,20 @@ use iced::widget::{Svg, svg};
 pub(super) enum Icon {
     AudioLines,
     ChevronDown,
+    Eye,
+    GalleryHorizontal,
     HeadphoneOff,
     Headphones,
+    LayoutGrid,
+    LayoutPanelTop,
     LogOut,
+    Maximize,
     Mic,
     MicOff,
     MonitorCog,
     PhoneOff,
+    PictureInPicture2,
+    Pin,
     ScreenShare,
     Server,
     Settings,
@@ -24,21 +31,29 @@ pub(super) enum Icon {
     Video,
     Volume2,
     VolumeX,
+    X,
 }
 
 impl Icon {
     /// Every icon.
     #[cfg(test)]
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 25] = [
         Self::AudioLines,
         Self::ChevronDown,
+        Self::Eye,
+        Self::GalleryHorizontal,
         Self::HeadphoneOff,
         Self::Headphones,
+        Self::LayoutGrid,
+        Self::LayoutPanelTop,
         Self::LogOut,
+        Self::Maximize,
         Self::Mic,
         Self::MicOff,
         Self::MonitorCog,
         Self::PhoneOff,
+        Self::PictureInPicture2,
+        Self::Pin,
         Self::ScreenShare,
         Self::Server,
         Self::Settings,
@@ -47,19 +62,29 @@ impl Icon {
         Self::Video,
         Self::Volume2,
         Self::VolumeX,
+        Self::X,
     ];
 
     const fn svg(self) -> &'static [u8] {
         match self {
             Self::AudioLines => include_bytes!("../../assets/icons/audio-lines.svg"),
             Self::ChevronDown => include_bytes!("../../assets/icons/chevron-down.svg"),
+            Self::Eye => include_bytes!("../../assets/icons/eye.svg"),
+            Self::GalleryHorizontal => include_bytes!("../../assets/icons/gallery-horizontal.svg"),
             Self::HeadphoneOff => include_bytes!("../../assets/icons/headphone-off.svg"),
             Self::Headphones => include_bytes!("../../assets/icons/headphones.svg"),
+            Self::LayoutGrid => include_bytes!("../../assets/icons/layout-grid.svg"),
+            Self::LayoutPanelTop => include_bytes!("../../assets/icons/layout-panel-top.svg"),
             Self::LogOut => include_bytes!("../../assets/icons/log-out.svg"),
+            Self::Maximize => include_bytes!("../../assets/icons/maximize.svg"),
             Self::Mic => include_bytes!("../../assets/icons/mic.svg"),
             Self::MicOff => include_bytes!("../../assets/icons/mic-off.svg"),
             Self::MonitorCog => include_bytes!("../../assets/icons/monitor-cog.svg"),
             Self::PhoneOff => include_bytes!("../../assets/icons/phone-off.svg"),
+            Self::PictureInPicture2 => {
+                include_bytes!("../../assets/icons/picture-in-picture-2.svg")
+            }
+            Self::Pin => include_bytes!("../../assets/icons/pin.svg"),
             Self::ScreenShare => include_bytes!("../../assets/icons/screen-share.svg"),
             Self::Server => include_bytes!("../../assets/icons/server.svg"),
             Self::Settings => include_bytes!("../../assets/icons/settings.svg"),
@@ -68,6 +93,7 @@ impl Icon {
             Self::Video => include_bytes!("../../assets/icons/video.svg"),
             Self::Volume2 => include_bytes!("../../assets/icons/volume-2.svg"),
             Self::VolumeX => include_bytes!("../../assets/icons/volume-x.svg"),
+            Self::X => include_bytes!("../../assets/icons/x.svg"),
         }
     }
 }

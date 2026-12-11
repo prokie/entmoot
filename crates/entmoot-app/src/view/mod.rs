@@ -139,15 +139,31 @@ fn dock_button<'a>(
     )
 }
 
-/// The voice dock's button leaving the call: a quiet hang-up icon that turns red on hover.
-fn hangup_button<'a>() -> Element<'a, Message> {
-    let base = button(icons::icon(Icon::PhoneOff, 16.0, theme::ICON))
+/// A quiet icon button that turns red on hover, for actions that end something, with `tip`
+/// shown at `position`.
+fn danger_icon_button<'a>(
+    icon: Icon,
+    tip: &'a str,
+    on_press: Message,
+    position: tooltip::Position,
+) -> Element<'a, Message> {
+    let base = button(icons::icon(icon, 16.0, theme::ICON))
         .padding(6)
         .style(theme::hangup_button)
-        .on_press(Message::LeaveVoicePressed);
+        .on_press(on_press);
     // Drawn over the base's icon while hovered; it takes no input, so clicks reach the button.
-    let red = container(icons::icon(Icon::PhoneOff, 16.0, theme::DANGER_RED)).center(Length::Fill);
-    with_tooltip(hover(base, red), "Leave Voice", tooltip::Position::Top)
+    let red = container(icons::icon(icon, 16.0, theme::DANGER_RED)).center(Length::Fill);
+    with_tooltip(hover(base, red), tip, position)
+}
+
+/// The voice dock's button leaving the call: a quiet hang-up icon that turns red on hover.
+fn hangup_button<'a>() -> Element<'a, Message> {
+    danger_icon_button(
+        Icon::PhoneOff,
+        "Leave Voice",
+        Message::LeaveVoicePressed,
+        tooltip::Position::Top,
+    )
 }
 
 impl EntmootApp {

@@ -2,10 +2,6 @@
 
 use entmoot_proto::wire::VideoStreamKind;
 
-/// Height of a single watched stream or the spotlighted stream in the scrollable main window.
-pub const VIDEO_TILE_HEIGHT: f32 = 480.0;
-/// Height of a lone local self-preview tile in the scrollable main window.
-pub const PREVIEW_TILE_HEIGHT: f32 = 216.0;
 /// Width of each thumbnail tile in the horizontal spotlight filmstrip.
 pub const FILMSTRIP_TILE_WIDTH: f32 = 220.0;
 /// Video area height of each thumbnail tile in the horizontal spotlight filmstrip (16:9).
@@ -117,17 +113,6 @@ pub fn grid_columns(count: usize) -> usize {
         2..=4 => 2,
         5..=9 => 3,
         _ => 4,
-    }
-}
-
-/// Video area height for each row of a grid in the scrollable main window.
-pub fn grid_row_height(count: usize, single_local_only: bool) -> f32 {
-    match count {
-        0 | 1 if single_local_only => PREVIEW_TILE_HEIGHT,
-        0 | 1 => VIDEO_TILE_HEIGHT,
-        2 => 300.0,
-        3..=4 => 250.0,
-        _ => 210.0,
     }
 }
 

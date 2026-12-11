@@ -633,8 +633,8 @@ impl EntmootApp {
                         .style(theme::toggle_button(false, self.show_stream_info))
                         .on_press(Message::ToggleStreamInfo),
                     text(
-                        "Format, encoder, frame rates, bitrate and timings on your sharing \
-                         line, the stream list and video tiles.",
+                        "A format badge on each video, such as 1440p60 • AV1. Hover it for \
+                         the encoder, frame rates, bitrate and timings.",
                     )
                     .size(12)
                     .color(theme::TEXT_MUTED),

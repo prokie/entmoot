@@ -2,11 +2,11 @@
 //! floating call controls.
 
 use crate::stats::{Counter, format_bitrate};
-use entmoot_proto::wire::{VideoCodec, VideoStreamInfo, VideoStreamKind, VoiceParticipant};
+use entmoot_proto::wire::{VideoCodec, VideoStreamKind, VoiceParticipant};
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Column, Row, Space, button, column, container, responsive, row, scrollable, slider, stack,
-    text, tooltip,
+    Row, Space, button, column, container, responsive, row, scrollable, slider, stack, text,
+    tooltip,
 };
 use iced::{Alignment, Element, Length, Padding};
 
@@ -78,23 +78,44 @@ impl EntmootApp {
                 })
         });
 
-        let body: Element<'a, Message> = if let Some(streams) = self.view_streams(conn) {
-            // Streams come first; everything scrolls.
-            scrollable(
-                column![
-                    streams,
-                    container(self.view_participant_tiles(conn)).center_x(Length::Fill),
-                    Space::new().height(CONTROLS_CLEARANCE),
-                ]
-                .spacing(20)
-                .padding(STAGE_PADDING),
-            )
-            .height(Length::Fill)
-            .into()
+        // A padded row across the stage, above the video or the participants.
+        let band = |content: Element<'a, Message>| {
+            container(content).width(Length::Fill).padding(Padding {
+                top: 12.0,
+                right: STAGE_PADDING,
+                bottom: 0.0,
+                left: STAGE_PADDING,
+            })
+        };
+        let tiles = self.collect_video_tiles(conn);
+        let tile_count = tiles.len();
+        let focused = tile_count > 0 && self.popout_window.is_none();
+        let switcher = self.view_stream_switcher(conn, if focused { tile_count } else { 0 });
+
+        let body: Element<'a, Message> = if focused {
+            // Watching: the video takes the stage, the participants shrink to a strip above the
+            // call controls.
+            column![]
+                .push(notices)
+                .push(switcher.map(band))
+                .push(
+                    container(self.view_video_stage_body(tiles, false))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding([12.0, STAGE_PADDING]),
+                )
+                .push(
+                    container(self.view_participant_strip(conn))
+                        .center_x(Length::Fill)
+                        .padding([0.0, STAGE_PADDING]),
+                )
+                .push(Space::new().height(CONTROLS_CLEARANCE + 12.0))
+                .height(Length::Fill)
+                .into()
         } else {
             // Only participants: centered on the stage when they fit, else scrolling.
             let tile_height = self.tile_height();
-            let tiles = responsive(move |size| {
+            let participants = responsive(move |size| {
                 let per_row = ((size.width - 2.0 * STAGE_PADDING + TILE_SPACING)
                     / (TILE_WIDTH + TILE_SPACING))
                     .floor()
@@ -126,7 +147,9 @@ impl EntmootApp {
             });
             column![]
                 .push(notices)
-                .push(tiles)
+                .push((tile_count > 0).then(|| band(self.view_popout_banner(tile_count))))
+                .push(switcher.map(band))
+                .push(participants)
                 .height(Length::Fill)
                 .into()
         };
@@ -404,157 +427,154 @@ impl EntmootApp {
         out
     }
 
-    /// What we and others stream in the voice channel, and a tile per watched stream; `None`
-    /// while no one streams.
-    fn view_streams<'a>(&'a self, conn: &'a ConnectedServerState) -> Option<Element<'a, Message>> {
-        let video_stage = self.view_video_stage_section(conn);
-        let sharing = |state: &LocalVideoState| matches!(state, LocalVideoState::Live { .. });
-        if conn.video_streams.is_empty()
-            && video_stage.is_none()
-            && !sharing(&conn.screen_share)
-            && !sharing(&conn.webcam)
-        {
+    /// A chip per stream in the voice channel, to watch or stop watching it, when there is a
+    /// choice to make: several streams, or one we are not watching. With `tile_count` tiles on
+    /// the stage, the buttons arranging them come at the end.
+    fn view_stream_switcher<'a>(
+        &'a self,
+        conn: &'a ConnectedServerState,
+        tile_count: usize,
+    ) -> Option<Element<'a, Message>> {
+        let is_watched = |track_id: u32| conn.watched_streams.iter().any(|(id, _)| *id == track_id);
+        let unwatched = conn
+            .video_streams
+            .iter()
+            .any(|s| s.owner_user_id != conn.self_user.id && !is_watched(s.video_track_id));
+        let show_chips = conn.video_streams.len() > 1 || unwatched;
+        let toggles = self.view_video_layout_toggles(tile_count);
+        if !show_chips && toggles.is_none() {
             return None;
         }
 
-        let mut col = Column::new()
-            .spacing(8)
-            .push(text("Streams").size(16).color(theme::TEXT_PRIMARY));
-
-        for (state, telemetry, [frames_counter, bytes_counter, captured_counter], verb, plain) in [
-            (
-                &conn.screen_share,
-                self.video_telemetry.publishing.as_ref(),
-                [
-                    Counter::PublishFrames,
-                    Counter::PublishBytes,
-                    Counter::PublishCaptured,
-                ],
-                "Sharing",
-                "Sharing your screen",
-            ),
-            (
-                &conn.webcam,
-                self.video_telemetry.webcam_publishing.as_ref(),
-                [
-                    Counter::WebcamFrames,
-                    Counter::WebcamBytes,
-                    Counter::WebcamCaptured,
-                ],
-                "Camera live",
-                "Your camera is live",
-            ),
-        ] {
-            if let LocalVideoState::Live {
-                info,
-                backend_label,
-                ..
-            } = state
-            {
-                if !self.show_stream_info {
-                    col = col.push(text(plain).size(12).color(theme::SPEAKING_GREEN));
-                    continue;
-                }
-                let stats = telemetry
-                    .map(|p| {
-                        let fps = self
-                            .rates
-                            .rate(frames_counter)
-                            .map_or_else(|| "–".to_string(), |fps| format!("{fps:.0}"));
-                        let captured = self
-                            .rates
-                            .rate(captured_counter)
-                            .map_or_else(|| "–".to_string(), |fps| format!("{fps:.0}"));
-                        let sent = self
-                            .rates
-                            .rate(bytes_counter)
-                            .map_or_else(|| "–".to_string(), |b| format_bitrate(b * 8.0));
-                        // Where each frame's time goes; the three must fit in 1/target_fps.
-                        let upload = if p.upload_ms > 0.0 {
-                            format!(" + upload {:.1}", p.upload_ms)
-                        } else {
-                            String::new()
-                        };
-                        format!(
-                            "  •  {fps}/{} fps ({captured} captured)  •  {sent} of {} kbps  •  \
-                             convert {:.1}{upload} + encode {:.1} ms",
-                            p.target_fps, p.bitrate_kbps, p.convert_ms, p.encode_ms
-                        )
-                    })
-                    .unwrap_or_default();
-                col = col.push(
-                    text(format!(
-                        "{verb} {}  •  {backend_label}{stats}",
-                        stream_format(info)
-                    ))
-                    .size(12)
-                    .color(theme::SPEAKING_GREEN),
-                );
-            }
-        }
-
-        for info in &conn.video_streams {
+        let mut chips = Row::new().spacing(8).align_y(Alignment::Center);
+        for info in conn.video_streams.iter().filter(|_| show_chips) {
             let track_id = info.video_track_id;
             let is_self = info.owner_user_id == conn.self_user.id;
             let owner = if is_self {
-                format!("{} (You)", info.owner_display_name)
+                "You"
             } else {
-                info.owner_display_name.clone()
+                info.owner_display_name.as_str()
             };
-            let mut details = if self.show_stream_info {
-                stream_format(info)
+            let (icon, tip, on_press) = if is_self {
+                let icon = match info.kind() {
+                    VideoStreamKind::VideoStreamScreen => Icon::ScreenShare,
+                    VideoStreamKind::VideoStreamWebcam => Icon::Video,
+                };
+                (icon, "Your stream", None)
+            } else if is_watched(track_id) {
+                (
+                    Icon::Eye,
+                    "Stop Watching",
+                    Some(Message::StopWatchingStream(track_id)),
+                )
             } else {
-                kind_label(info.kind()).to_string()
+                (Icon::Eye, "Watch", Some(Message::WatchStream(track_id)))
             };
-            if info.audio_track_id > 0 {
-                details.push_str("  •  Audio");
-            }
-            let mut line = row![
-                text(owner).size(13).color(theme::TEXT_PRIMARY),
-                text(details).size(12).color(theme::TEXT_MUTED),
-                Space::new().width(Length::Fill),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center);
-            if !is_self {
-                let watching = conn.watched_streams.iter().any(|(id, _)| *id == track_id);
-                line = line.push(if watching {
-                    button(text("Stop Watching").size(12))
-                        .padding([4, 10])
-                        .style(theme::toggle_button(false, true))
-                        .on_press(Message::StopWatchingStream(track_id))
-                } else {
-                    button(text("Watch").size(12))
-                        .padding([4, 10])
-                        .style(theme::toggle_button(false, false))
-                        .on_press(Message::WatchStream(track_id))
-                });
-            }
-            col = col.push(
-                container(line)
-                    .padding([8, 12])
-                    .width(Length::Fill)
-                    .style(theme::card_style),
-            );
+            let active = is_self || is_watched(track_id);
+            chips = chips.push(super::with_tooltip(
+                button(
+                    row![
+                        icons::icon(
+                            icon,
+                            14.0,
+                            if active {
+                                theme::TEXT_PRIMARY
+                            } else {
+                                theme::ICON
+                            }
+                        ),
+                        text(format!("{owner} · {}", kind_label(info.kind()))).size(12),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 12])
+                .style(theme::chip_button(active))
+                .on_press_maybe(on_press),
+                tip,
+                tooltip::Position::Bottom,
+            ));
         }
 
-        Some(col.push(video_stage).into())
+        Some(
+            row![container(chips.wrap().vertical_spacing(8)).width(Length::Fill)]
+                .push(toggles)
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into(),
+        )
+    }
+
+    /// The participants as small chips in a row, for under a watched stream: avatar, name, mute
+    /// state, and a button muting each of the others for us.
+    fn view_participant_strip<'a>(
+        &'a self,
+        conn: &'a ConnectedServerState,
+    ) -> Element<'a, Message> {
+        let chips = conn.voice_participants.iter().map(|p| {
+            let is_self = p.user_id == conn.self_user.id;
+            let speaking = self.is_participant_speaking(p, is_self);
+            let mut chip = row![
+                avatar::with_speaking_ring(
+                    avatar::member_avatar(conn, &p.user_id, &p.display_name, 24.0),
+                    speaking,
+                ),
+                text(&p.display_name)
+                    .size(13)
+                    .color(theme::TEXT_PRIMARY)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if p.self_muted {
+                chip = chip.push(icons::icon(Icon::MicOff, 14.0, theme::DANGER_RED));
+            }
+            if p.self_deafened {
+                chip = chip.push(icons::icon(Icon::HeadphoneOff, 14.0, theme::DANGER_RED));
+            }
+            if !is_self {
+                let track_id = p.voice_track_id;
+                let muted = self.track_mutes.get(&track_id).copied().unwrap_or(false);
+                let (icon, color, tip) = if muted {
+                    (Icon::VolumeX, theme::DANGER_RED, "Unmute for Me")
+                } else {
+                    (Icon::Volume2, theme::ICON, "Mute for Me")
+                };
+                chip = chip.push(super::with_tooltip(
+                    button(icons::icon(icon, 14.0, color))
+                        .padding(4)
+                        .style(theme::icon_button(false))
+                        .on_press(Message::ToggleTrackMute(track_id)),
+                    tip,
+                    tooltip::Position::Top,
+                ));
+            }
+            container(chip)
+                .padding(Padding {
+                    top: 3.0,
+                    right: 12.0,
+                    bottom: 3.0,
+                    left: 3.0,
+                })
+                .style(theme::participant_chip_style(speaking))
+                .into()
+        });
+        Row::with_children(chips)
+            .spacing(8)
+            .wrap()
+            .vertical_spacing(8)
+            .align_x(Alignment::Center)
+            .into()
     }
 }
 
-/// Short label such as `Screen 1920×1080 60 fps AV1` or `Camera 1280×720 30 fps H.264`.
-fn stream_format(info: &VideoStreamInfo) -> String {
-    let kind = kind_label(info.kind());
-    let codec = match info.codec() {
+/// `AV1`, `HEVC` or `H.264`.
+pub(super) fn codec_label(codec: VideoCodec) -> &'static str {
+    match codec {
         VideoCodec::Av1 => "AV1",
         VideoCodec::Hevc => "HEVC",
         VideoCodec::H264 => "H.264",
-    };
-    let chroma = if info.chroma_444 { " 4:4:4" } else { "" };
-    format!(
-        "{kind} {}×{} {} fps {codec}{chroma}",
-        info.width, info.height, info.fps_num
-    )
+    }
 }
 
 /// `Screen` or `Camera`.
