@@ -8,6 +8,7 @@
 //! - Lock-free SPSC ring-buffer OS audio backends (Linux PipeWire, Windows WASAPI)
 
 pub mod backend;
+pub mod clip;
 pub mod codec;
 pub mod dsp;
 pub mod io;
@@ -18,6 +19,7 @@ pub mod sounds;
 pub mod vad;
 
 pub use backend::{NativeAudioBackend, default_backend};
+pub use clip::{ClipDecodeError, DecodedAudioClip, SUPPORTED_CLIP_EXTENSIONS, decode_audio_clip};
 pub use codec::{
     AudioError, AudioProfile, EncodedFrameInfo, FrameDurationMode, MAX_OPUS_PACKET_BYTES,
     OpusVoiceDecoder, OpusVoiceEncoder, SAMPLE_RATE,

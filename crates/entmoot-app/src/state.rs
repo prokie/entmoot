@@ -1,6 +1,7 @@
 //! Application and per-server UI state for the Entmoot desktop client.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use entmoot_client_core::{
@@ -12,8 +13,8 @@ use entmoot_client_core::{
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::CertFingerprint;
 use entmoot_proto::wire::{
-    AttachmentInfo, BanInfo, ChannelInfo, ChannelKind, Role, UserInfo, VideoStreamInfo,
-    VideoStreamKind, VoiceParticipant,
+    AttachmentInfo, BanInfo, ChannelInfo, ChannelKind, Role, SoundboardSoundInfo, UserInfo,
+    VideoStreamInfo, VideoStreamKind, VoiceParticipant,
 };
 use iced::{Task, window};
 use tokio::sync::mpsc;
@@ -155,6 +156,18 @@ pub(crate) struct ConnectedServerState {
     pub(crate) confirm_removal: Option<ConfirmRemoval>,
     /// The Invites & Bans dialog, while open.
     pub(crate) admin_dialog: Option<AdminDialog>,
+    /// Soundboard clips available on this server.
+    pub(crate) soundboard_sounds: Vec<SoundboardSoundInfo>,
+    /// Whether the soundboard modal is open.
+    pub(crate) soundboard_open: bool,
+    /// Draft name for a new soundboard clip being uploaded.
+    pub(crate) soundboard_name_input: String,
+    /// Audio file chosen to upload to the soundboard.
+    pub(crate) soundboard_pending_file: Option<PathBuf>,
+    /// True while a soundboard clip is being validated, uploaded, and registered.
+    pub(crate) soundboard_uploading: bool,
+    /// Most recent soundboard clip triggered in our voice channel: `(sound_id, user_id, at)`.
+    pub(crate) last_soundboard_played: Option<(String, String, Instant)>,
     /// Whether the server menu under the sidebar's server name is open.
     pub(crate) server_menu_open: bool,
     /// The voice participant menu, while open.
@@ -249,6 +262,12 @@ impl ConnectedServerState {
             Role::try_from(self.self_user.role),
             Ok(Role::Admin | Role::Owner)
         )
+    }
+
+    /// Whether we may delete `sound` (our own upload, or Admin/Owner).
+    pub(crate) fn can_delete_soundboard_sound(&self, sound: &SoundboardSoundInfo) -> bool {
+        self.can_manage_channels()
+            || sound.created_by_user_id.as_deref() == Some(self.self_user.id.as_str())
     }
 
     /// Whether we may remove `user_id` from voice: Admins remove Members and Admins, Owners
@@ -569,6 +588,8 @@ impl ConnectedServerState {
         self.voice_user_drag = None;
         self.share_dialog = None;
         self.confirm_leave = false;
+        self.soundboard_open = false;
+        self.soundboard_uploading = false;
         self.server_menu_open = false;
         self.participant_menu = None;
     }
@@ -586,6 +607,8 @@ impl ConnectedServerState {
         self.voice_user_drag = None;
         self.share_dialog = None;
         self.confirm_leave = false;
+        self.soundboard_open = false;
+        self.soundboard_uploading = false;
         self.server_menu_open = false;
         self.participant_menu = None;
         self.profile = None;
@@ -654,6 +677,10 @@ pub(crate) struct EntmootApp {
     pub(crate) sounds_enabled: bool,
     /// Linear notification sound volume (`0.0..=1.0`).
     pub(crate) sound_volume: f32,
+    /// Linear server soundboard playback volume (`0.0..=1.0`).
+    pub(crate) soundboard_volume: f32,
+    /// Whether local server soundboard playback is muted.
+    pub(crate) soundboard_muted: bool,
     /// Resolution, framerate and bitrate for screen shares.
     pub(crate) screen_quality: StreamQuality,
     /// Resolution, framerate and bitrate for the camera.
@@ -745,6 +772,8 @@ impl EntmootApp {
                 webcam_device_id: None,
                 sounds_enabled: true,
                 sound_volume: 0.75,
+                soundboard_volume: 0.75,
+                soundboard_muted: false,
                 screen_quality: StreamQuality::SCREEN_DEFAULT,
                 webcam_quality: StreamQuality::WEBCAM_DEFAULT,
                 show_stream_info: false,

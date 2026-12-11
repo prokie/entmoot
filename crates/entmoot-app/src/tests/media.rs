@@ -485,3 +485,115 @@ fn dragging_voice_users_moves_them_or_joins_for_self() {
         Some("Olive moved you to Gaming.")
     );
 }
+
+#[test]
+fn soundboard_modal_controls_uploads_and_delete_permissions() {
+    use std::path::PathBuf;
+
+    use entmoot_proto::wire::SoundboardSoundInfo;
+
+    let mut app = connected_app();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+
+    // Populate self as a Member and add one own clip + one clip uploaded by another member.
+    {
+        let conn = app.connected.as_mut().unwrap();
+        conn.self_user = UserInfo {
+            id: "alice".into(),
+            display_name: "Alice".into(),
+            role: Role::Member as i32,
+            online: true,
+            ..UserInfo::default()
+        };
+    }
+    let own_clip = SoundboardSoundInfo {
+        id: "s1".into(),
+        name: "Airhorn".into(),
+        blob_hash: "a".repeat(64),
+        duration_ms: 1200,
+        created_by_user_id: Some("alice".into()),
+        created_at_ms: 1,
+    };
+    let other_clip = SoundboardSoundInfo {
+        id: "s2".into(),
+        name: "Rimshot".into(),
+        blob_hash: "b".repeat(64),
+        duration_ms: 800,
+        created_by_user_id: Some("bob".into()),
+        created_at_ms: 2,
+    };
+    let _ = app.update(core_update(ClientUpdate::SoundboardUpdated(vec![
+        own_clip.clone(),
+        other_clip.clone(),
+    ])));
+    let _ = app.update(Message::ShowSoundboard(true));
+    assert!(app.connected.as_ref().unwrap().soundboard_open);
+    let _ = app.view(app.main_window);
+
+    // Picking a file auto-fills the clip name from its stem, then submits CreateSoundboardSound.
+    let _ = app.update(Message::SoundboardFilePicked(Some(PathBuf::from(
+        "victory_fanfare.mp3",
+    ))));
+    assert_eq!(
+        app.connected.as_ref().unwrap().soundboard_name_input,
+        "victory_fanfare"
+    );
+    let _ = app.update(Message::SubmitSoundboardSound);
+    assert!(app.connected.as_ref().unwrap().soundboard_uploading);
+    assert!(sent_commands(&mut rx).iter().any(|c| matches!(
+        c,
+        ClientCommand::CreateSoundboardSound { name, .. } if name == "victory_fanfare"
+    )));
+    let _ = app.update(core_update(ClientUpdate::SoundboardUploadFinished {
+        result: Ok(own_clip),
+    }));
+    assert!(!app.connected.as_ref().unwrap().soundboard_uploading);
+    assert!(
+        app.connected
+            .as_ref()
+            .unwrap()
+            .soundboard_name_input
+            .is_empty()
+    );
+
+    // Member cannot delete Bob's clip, but can delete her own.
+    let _ = app.update(Message::DeleteSoundboardSound("s2".into()));
+    assert!(sent_commands(&mut rx).is_empty());
+    let _ = app.update(Message::DeleteSoundboardSound("s1".into()));
+    assert!(sent_commands(&mut rx).iter().any(|c| matches!(
+        c,
+        ClientCommand::DeleteSoundboardSound { sound_id } if sound_id == "s1"
+    )));
+
+    // Playing, muting, and adjusting volume issue the expected core commands.
+    let _ = app.update(Message::PlaySoundboardSound("s2".into()));
+    let _ = app.update(Message::ToggleSoundboardMuted);
+    let _ = app.update(Message::SoundboardVolumeDragged(0.45));
+    let _ = app.update(Message::SoundboardVolumeReleased);
+    let cmds = sent_commands(&mut rx);
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::PlaySoundboardSound { sound_id } if sound_id == "s2"
+    )));
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, ClientCommand::SetSoundboardMuted(true)))
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        ClientCommand::SetSoundboardVolume(v) if (*v - 0.45).abs() < 1e-5
+    )));
+
+    // Esc closes the soundboard modal.
+    let _ = app.update(Message::KeyboardEvent(keyboard::Event::KeyPressed {
+        key: Key::Named(keyboard::key::Named::Escape),
+        modified_key: Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    }));
+    assert!(!app.connected.as_ref().unwrap().soundboard_open);
+}

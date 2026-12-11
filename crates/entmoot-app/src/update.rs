@@ -14,8 +14,11 @@ mod media;
 
 use std::sync::atomic::Ordering;
 
-use entmoot_client_core::{ChannelChanges, ClientCommand, SavedInputMode};
+use entmoot_client_core::{
+    ChannelChanges, ClientCommand, SUPPORTED_CLIP_EXTENSIONS, SavedInputMode,
+};
 use entmoot_proto::invite::InviteUri;
+use entmoot_proto::is_valid_soundboard_name;
 use entmoot_proto::wire::{ChannelKind, Role};
 use iced::keyboard::{self, Key};
 use iced::widget::operation;
@@ -637,6 +640,83 @@ impl EntmootApp {
             Message::PreviewSound(effect) => {
                 self.send_cmd(ClientCommand::PreviewSound(effect));
             }
+            Message::ShowSoundboard(open) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.server_menu_open = false;
+                    conn.soundboard_open = open;
+                }
+            }
+            Message::SoundboardNameChanged(name) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.soundboard_name_input = name;
+                }
+            }
+            Message::PickSoundboardFile => {
+                return Task::perform(
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Choose soundboard audio clip (max 10s)")
+                        .add_filter("Audio clips", SUPPORTED_CLIP_EXTENSIONS)
+                        .pick_file(),
+                    |file| Message::SoundboardFilePicked(file.map(|f| f.path().to_path_buf())),
+                );
+            }
+            Message::SoundboardFilePicked(path) => {
+                if let Some(conn) = self.connected.as_mut()
+                    && let Some(path) = path
+                {
+                    if conn.soundboard_name_input.trim().is_empty()
+                        && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                    {
+                        conn.soundboard_name_input = stem
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(entmoot_proto::MAX_SOUNDBOARD_NAME_CHARS)
+                            .collect();
+                    }
+                    conn.soundboard_pending_file = Some(path);
+                }
+            }
+            Message::SubmitSoundboardSound => {
+                let pending = self.connected.as_mut().and_then(|conn| {
+                    if conn.soundboard_uploading {
+                        return None;
+                    }
+                    let name = conn.soundboard_name_input.trim().to_string();
+                    if !is_valid_soundboard_name(&name) {
+                        return None;
+                    }
+                    let path = conn.soundboard_pending_file.clone()?;
+                    conn.soundboard_uploading = true;
+                    Some((name, path))
+                });
+                if let Some((name, path)) = pending {
+                    self.send_cmd(ClientCommand::CreateSoundboardSound { name, path });
+                }
+            }
+            Message::DeleteSoundboardSound(sound_id) => {
+                let allowed = self.connected.as_ref().is_some_and(|conn| {
+                    conn.soundboard_sounds
+                        .iter()
+                        .find(|s| s.id == sound_id)
+                        .is_some_and(|s| conn.can_delete_soundboard_sound(s))
+                });
+                if allowed {
+                    self.send_cmd(ClientCommand::DeleteSoundboardSound { sound_id });
+                }
+            }
+            Message::PlaySoundboardSound(sound_id) => {
+                self.send_cmd(ClientCommand::PlaySoundboardSound { sound_id });
+            }
+            Message::ToggleSoundboardMuted => {
+                self.soundboard_muted = !self.soundboard_muted;
+                self.send_cmd(ClientCommand::SetSoundboardMuted(self.soundboard_muted));
+            }
+            Message::SoundboardVolumeDragged(volume) => {
+                self.soundboard_volume = volume.clamp(0.0, 1.0);
+            }
+            Message::SoundboardVolumeReleased => {
+                self.send_cmd(ClientCommand::SetSoundboardVolume(self.soundboard_volume));
+            }
             Message::SetStreamQuality(kind, quality) => {
                 *self.stream_quality_mut(kind) = quality;
                 self.send_cmd(ClientCommand::SetStreamQuality { kind, quality });
@@ -831,6 +911,7 @@ impl EntmootApp {
                         || conn.channel_drag.take().is_some()
                         || conn.voice_user_drag.take().is_some()
                         || closed_share
+                        || std::mem::take(&mut conn.soundboard_open)
                         || std::mem::take(&mut conn.confirm_leave)
                         || std::mem::take(&mut conn.server_menu_open)
                 }))

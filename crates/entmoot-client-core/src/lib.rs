@@ -26,7 +26,8 @@ pub use client::{
 };
 pub use entmoot_audio::{
     AudioAppSource, AudioDeviceInfo, AudioDeviceKind, JitterStats, MicTestSnapshot,
-    NoiseSuppressionMode, SYSTEM_AUDIO_SOURCE_ID, SoundEffect, TrackActivity, VoiceDspConfig,
+    NoiseSuppressionMode, SUPPORTED_CLIP_EXTENSIONS, SYSTEM_AUDIO_SOURCE_ID, SoundEffect,
+    TrackActivity, VoiceDspConfig,
 };
 pub use entmoot_video::{CaptureSourceKind, CaptureTargetInfo, CaptureThumbnail, WebcamDeviceInfo};
 pub use identity::{ClientIdentity, IdentityError};

@@ -287,6 +287,26 @@ pub(crate) enum Message {
     SoundVolumeReleased,
     /// Plays a sample notification sound from Settings.
     PreviewSound(SoundEffect),
+    /// Opens (`true`) or closes the server soundboard modal.
+    ShowSoundboard(bool),
+    /// Updates the new soundboard clip name input.
+    SoundboardNameChanged(String),
+    /// Opens the file picker to select an audio file for the soundboard.
+    PickSoundboardFile,
+    /// An audio file was selected for the soundboard (`None` if cancelled).
+    SoundboardFilePicked(Option<PathBuf>),
+    /// Uploads the chosen audio clip and adds it to the server soundboard.
+    SubmitSoundboardSound,
+    /// Deletes a soundboard clip from the server.
+    DeleteSoundboardSound(String),
+    /// Plays a soundboard clip to everyone in the active voice channel.
+    PlaySoundboardSound(String),
+    /// Locally mutes or unmutes server soundboard playback.
+    ToggleSoundboardMuted,
+    /// Moves the soundboard volume slider; saved on release.
+    SoundboardVolumeDragged(f32),
+    /// Releases the soundboard volume slider, persisting it.
+    SoundboardVolumeReleased,
     /// Saves new resolution, framerate and bitrate settings for screen shares or the camera.
     SetStreamQuality(VideoStreamKind, StreamQuality),
     /// Moves a stream bitrate slider; saved when it is released.

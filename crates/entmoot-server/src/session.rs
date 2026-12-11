@@ -25,6 +25,7 @@ use crate::blobs::BlobStore;
 use crate::channels::ChannelDirectory;
 use crate::db::Database;
 use crate::presence::OnlineRoster;
+use crate::soundboard::SoundboardDirectory;
 use crate::video_relay::{run_video_egress, run_video_ingress};
 
 /// How long a member who left the server has to close their connections before the server
@@ -41,6 +42,8 @@ pub struct ServerState {
     pub db: Database,
     /// Channel changes and their push to connected clients.
     pub channels: ChannelDirectory,
+    /// Soundboard clips and their push to connected clients.
+    pub soundboard: SoundboardDirectory,
     /// Uploaded files, by BLAKE3 hash.
     pub blobs: BlobStore,
     /// Live online presence tracker.
@@ -123,6 +126,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
             voice_channels,
             presence,
             channels_rx,
+            soundboard_rx,
             server_avatar_rx,
         },
     ) = match handshake {
@@ -178,6 +182,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
             voice_channels,
             presence,
             channels_rx,
+            soundboard_rx,
             server_avatar_rx,
         }
         .run(),

@@ -23,6 +23,7 @@ quinn.workspace = true
 rand.workspace = true
 serde.workspace = true
 sqlx.workspace = true
+symphonia.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true

@@ -3,11 +3,12 @@
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::wire::{
     BanInfo, ChannelInfo, ChannelKind, CreateChannelRequest, CreateInviteRequest,
-    CreateInviteResponse, DeleteChannelRequest, LeaveServerRequest, ListBansRequest,
-    ListChannelsRequest, ListInvitesRequest, ListInvitesResponse, ListUsersRequest,
+    CreateInviteResponse, CreateSoundboardSoundRequest, DeleteChannelRequest,
+    DeleteSoundboardSoundRequest, LeaveServerRequest, ListBansRequest, ListChannelsRequest,
+    ListInvitesRequest, ListInvitesResponse, ListUsersRequest, PlaySoundboardSoundRequest,
     RemoveMemberRequest, RevokeInviteRequest, Role, SetAvatarRequest, SetDisplayNameRequest,
-    SetMemberRoleRequest, SetServerAvatarRequest, UnbanRequest, UpdateChannelRequest, UserInfo,
-    client_envelope, server_envelope,
+    SetMemberRoleRequest, SetServerAvatarRequest, SoundboardSoundInfo, UnbanRequest,
+    UpdateChannelRequest, UserInfo, client_envelope, server_envelope,
 };
 
 use super::{ClientError, ClientSession};
@@ -330,6 +331,72 @@ impl ClientSession {
             server_envelope::Payload::Unban(_) => Ok(()),
             other => Err(ClientError::UnexpectedResponse(format!(
                 "expected UnbanResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Registers a previously uploaded audio blob as a soundboard clip on the server.
+    pub async fn create_soundboard_sound(
+        &mut self,
+        name: impl Into<String>,
+        blob_hash: BlobHash,
+    ) -> Result<SoundboardSoundInfo, ClientError> {
+        match self
+            .request(client_envelope::Payload::CreateSoundboardSound(
+                CreateSoundboardSoundRequest {
+                    name: name.into(),
+                    blob_hash: blob_hash.to_string(),
+                },
+            ))
+            .await?
+        {
+            server_envelope::Payload::CreateSoundboardSound(resp) => resp.sound.ok_or_else(|| {
+                ClientError::UnexpectedResponse(
+                    "CreateSoundboardSoundResponse missing sound".into(),
+                )
+            }),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected CreateSoundboardSoundResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Deletes a soundboard clip (uploader or Admin/Owner only).
+    pub async fn delete_soundboard_sound(
+        &mut self,
+        sound_id: impl Into<String>,
+    ) -> Result<(), ClientError> {
+        match self
+            .request(client_envelope::Payload::DeleteSoundboardSound(
+                DeleteSoundboardSoundRequest {
+                    sound_id: sound_id.into(),
+                },
+            ))
+            .await?
+        {
+            server_envelope::Payload::DeleteSoundboardSound(_) => Ok(()),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected DeleteSoundboardSoundResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Plays a soundboard clip to everyone in the caller's active voice channel.
+    pub async fn play_soundboard_sound(
+        &mut self,
+        sound_id: impl Into<String>,
+    ) -> Result<(), ClientError> {
+        match self
+            .request(client_envelope::Payload::PlaySoundboardSound(
+                PlaySoundboardSoundRequest {
+                    sound_id: sound_id.into(),
+                },
+            ))
+            .await?
+        {
+            server_envelope::Payload::PlaySoundboardSound(_) => Ok(()),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected PlaySoundboardSoundResponse, got {other:?}"
             ))),
         }
     }

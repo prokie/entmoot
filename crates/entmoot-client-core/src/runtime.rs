@@ -22,9 +22,11 @@ mod connection;
 mod messages;
 mod moderation;
 mod profile;
+mod soundboard;
 mod video;
 mod voice;
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -42,6 +44,7 @@ use crate::video::WebcamShareConfig;
 
 use self::avatar::AvatarEvent;
 use self::connection::{ActiveConnection, ReconnectDone, Servers, Slot, next_server_event};
+use self::soundboard::SoundboardEvent;
 use self::video::{LocalStream, PendingPublish};
 
 pub use self::messages::{ClientCommand, ClientUpdate, Departure, ListedInvite};
@@ -58,6 +61,8 @@ struct InternalSenders {
     reconnect_tx: mpsc::Sender<ReconnectDone>,
     /// Completed local avatar decoding and background avatar blob upload tasks.
     avatar_tx: mpsc::Sender<AvatarEvent>,
+    /// Completed soundboard clip downloads/decodes and upload preparations.
+    soundboard_tx: mpsc::Sender<SoundboardEvent>,
 }
 
 /// Receiving halves paired with [`InternalSenders`], polled by [`run_client_actor`].
@@ -67,6 +72,7 @@ struct InternalReceivers {
     publish_ready_rx: mpsc::Receiver<PendingPublish>,
     reconnect_rx: mpsc::Receiver<ReconnectDone>,
     avatar_rx: mpsc::Receiver<AvatarEvent>,
+    soundboard_rx: mpsc::Receiver<SoundboardEvent>,
 }
 
 fn internal_channels() -> (InternalSenders, InternalReceivers) {
@@ -75,6 +81,7 @@ fn internal_channels() -> (InternalSenders, InternalReceivers) {
     let (publish_ready_tx, publish_ready_rx) = mpsc::channel::<PendingPublish>(4);
     let (reconnect_tx, reconnect_rx) = mpsc::channel::<ReconnectDone>(2);
     let (avatar_tx, avatar_rx) = mpsc::channel::<AvatarEvent>(4);
+    let (soundboard_tx, soundboard_rx) = mpsc::channel::<SoundboardEvent>(16);
     (
         InternalSenders {
             ptt_event_tx,
@@ -82,6 +89,7 @@ fn internal_channels() -> (InternalSenders, InternalReceivers) {
             publish_ready_tx,
             reconnect_tx,
             avatar_tx,
+            soundboard_tx,
         },
         InternalReceivers {
             ptt_event_rx,
@@ -89,6 +97,7 @@ fn internal_channels() -> (InternalSenders, InternalReceivers) {
             publish_ready_rx,
             reconnect_rx,
             avatar_rx,
+            soundboard_rx,
         },
     )
 }
@@ -153,6 +162,8 @@ pub async fn run_client_actor(
         servers: Servers::default(),
         mic_test: None,
         sound_player,
+        soundboard_pcm_cache: HashMap::new(),
+        soundboard_loading: HashSet::new(),
         last_deafen_cue: None,
         ptt_listener: None,
         channels,
@@ -223,6 +234,11 @@ pub async fn run_client_actor(
                     actor.handle_avatar_event(event).await;
                 }
             }
+            maybe_event = rx.soundboard_rx.recv() => {
+                if let Some(event) = maybe_event {
+                    actor.handle_soundboard_event(event).await;
+                }
+            }
             _ = update_tick.tick() => {
                 if actor.config.check_for_updates
                     && let Some(status) = actor.updater.check(false)
@@ -279,6 +295,10 @@ struct ActorState {
     servers: Servers,
     mic_test: Option<LocalMicTest>,
     sound_player: SoundPlayer,
+    /// Decoded 48 kHz stereo PCM clips keyed by BLAKE3 blob hash.
+    soundboard_pcm_cache: HashMap<String, Arc<[f32]>>,
+    /// Blob hashes currently being downloaded/decoded for soundboard playback.
+    soundboard_loading: HashSet<String>,
     /// When a deafen/undeafen cue last played, to avoid stacking an unmute cue on top of
     /// undeafen when unmuting automatically clears deafen.
     last_deafen_cue: Option<Instant>,
@@ -338,6 +358,17 @@ impl ActorState {
             ClientCommand::SetSoundsEnabled(enabled) => self.set_sounds_enabled(enabled),
             ClientCommand::SetSoundVolume(volume) => self.set_sound_volume(volume),
             ClientCommand::PreviewSound(effect) => self.preview_sound(effect),
+            ClientCommand::SetSoundboardVolume(volume) => self.set_soundboard_volume(volume),
+            ClientCommand::SetSoundboardMuted(muted) => self.set_soundboard_muted(muted),
+            ClientCommand::CreateSoundboardSound { name, path } => {
+                self.create_soundboard_sound(name, path).await;
+            }
+            ClientCommand::DeleteSoundboardSound { sound_id } => {
+                self.delete_soundboard_sound(sound_id).await;
+            }
+            ClientCommand::PlaySoundboardSound { sound_id } => {
+                self.play_soundboard_sound(sound_id).await;
+            }
             ClientCommand::RefreshDevices => self.emit_device_list().await,
             ClientCommand::StartMicTest => self.start_mic_test().await,
             ClientCommand::StopMicTest => self.stop_mic_test().await,

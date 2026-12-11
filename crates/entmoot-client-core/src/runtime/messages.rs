@@ -11,8 +11,8 @@ use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::wire::{
     BanInfo, ChannelInfo, ChannelKind, ChatEvent, ChatMessage, InviteInfo, NewAttachment,
-    ReadStateInfo, Role, UserInfo, VideoStreamInfo, VideoStreamKind, VoiceChannelParticipants,
-    VoiceParticipant,
+    ReadStateInfo, Role, SoundboardSoundInfo, UserInfo, VideoStreamInfo, VideoStreamKind,
+    VoiceChannelParticipants, VoiceParticipant,
 };
 use entmoot_video::{CaptureTargetInfo, CaptureThumbnail, VideoCapabilities, WebcamDeviceInfo};
 
@@ -104,6 +104,28 @@ pub enum ClientCommand {
     SetSoundVolume(f32),
     /// Play a notification sound cue immediately at the configured volume (e.g. from Settings).
     PreviewSound(SoundEffect),
+    /// Adjust server soundboard playback volume (`0.0..=1.0`) and persist it.
+    SetSoundboardVolume(f32),
+    /// Mute or unmute local playback of server soundboard clips and persist it.
+    SetSoundboardMuted(bool),
+    /// Upload an audio file (MP3, WAV, OGG, FLAC; max 10 seconds) to the viewed server's
+    /// soundboard. Answered with [`ClientUpdate::SoundboardUploadFinished`].
+    CreateSoundboardSound {
+        /// Display name shown on the soundboard button.
+        name: String,
+        /// Path to the local audio file to decode and upload.
+        path: PathBuf,
+    },
+    /// Delete a soundboard clip from the viewed server (uploader or Admin/Owner only).
+    DeleteSoundboardSound {
+        /// Soundboard clip ID to remove.
+        sound_id: String,
+    },
+    /// Play a soundboard clip to everyone in the active voice channel.
+    PlaySoundboardSound {
+        /// Soundboard clip ID to trigger.
+        sound_id: String,
+    },
     /// Re-enumerate available PipeWire / WASAPI audio input and output devices.
     RefreshDevices,
     /// Start local mic -> DSP -> VAD/PTT -> Opus -> speaker loopback test in Settings.
@@ -416,6 +438,8 @@ pub enum ClientUpdate {
         read_states: Vec<ReadStateInfo>,
         /// Who is in each occupied voice channel.
         voice_channels: Vec<VoiceChannelParticipants>,
+        /// Soundboard clips available on this server.
+        soundboard_sounds: Vec<SoundboardSoundInfo>,
         /// Updated list of saved server bookmarks.
         saved_servers: Vec<SavedServer>,
     },
@@ -713,6 +737,20 @@ pub enum ClientUpdate {
         port: u16,
         /// Decoded server avatar image.
         image: DecodedImage,
+    },
+    /// The viewed server's soundboard list changed; replaces the local list.
+    SoundboardUpdated(Vec<SoundboardSoundInfo>),
+    /// An upload initiated by [`ClientCommand::CreateSoundboardSound`] completed or failed.
+    SoundboardUploadFinished {
+        /// The created sound on success, or an error description on failure.
+        result: Result<SoundboardSoundInfo, String>,
+    },
+    /// A soundboard clip was triggered in the active voice channel.
+    SoundboardPlayed {
+        /// ID of the soundboard clip being played.
+        sound_id: String,
+        /// User ID of the participant who triggered it.
+        triggered_by_user_id: String,
     },
     /// Recoverable error message for inline UI notification.
     Error(String),

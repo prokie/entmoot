@@ -284,6 +284,8 @@ fn render_notes(notes: &[Note]) -> Vec<f32> {
 
 enum PlayerCmd {
     Play { effect: SoundEffect, volume: f32 },
+    PlaySoundboard { samples: Arc<[f32]>, volume: f32 },
+    StopSoundboard,
     SetDevice(Option<String>),
     Shutdown,
 }
@@ -292,6 +294,7 @@ struct ActiveVoice {
     samples: Arc<[f32]>,
     cursor: usize,
     gain: f32,
+    is_soundboard: bool,
 }
 
 /// On-demand polyphonic player for [`SoundEffect`] notification cues.
@@ -360,6 +363,27 @@ impl SoundPlayer {
             effect,
             volume: clamped,
         });
+    }
+
+    /// Plays a decoded 48 kHz interleaved stereo soundboard clip at `volume` (`0.0..=1.0`,
+    /// silently ignored when empty or `<= 0.001`).
+    ///
+    /// Never blocks the caller.
+    pub fn play_soundboard(&self, samples: Arc<[f32]>, volume: f32) {
+        let clamped = volume.clamp(0.0, 1.0);
+        if samples.is_empty() || clamped <= 0.001 {
+            return;
+        }
+        let _ = self.cmd_tx.send(PlayerCmd::PlaySoundboard {
+            samples,
+            volume: clamped,
+        });
+    }
+
+    /// Immediately silences all currently playing soundboard clips while leaving UI notification
+    /// cues untouched.
+    pub fn stop_soundboard(&self) {
+        let _ = self.cmd_tx.send(PlayerCmd::StopSoundboard);
     }
 
     /// Updates the OS output device used for subsequent cues (`None` = system default).
@@ -463,19 +487,31 @@ impl SoundWorker {
     }
 
     fn enqueue(&mut self, effect: SoundEffect, volume: f32) {
+        let samples = self.clip(effect);
+        self.enqueue_pcm(samples, volume, false);
+    }
+
+    fn enqueue_pcm(&mut self, samples: Arc<[f32]>, volume: f32, is_soundboard: bool) {
+        if samples.is_empty() {
+            return;
+        }
         if self.stream.is_none() && !self.open_stream() {
             return;
         }
         if self.active.len() >= MAX_ACTIVE_VOICES {
             self.active.remove(0);
         }
-        let samples = self.clip(effect);
         self.active.push(ActiveVoice {
             samples,
             cursor: 0,
             gain: volume,
+            is_soundboard,
         });
         self.idle_since = None;
+    }
+
+    fn stop_soundboard(&mut self) {
+        self.active.retain(|v| !v.is_soundboard);
     }
 
     fn set_device(&mut self, device_id: Option<String>) {
@@ -548,6 +584,10 @@ fn run_sound_worker(
             // Sleep with zero CPU usage until a cue arrives or shutdown is requested.
             match cmd_rx.recv() {
                 Ok(PlayerCmd::Play { effect, volume }) => worker.enqueue(effect, volume),
+                Ok(PlayerCmd::PlaySoundboard { samples, volume }) => {
+                    worker.enqueue_pcm(samples, volume, true);
+                }
+                Ok(PlayerCmd::StopSoundboard) => worker.stop_soundboard(),
                 Ok(PlayerCmd::SetDevice(dev)) => worker.set_device(dev),
                 Ok(PlayerCmd::Shutdown) | Err(_) => break,
             }
@@ -556,6 +596,10 @@ fn run_sound_worker(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 PlayerCmd::Play { effect, volume } => worker.enqueue(effect, volume),
+                PlayerCmd::PlaySoundboard { samples, volume } => {
+                    worker.enqueue_pcm(samples, volume, true);
+                }
+                PlayerCmd::StopSoundboard => worker.stop_soundboard(),
                 PlayerCmd::SetDevice(dev) => worker.set_device(dev),
                 PlayerCmd::Shutdown => {
                     worker.stream = None;
@@ -686,6 +730,61 @@ mod tests {
         player.play(SoundEffect::VoiceJoin, 0.0);
         thread::sleep(Duration::from_millis(30));
         assert!(backend.opened.lock().unwrap().is_empty());
+        player.stop();
+    }
+
+    #[test]
+    fn soundboard_playback_plays_and_stops_cleanly() {
+        let backend = Arc::new(MockPlaybackBackend::default());
+        let player = SoundPlayer::with_idle_timeout(
+            Arc::clone(&backend) as Arc<dyn AudioBackend>,
+            None,
+            Duration::from_millis(40),
+        );
+
+        // 0.2 s stereo DC-safe pulse at 48 kHz.
+        let clip: Arc<[f32]> = Arc::from(vec![0.4f32; 48_000 / 5 * 2]);
+        player.play_soundboard(Arc::clone(&clip), 0.75);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut peak = 0.0f32;
+        while Instant::now() < deadline {
+            let mut guard = backend.consumers.lock().unwrap();
+            if let Some(rx) = guard.first_mut() {
+                while let Ok(s) = rx.pop() {
+                    peak = peak.max(s.abs());
+                }
+                if peak > 0.2 {
+                    break;
+                }
+            }
+            drop(guard);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            peak > 0.2,
+            "expected non-silent soundboard playback, peak={peak}"
+        );
+
+        // Stopping soundboard should silence active soundboard voices promptly and let the stream
+        // close after idle_timeout.
+        player.stop_soundboard();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let mut guard = backend.consumers.lock().unwrap();
+            if let Some(rx) = guard.first_mut() {
+                while rx.pop().is_ok() {}
+                if rx.is_abandoned() {
+                    break;
+                }
+            }
+            drop(guard);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            backend.consumers.lock().unwrap()[0].is_abandoned(),
+            "stream should close after stop_soundboard + idle timeout"
+        );
         player.stop();
     }
 }

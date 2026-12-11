@@ -18,6 +18,7 @@ opusic-sys.workspace = true
 rtrb.workspace = true
 serde.workspace = true
 sonora.workspace = true
+symphonia.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

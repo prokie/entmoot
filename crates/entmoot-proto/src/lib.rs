@@ -21,10 +21,29 @@ pub const DEFAULT_PORT: u16 = 4433;
 /// Most characters a display name may have.
 pub const MAX_DISPLAY_NAME_CHARS: usize = 32;
 
+/// Most characters a soundboard clip name may have.
+pub const MAX_SOUNDBOARD_NAME_CHARS: usize = 32;
+
+/// Maximum duration of a soundboard audio clip in milliseconds (10 seconds).
+pub const MAX_SOUNDBOARD_DURATION_MS: u32 = 10_000;
+
+/// Maximum raw file size of a soundboard audio clip in bytes (5 MiB).
+pub const MAX_SOUNDBOARD_FILE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Maximum number of soundboard sounds stored per server.
+pub const MAX_SOUNDBOARD_SOUNDS: usize = 64;
+
 /// Whether `name`, already trimmed, is a display name servers accept: 1 to
 /// [`MAX_DISPLAY_NAME_CHARS`] characters.
 pub fn is_valid_display_name(name: &str) -> bool {
     (1..=MAX_DISPLAY_NAME_CHARS).contains(&name.chars().count())
+}
+
+/// Whether `name`, already trimmed, is a soundboard clip name servers accept: 1 to
+/// [`MAX_SOUNDBOARD_NAME_CHARS`] non-control characters.
+pub fn is_valid_soundboard_name(name: &str) -> bool {
+    let len = name.chars().count();
+    (1..=MAX_SOUNDBOARD_NAME_CHARS).contains(&len) && !name.chars().any(char::is_control)
 }
 
 #[cfg(test)]

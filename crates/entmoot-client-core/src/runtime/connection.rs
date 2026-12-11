@@ -1,11 +1,13 @@
 //! Server connection slots, background reconnection, and inbound server event routing.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use entmoot_audio::SoundEffect;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::wire::{
-    AuthErrorCode, ChannelInfo, ReadStateInfo, UserInfo, VoiceChannelParticipants,
+    AuthErrorCode, ChannelInfo, ReadStateInfo, SoundboardSoundInfo, UserInfo,
+    VoiceChannelParticipants,
 };
 use rand::RngExt;
 use tokio::sync::mpsc;
@@ -46,6 +48,10 @@ pub(super) struct ActiveConnection {
     pub(super) channels: Vec<ChannelInfo>,
     /// Who is in each occupied voice channel, kept current from the server's pushes.
     pub(super) voice_channels: Vec<VoiceChannelParticipants>,
+    /// Soundboard clips available on this server, kept current from `SoundboardUpdated` pushes.
+    pub(super) soundboard_sounds: Vec<SoundboardSoundInfo>,
+    /// Local disk cache directory for this server's downloaded soundboard blobs.
+    pub(super) soundboard_cache_dir: PathBuf,
     /// Our read markers, kept current as we mark channels read.
     pub(super) read_states: Vec<ReadStateInfo>,
     pub(super) voice: Option<ActiveVoice>,
@@ -409,6 +415,16 @@ impl ActorState {
             Some(ServerEvent::ChannelsUpdated(channels)) => {
                 self.apply_channels_updated(slot, channels).await;
             }
+            Some(ServerEvent::SoundboardUpdated(sounds)) => {
+                if let Some(conn) = self.servers.get_mut(slot) {
+                    conn.soundboard_sounds = sounds.clone();
+                }
+                if viewed {
+                    self.update_tx
+                        .emit(ClientUpdate::SoundboardUpdated(sounds))
+                        .await;
+                }
+            }
             Some(ServerEvent::ServerAvatarUpdated(avatar_hash)) => {
                 let mut target = None;
                 if let Some(conn) = self.servers.get_mut(slot) {
@@ -562,6 +578,7 @@ impl ActorState {
     pub(super) async fn close_connection(&self, conn: ActiveConnection, play_leave_sound: bool) {
         if let Some(voice) = conn.voice {
             voice.shutdown();
+            self.sound_player.stop_soundboard();
             if play_leave_sound {
                 self.play_sound(SoundEffect::VoiceLeave);
             }
@@ -642,6 +659,7 @@ impl ActorState {
             users,
             read_states: conn.read_states.clone(),
             voice_channels: conn.voice_channels.clone(),
+            soundboard_sounds: conn.soundboard_sounds.clone(),
             saved_servers: self.config.servers.clone(),
         }
     }
@@ -655,18 +673,19 @@ impl ActorState {
         pinned_fingerprint: Option<CertFingerprint>,
     ) -> ActiveConnection {
         let fingerprint_hex = session.server_fingerprint().to_colon_hex().replace(':', "");
+        let fp_prefix = &fingerprint_hex[..fingerprint_hex.len().min(32)];
         let attachments = Attachments::new(
             session.blob_transport(),
-            server_cache_dir(
-                &self.store.image_cache_dir(),
-                &fingerprint_hex[..fingerprint_hex.len().min(32)],
-            ),
+            server_cache_dir(&self.store.image_cache_dir(), fp_prefix),
             self.update_tx.clone(),
         );
+        let soundboard_cache_dir = server_cache_dir(&self.store.soundboard_cache_dir(), fp_prefix);
         ActiveConnection {
             server_avatar_hash: session.server_avatar_hash().map(str::to_string),
             channels: session.initial_channels().to_vec(),
             voice_channels: session.initial_voice_channels().to_vec(),
+            soundboard_sounds: session.initial_soundboard_sounds().to_vec(),
+            soundboard_cache_dir,
             read_states: session.initial_read_states().to_vec(),
             session,
             host,
@@ -698,6 +717,7 @@ impl ActorState {
         // The UI keeps showing the call while we rejoin it.
         if let Some(voice) = conn.voice {
             voice.shutdown();
+            self.sound_player.stop_soundboard();
             self.play_sound(SoundEffect::VoiceLeave);
         }
         conn.session.close().await;

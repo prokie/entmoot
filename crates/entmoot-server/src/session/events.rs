@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use entmoot_proto::wire::server_envelope::Payload;
 use entmoot_proto::wire::{
-    ChannelInfo, ChannelList, ChatEvent, MemberLeft, ServerAvatarUpdated, ServerEnvelope, UserInfo,
-    VoiceChannelParticipants, VoiceRoomEvent,
+    ChannelInfo, ChannelList, ChatEvent, MemberLeft, ServerAvatarUpdated, ServerEnvelope,
+    SoundboardList, SoundboardSoundInfo, UserInfo, VoiceChannelParticipants, VoiceRoomEvent,
 };
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{mpsc, watch};
@@ -49,6 +49,8 @@ pub(super) struct EventBridge {
     pub(super) presence: PresenceFeed,
     /// Channel list changes after the channels sent in `AuthSuccess`.
     pub(super) channels_rx: watch::Receiver<Vec<ChannelInfo>>,
+    /// Soundboard list changes after the sounds sent in `AuthSuccess`.
+    pub(super) soundboard_rx: watch::Receiver<Vec<SoundboardSoundInfo>>,
     /// Server avatar changes after the hash sent in `AuthSuccess`.
     pub(super) server_avatar_rx: watch::Receiver<Option<String>>,
 }
@@ -60,6 +62,7 @@ impl EventBridge {
         let mut voice_channels_open = true;
         let mut presence_open = true;
         let mut channels_open = true;
+        let mut soundboard_open = true;
         let mut server_avatar_open = true;
         loop {
             let flow = tokio::select! {
@@ -94,6 +97,15 @@ impl EventBridge {
                     } else {
                         let channels = self.channels_rx.borrow_and_update().clone();
                         self.send(Payload::ChannelsUpdated(ChannelList { channels })).await
+                    }
+                }
+                changed = self.soundboard_rx.changed(), if soundboard_open => {
+                    if changed.is_err() {
+                        soundboard_open = false;
+                        ControlFlow::Continue(())
+                    } else {
+                        let sounds = self.soundboard_rx.borrow_and_update().clone();
+                        self.send(Payload::SoundboardUpdated(SoundboardList { sounds })).await
                     }
                 }
                 changed = self.server_avatar_rx.changed(), if server_avatar_open => {

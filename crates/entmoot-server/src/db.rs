@@ -4,6 +4,7 @@ mod blobs;
 mod channels;
 mod chat;
 mod invites;
+mod soundboard;
 mod users;
 
 #[cfg(test)]
@@ -25,6 +26,7 @@ pub use self::chat::{
     AttachmentDraft, ChatDbError, MAX_EMOJI_CHARS, MAX_LIST_MESSAGES_LIMIT, MAX_MESSAGE_CHARS,
 };
 pub use self::invites::InviteRow;
+pub use self::soundboard::SoundboardSoundRow;
 pub use self::users::{AvatarRow, BanRow, MemberError, UserRow};
 
 use self::invites::row_to_invite;

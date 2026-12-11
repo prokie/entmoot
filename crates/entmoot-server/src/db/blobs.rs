@@ -42,13 +42,14 @@ impl Database {
     }
 
     /// Hashes of every blob that a message attaches (files and their thumbnails), a user's
-    /// avatar, or the server's avatar.
+    /// avatar, the server's avatar, or a soundboard clip.
     pub async fn referenced_blob_hashes(&self) -> Result<HashSet<String>, sqlx::Error> {
         let rows = sqlx::query(
             "SELECT blob_hash AS hash FROM attachments \
              UNION SELECT thumb_hash FROM attachments WHERE thumb_hash IS NOT NULL \
              UNION SELECT avatar_blob_hash FROM users WHERE avatar_blob_hash IS NOT NULL \
-             UNION SELECT avatar_blob_hash FROM server_metadata WHERE avatar_blob_hash IS NOT NULL",
+             UNION SELECT avatar_blob_hash FROM server_metadata WHERE avatar_blob_hash IS NOT NULL \
+             UNION SELECT blob_hash FROM soundboard_sounds",
         )
         .fetch_all(&self.pool)
         .await?;

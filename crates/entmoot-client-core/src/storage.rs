@@ -102,6 +102,10 @@ pub struct ClientConfig {
     pub sounds_enabled: bool,
     /// Linear playback volume for notification sounds (`0.0..=1.0`, default `0.75`).
     pub sound_volume: f32,
+    /// Linear playback volume for server soundboard clips (`0.0..=1.0`, default `0.75`).
+    pub soundboard_volume: f32,
+    /// Locally mute all server soundboard playback without muting voice or notification cues.
+    pub soundboard_muted: bool,
     /// Selected microphone gating mode (`VoiceActivity`, `PushToTalk`, or `OpenMic`).
     pub input_mode: SavedInputMode,
     /// VAD gate open threshold in dBFS (`-65.0..=-10.0`, default `-40.0`).
@@ -138,6 +142,8 @@ impl Default for ClientConfig {
             check_for_updates: true,
             sounds_enabled: true,
             sound_volume: 0.75,
+            soundboard_volume: 0.75,
+            soundboard_muted: false,
             input_mode: SavedInputMode::default(),
             vad_threshold_dbfs: -40.0,
             ptt_key: PttKey::default(),
@@ -282,6 +288,11 @@ impl ClientProfileStore {
     /// Directory for downloaded images, which can be deleted at any time.
     pub fn image_cache_dir(&self) -> PathBuf {
         self.cache_dir.join("images")
+    }
+
+    /// Directory for cached soundboard audio clips, which can be deleted at any time.
+    pub fn soundboard_cache_dir(&self) -> PathBuf {
+        self.cache_dir.join("soundboard")
     }
 
     /// Directory for downloaded app updates, which can be deleted at any time.

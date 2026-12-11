@@ -380,6 +380,7 @@ impl ActorState {
             had_voice = true;
         }
         if had_voice {
+            self.sound_player.stop_soundboard();
             self.play_sound(SoundEffect::VoiceLeave);
         }
         self.update_tx.emit(ClientUpdate::VoiceLeft).await;
@@ -432,6 +433,7 @@ impl ActorState {
         self.self_deafened = deafened;
         if self.self_deafened {
             self.self_muted = true;
+            self.sound_player.stop_soundboard();
         }
         if changed {
             self.last_deafen_cue = Some(Instant::now());
@@ -753,6 +755,7 @@ impl ActorState {
         if let Some(voice_room_event::Event::Kicked(kicked)) = ev.event {
             if let Some(voice) = conn.voice.take_if(|v| v.channel_id == ev.channel_id) {
                 voice.shutdown();
+                self.sound_player.stop_soundboard();
                 info!(channel_id = %ev.channel_id, by_user_id = %kicked.by_user_id, "removed from voice by an admin");
                 self.play_sound(SoundEffect::VoiceLeave);
                 // Before `VoiceLeft`, while the UI still knows the server we were in voice on.
@@ -931,6 +934,11 @@ impl ActorState {
                         user_ids: viewers.user_ids,
                     })
                     .await;
+            }
+            Some(voice_room_event::Event::SoundboardPlayed(played)) => {
+                self.handle_soundboard_played(slot, played.sound_id, played.triggered_by_user_id)
+                    .await;
+                return;
             }
             // Handled before the room's state is borrowed.
             Some(voice_room_event::Event::Kicked(_) | voice_room_event::Event::Moved(_)) | None => {

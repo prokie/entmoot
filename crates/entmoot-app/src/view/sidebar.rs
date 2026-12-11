@@ -5,6 +5,7 @@ use iced::widget::button::Button;
 use iced::widget::text::Wrapping;
 use iced::widget::{
     Column, Row, Space, button, container, hover, image, progress_bar, row, scrollable, text,
+    tooltip,
 };
 use iced::{Alignment, Element, Length, Padding};
 
@@ -13,6 +14,7 @@ use super::reorder::reorderable;
 use super::{
     CHANNEL_ACTION_SIZE, CHANNEL_LIST_SPACING, HEADER_BAR_HEIGHT, RAIL_WIDTH, SERVER_HEADER_HEIGHT,
     SIDEBAR_PADDING, SIDEBAR_WIDTH, avatar, divider, dock_button, hangup_button, settings, video,
+    with_tooltip,
 };
 use crate::{
     ActiveStage, ConnectedServerState, EntmootApp, MenuPlace, Message, SettingsPage, theme,
@@ -524,6 +526,24 @@ impl EntmootApp {
                         .style(theme::subtle_action_button)
                         .on_press(Message::ShowVoiceStage),
                 );
+            }
+            if viewed {
+                voice_hdr = voice_hdr.push(with_tooltip(
+                    button(icons::icon(
+                        Icon::AudioLines,
+                        14.0,
+                        if conn.soundboard_open {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::ICON
+                        },
+                    ))
+                    .padding(4)
+                    .style(theme::icon_button(conn.soundboard_open))
+                    .on_press(Message::ShowSoundboard(!conn.soundboard_open)),
+                    "Soundboard",
+                    tooltip::Position::Top,
+                ));
             }
             voice_hdr = voice_hdr.push(hangup_button());
             col = col.push(voice_hdr);

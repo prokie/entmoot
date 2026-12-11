@@ -45,6 +45,8 @@ impl EntmootApp {
                 self.webcam_device_id = config.webcam_device_id;
                 self.sounds_enabled = config.sounds_enabled;
                 self.sound_volume = config.sound_volume.clamp(0.0, 1.0);
+                self.soundboard_volume = config.soundboard_volume.clamp(0.0, 1.0);
+                self.soundboard_muted = config.soundboard_muted;
                 self.screen_quality = config
                     .screen_share_quality
                     .sanitized(VideoStreamKind::VideoStreamScreen);
@@ -86,6 +88,7 @@ impl EntmootApp {
                 users,
                 read_states,
                 voice_channels,
+                soundboard_sounds,
                 saved_servers,
             } => {
                 self.connecting_target = None;
@@ -117,6 +120,7 @@ impl EntmootApp {
                     conn.self_user = self_user;
                     conn.channels = channels;
                     conn.users = users;
+                    conn.soundboard_sounds = soundboard_sounds;
                     let renamed = conn.chat.set_members(&conn.users);
                     conn.voice_channel_participants = voice_channels
                         .into_iter()
@@ -199,6 +203,12 @@ impl EntmootApp {
                     confirm_leave: false,
                     confirm_removal: None,
                     admin_dialog: None,
+                    soundboard_sounds,
+                    soundboard_open: false,
+                    soundboard_name_input: String::new(),
+                    soundboard_pending_file: None,
+                    soundboard_uploading: false,
+                    last_soundboard_played: None,
                     server_menu_open: false,
                     participant_menu: None,
                     profile: None,
@@ -878,6 +888,30 @@ impl EntmootApp {
                             frame.rgba,
                         ),
                     );
+                }
+            }
+            ClientUpdate::SoundboardUpdated(sounds) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.soundboard_sounds = sounds;
+                }
+            }
+            ClientUpdate::SoundboardUploadFinished { result } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.soundboard_uploading = false;
+                    if let Ok(sound) = result {
+                        conn.soundboard_name_input.clear();
+                        conn.soundboard_pending_file = None;
+                        self.show_toast(format!("Added \"{}\" to soundboard.", sound.name));
+                    }
+                }
+            }
+            ClientUpdate::SoundboardPlayed {
+                sound_id,
+                triggered_by_user_id,
+            } => {
+                if let Some(conn) = self.voice_server_mut() {
+                    conn.last_soundboard_played =
+                        Some((sound_id, triggered_by_user_id, Instant::now()));
                 }
             }
             ClientUpdate::Error(err) => {

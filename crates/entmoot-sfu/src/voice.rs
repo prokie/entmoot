@@ -7,8 +7,8 @@ use std::sync::{Arc, Weak};
 use bytes::Bytes;
 use entmoot_proto::media::AudioPacketHeader;
 use entmoot_proto::wire::{
-    VideoStreamInfo, VoiceChannelParticipants, VoiceKicked, VoiceMoved, VoiceParticipant,
-    VoiceRoomEvent, voice_room_event,
+    SoundboardPlayed, VideoStreamInfo, VoiceChannelParticipants, VoiceKicked, VoiceMoved,
+    VoiceParticipant, VoiceRoomEvent, voice_room_event,
 };
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
@@ -224,6 +224,51 @@ impl SfuRegistry {
         }
         info!(%user_id, %by_user_id, %from_channel_id, %target_channel_id, "requested peer move to another voice room");
         Some(from_channel_id)
+    }
+
+    /// Broadcasts [`voice_room_event::Event::SoundboardPlayed`] to every participant (including
+    /// the triggerer) in the voice room that `sender_user_id` currently occupies on
+    /// `connection_id`. Returns the room's channel ID, or `None` if they are not in voice on that
+    /// connection.
+    pub async fn broadcast_soundboard_played(
+        &self,
+        sender_user_id: &str,
+        connection_id: u64,
+        sound_id: &str,
+    ) -> Option<String> {
+        let inner = self.inner.read().await;
+        let channel_id = inner.user_room.get(sender_user_id)?.clone();
+        let room = inner.rooms.get(&channel_id)?;
+        let sender = room.peers.get(sender_user_id)?;
+        if sender.connection_id != connection_id {
+            debug!(
+                %sender_user_id,
+                stale_connection_id = connection_id,
+                active_connection_id = sender.connection_id,
+                "ignoring soundboard play from superseded connection"
+            );
+            return None;
+        }
+        let event = VoiceRoomEvent {
+            channel_id: channel_id.clone(),
+            event: Some(voice_room_event::Event::SoundboardPlayed(
+                SoundboardPlayed {
+                    sound_id: sound_id.to_string(),
+                    triggered_by_user_id: sender_user_id.to_string(),
+                },
+            )),
+        };
+        for peer in room.peers.values() {
+            send_room_event(&peer.events_tx, &peer.user_id, event.clone());
+        }
+        info!(
+            %sender_user_id,
+            %channel_id,
+            %sound_id,
+            room_size = room.peers.len(),
+            "broadcast soundboard play"
+        );
+        Some(channel_id)
     }
 
     /// Removes everyone from `channel_id`'s voice room (for a deleted channel), ending their

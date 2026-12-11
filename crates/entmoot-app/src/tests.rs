@@ -26,6 +26,7 @@ pub(crate) fn connected_app() -> EntmootApp {
         users: Vec::new(),
         read_states: Vec::new(),
         voice_channels: Vec::new(),
+        soundboard_sounds: Vec::new(),
         saved_servers: Vec::new(),
     }));
     app
@@ -64,6 +65,7 @@ fn connected_to(host: &str) -> Message {
         users: Vec::new(),
         read_states: Vec::new(),
         voice_channels: Vec::new(),
+        soundboard_sounds: Vec::new(),
         saved_servers: ["10.0.0.1", "10.0.0.2"]
             .map(|host| SavedServer {
                 name: host.into(),

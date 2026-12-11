@@ -510,10 +510,21 @@ impl EntmootApp {
             )
         });
 
-        container(row![camera, share].push(change_source).spacing(10))
-            .padding(10)
-            .style(theme::control_bar_style)
-            .into()
+        let soundboard = control(
+            Icon::AudioLines,
+            "Soundboard",
+            conn.soundboard_open,
+            Some(Message::ShowSoundboard(!conn.soundboard_open)),
+        );
+
+        container(
+            row![camera, share, soundboard]
+                .push(change_source)
+                .spacing(10),
+        )
+        .padding(10)
+        .style(theme::control_bar_style)
+        .into()
     }
 
     /// Voice diagnostics line (packet counts, xruns, AEC ERLE, RTT, uplink loss, throughput),

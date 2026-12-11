@@ -22,8 +22,8 @@ use entmoot_proto::media::{AudioPacketHeader, MediaHeaderError};
 use entmoot_proto::wire::{
     AuthErrorCode, ChannelInfo, ChatEvent, ClientAuth, ClientCapabilities, ClientEnvelope,
     ClientHello, Ping, ReadStateInfo, ServerAuthResponse, ServerChallenge, ServerEnvelope,
-    UserInfo, VoiceChannelParticipants, VoiceRoomEvent, client_envelope, server_auth_response,
-    server_envelope,
+    SoundboardSoundInfo, UserInfo, VoiceChannelParticipants, VoiceRoomEvent, client_envelope,
+    server_auth_response, server_envelope,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -65,6 +65,8 @@ pub enum ServerEvent {
     ChannelsUpdated(Vec<ChannelInfo>),
     /// The server's avatar was set or removed.
     ServerAvatarUpdated(Option<String>),
+    /// A soundboard clip was added or deleted; the complete new soundboard list.
+    SoundboardUpdated(Vec<SoundboardSoundInfo>),
 }
 
 /// Errors returned while connecting, authenticating, issuing RPCs, or exchanging media datagrams.
@@ -174,6 +176,7 @@ pub struct ClientSession {
     initial_users: Vec<UserInfo>,
     initial_read_states: Vec<ReadStateInfo>,
     initial_voice_channels: Vec<VoiceChannelParticipants>,
+    initial_soundboard_sounds: Vec<SoundboardSoundInfo>,
 }
 
 impl ClientSession {
@@ -324,6 +327,14 @@ impl ClientSession {
                                         );
                                     }
                                 }
+                                Some(server_envelope::Payload::SoundboardUpdated(list)) => {
+                                    if event_tx
+                                        .try_send(ServerEvent::SoundboardUpdated(list.sounds))
+                                        .is_err()
+                                    {
+                                        warn!("client event queue full; dropped SoundboardUpdated");
+                                    }
+                                }
                                 _ => {}
                             },
                             Err(e) => {
@@ -352,6 +363,7 @@ impl ClientSession {
                     initial_users: ok.users,
                     initial_read_states: ok.read_states,
                     initial_voice_channels: ok.voice_channels,
+                    initial_soundboard_sounds: ok.soundboard_sounds,
                 })
             }
             Some(server_auth_response::Result::Err(err)) => {
@@ -408,6 +420,11 @@ impl ClientSession {
     /// Returns who was in each occupied voice channel at auth time.
     pub fn initial_voice_channels(&self) -> &[VoiceChannelParticipants] {
         &self.initial_voice_channels
+    }
+
+    /// Returns the server's soundboard clips received in the initial auth snapshot.
+    pub fn initial_soundboard_sounds(&self) -> &[SoundboardSoundInfo] {
+        &self.initial_soundboard_sounds
     }
 
     /// Awaits the next asynchronous server-pushed [`ServerEvent`], or `None` on disconnect.

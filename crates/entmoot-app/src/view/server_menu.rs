@@ -76,6 +76,12 @@ impl EntmootApp {
                 false,
                 Some(Message::CreateInvitePressed)
             ),
+            menu_item(
+                Icon::AudioLines,
+                "Soundboard",
+                false,
+                (!reconnecting).then_some(Message::ShowSoundboard(true))
+            ),
         ]
         .spacing(4);
         if conn.can_manage_channels() {

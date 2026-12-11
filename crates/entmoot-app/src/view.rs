@@ -14,6 +14,7 @@ mod server_menu;
 mod settings;
 mod share_dialog;
 mod sidebar;
+mod soundboard;
 mod update;
 mod video;
 mod voice;
@@ -95,6 +96,11 @@ impl EntmootApp {
                 shell,
                 Self::view_admin_dialog(conn, dialog),
                 Message::ShowAdminDialog(false),
+            ),
+            Some(conn) if conn.soundboard_open => modal(
+                shell,
+                self.view_soundboard_modal(conn),
+                Message::ShowSoundboard(false),
             ),
             Some(conn) if let Some(user_id) = &conn.profile => modal(
                 shell,

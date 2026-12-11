@@ -9,6 +9,7 @@ pub mod db;
 pub mod images;
 pub mod presence;
 pub mod session;
+pub mod soundboard;
 mod video_relay;
 mod webp_encode;
 
@@ -31,6 +32,7 @@ use crate::config::ServerConfig;
 use crate::db::Database;
 use crate::presence::OnlineRoster;
 use crate::session::{ServerState, handle_connection};
+use crate::soundboard::SoundboardDirectory;
 
 pub struct RunningServer {
     local_addr: SocketAddr,
@@ -130,6 +132,7 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         fingerprint,
         db: db.clone(),
         channels: ChannelDirectory::new(db.clone()),
+        soundboard: SoundboardDirectory::new(db.clone()),
         blobs,
         roster: OnlineRoster::default(),
         sfu,

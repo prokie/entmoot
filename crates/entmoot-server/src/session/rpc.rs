@@ -5,6 +5,7 @@ mod chat;
 mod media;
 mod members;
 mod moderation;
+mod soundboard;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -132,6 +133,10 @@ impl RpcCtx<'_> {
                 self.request_keyframe(req).await;
                 return None;
             }
+
+            Request::CreateSoundboardSound(req) => self.create_soundboard_sound(req).await,
+            Request::DeleteSoundboardSound(req) => self.delete_soundboard_sound(req).await,
+            Request::PlaySoundboardSound(req) => self.play_soundboard_sound(req).await,
         };
         Some(reply)
     }

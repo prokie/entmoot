@@ -472,6 +472,7 @@ impl EntmootApp {
                 self.view_mic_test_card(),
                 self.view_input_mode_card(),
                 self.view_voice_processing_card(),
+                self.view_soundboard_audio_card(),
             ],
             SettingsPage::Video => vec![
                 self.view_camera_card(),
@@ -802,6 +803,28 @@ impl EntmootApp {
         ));
 
         card("Voice Processing", body)
+    }
+
+    fn view_soundboard_audio_card(&self) -> Element<'_, Message> {
+        card_with_header(
+            header_with(
+                "Soundboard",
+                "Adjust local volume or mute server soundboard clips without muting voice calls.",
+                switch(!self.soundboard_muted, Message::ToggleSoundboardMuted),
+            ),
+            column![slider_row(
+                "Volume",
+                slider(
+                    0.0_f32..=1.0_f32,
+                    self.soundboard_volume,
+                    Message::SoundboardVolumeDragged,
+                )
+                .step(0.05_f32)
+                .style(theme::slider_style)
+                .on_release(Message::SoundboardVolumeReleased),
+                format!("{:.0}%", self.soundboard_volume * 100.0),
+            )],
+        )
     }
 
     /// The camera, next to the quality it streams at.

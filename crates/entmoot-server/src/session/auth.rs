@@ -8,7 +8,8 @@ use entmoot_net::framing::{
 use entmoot_proto::auth::{AUTH_NONCE_LEN, build_auth_signing_payload};
 use entmoot_proto::wire::{
     AuthError, AuthErrorCode, AuthSuccess, ChannelInfo, ClientAuth, ClientCapabilities,
-    ClientHello, ServerAuthResponse, ServerChallenge, VideoCodec, server_auth_response,
+    ClientHello, ServerAuthResponse, ServerChallenge, SoundboardSoundInfo, VideoCodec,
+    server_auth_response,
 };
 use entmoot_proto::{PROTOCOL_VERSION, is_valid_display_name};
 use rand::Rng;
@@ -28,6 +29,8 @@ pub(super) struct Authenticated {
     pub(super) presence: PresenceFeed,
     /// Channel list changes after the channels sent in `AuthSuccess`.
     pub(super) channels_rx: watch::Receiver<Vec<ChannelInfo>>,
+    /// Soundboard list changes after the sounds sent in `AuthSuccess`.
+    pub(super) soundboard_rx: watch::Receiver<Vec<SoundboardSoundInfo>>,
     /// Server avatar changes after the hash sent in `AuthSuccess`.
     pub(super) server_avatar_rx: watch::Receiver<Option<String>>,
 }
@@ -234,6 +237,15 @@ pub(super) async fn authenticate(
     let mut server_avatar_rx = state.server_avatar_tx.subscribe();
     let server_avatar_hash = server_avatar_rx.borrow_and_update().clone();
 
+    let soundboard_rx = state.soundboard.subscribe();
+    let soundboard_sounds = match state.db.list_soundboard_sounds().await {
+        Ok(s) => s.into_iter().map(|row| row.to_wire()).collect(),
+        Err(e) => {
+            warn!(error = %e, "failed to list soundboard sounds for auth response");
+            Vec::new()
+        }
+    };
+
     write_proto(
         send,
         &ServerAuthResponse {
@@ -245,6 +257,7 @@ pub(super) async fn authenticate(
                 read_states,
                 voice_channels,
                 server_avatar_hash,
+                soundboard_sounds,
             })),
         },
     )
@@ -262,6 +275,7 @@ pub(super) async fn authenticate(
             members,
         },
         channels_rx,
+        soundboard_rx,
         server_avatar_rx,
     }))
 }
