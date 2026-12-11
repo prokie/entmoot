@@ -69,6 +69,7 @@ pub struct CaptureThumbnail {
 
 /// Computes aspect-preserving thumbnail dimensions fitting inside `max_w × max_h`, never
 /// upscaling above `src_w × src_h`.
+#[cfg(any(target_os = "windows", test))]
 pub(crate) fn fit_thumbnail_size(
     src_w: u32,
     src_h: u32,
