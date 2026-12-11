@@ -6,7 +6,7 @@ use iced::widget::{Column, Space, button, column, container, row, slider, text};
 use iced::{Alignment, Element, Length};
 
 use super::avatar;
-use crate::{ConnectedServerState, EntmootApp, LocalVideoState, Message, theme};
+use crate::{ConnectedServerState, EntmootApp, LocalVideoState, Message, SettingsPage, theme};
 
 impl EntmootApp {
     pub(super) fn view_voice_stage<'a>(
@@ -120,7 +120,7 @@ impl EntmootApp {
             button(text("Settings").size(12))
                 .padding([4, 10])
                 .style(theme::toggle_button(false, false))
-                .on_press(Message::ToggleAudioSettings),
+                .on_press(Message::ToggleSettings(SettingsPage::All)),
         ]
         .align_y(Alignment::Center);
 

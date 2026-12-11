@@ -8,7 +8,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Length};
 
-use crate::{DeviceOption, EntmootApp, Message, theme};
+use crate::{DeviceOption, EntmootApp, Message, SettingsPage, theme};
 
 impl EntmootApp {
     fn device_options(&self, kind: AudioDeviceKind) -> Vec<DeviceOption> {
@@ -173,52 +173,64 @@ impl EntmootApp {
         })
     }
 
-    pub(super) fn view_audio_settings(&self) -> Element<'_, Message> {
+    /// The settings screen showing `page`.
+    pub(super) fn view_settings(&self, page: SettingsPage) -> Element<'_, Message> {
+        let all = page == SettingsPage::All;
         let input_opts = self.device_options(AudioDeviceKind::Input);
         let output_opts = self.device_options(AudioDeviceKind::Output);
-        let webcam_opts = self.webcam_options();
         let selected_in =
             self.selected_device_option(AudioDeviceKind::Input, self.capture_device_id.as_deref());
         let selected_out = self
             .selected_device_option(AudioDeviceKind::Output, self.playback_device_id.as_deref());
-        let selected_cam = self.selected_webcam_option();
 
-        let devices_card = container(
-            column![
-                row![
-                    text("Audio & Video Devices")
-                        .size(16)
-                        .color(theme::TEXT_PRIMARY),
-                    Space::new().width(Length::Fill),
-                    button(text("Refresh Devices").size(12))
-                        .padding([5, 10])
-                        .style(theme::toggle_button(false, false))
-                        .on_press(Message::RefreshDevicesPressed),
-                ]
-                .align_y(Alignment::Center),
-                text("Input Device (Microphone)")
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-                pick_list(input_opts, Some(selected_in), Message::SelectCaptureDevice)
-                    .width(Length::Fill),
-                text("Output Device (Speakers / Headset)")
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-                pick_list(
-                    output_opts,
-                    Some(selected_out),
-                    Message::SelectPlaybackDevice
-                )
-                .width(Length::Fill),
-                text("Camera (Webcam)").size(12).color(theme::TEXT_MUTED),
-                pick_list(webcam_opts, Some(selected_cam), Message::SelectWebcamDevice)
-                    .width(Length::Fill),
+        let mut devices_col = column![
+            row![
+                text(if all {
+                    "Audio & Video Devices"
+                } else {
+                    "Audio Devices"
+                })
+                .size(16)
+                .color(theme::TEXT_PRIMARY),
+                Space::new().width(Length::Fill),
+                button(text("Refresh Devices").size(12))
+                    .padding([5, 10])
+                    .style(theme::toggle_button(false, false))
+                    .on_press(Message::RefreshDevicesPressed),
             ]
-            .spacing(8),
-        )
-        .padding(18)
-        .width(Length::Fill)
-        .style(theme::card_style);
+            .align_y(Alignment::Center),
+            text("Input Device (Microphone)")
+                .size(12)
+                .color(theme::TEXT_MUTED),
+            pick_list(input_opts, Some(selected_in), Message::SelectCaptureDevice)
+                .width(Length::Fill),
+            text("Output Device (Speakers / Headset)")
+                .size(12)
+                .color(theme::TEXT_MUTED),
+            pick_list(
+                output_opts,
+                Some(selected_out),
+                Message::SelectPlaybackDevice
+            )
+            .width(Length::Fill),
+        ]
+        .spacing(8);
+        if all {
+            devices_col = devices_col
+                .push(text("Camera (Webcam)").size(12).color(theme::TEXT_MUTED))
+                .push(
+                    pick_list(
+                        self.webcam_options(),
+                        Some(self.selected_webcam_option()),
+                        Message::SelectWebcamDevice,
+                    )
+                    .width(Length::Fill),
+                );
+        }
+        let devices_card = container(devices_col)
+            .padding(18)
+            .width(Length::Fill)
+            .style(theme::card_style);
 
         // Input mode + VAD threshold / PTT controls
         let mode_row = row![
@@ -556,7 +568,54 @@ impl EntmootApp {
         .width(Length::Fill)
         .style(theme::card_style);
 
-        let streaming_card = container(
+        let mut col = column![
+            row![
+                text(if all { "Settings" } else { "Audio Settings" })
+                    .size(22)
+                    .color(theme::TEXT_PRIMARY),
+                Space::new().width(Length::Fill),
+                button(text("Done").size(13))
+                    .padding([6, 14])
+                    .style(theme::toggle_button(false, false))
+                    .on_press(Message::ToggleSettings(page)),
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(14)
+        .max_width(760);
+        if all {
+            col = col.push(self.view_profile_card());
+        }
+        col = col
+            .push(devices_card)
+            .push(gating_card)
+            .push(dsp_card)
+            .push(mic_test_card)
+            .push(sounds_card);
+        if all {
+            col = col
+                .push(self.view_streaming_card())
+                .push(self.view_update_settings());
+        }
+        col.into()
+    }
+
+    fn view_profile_card(&self) -> Element<'_, Message> {
+        container(
+            column![
+                text("Profile").size(16).color(theme::TEXT_PRIMARY),
+                self.view_avatar_picker(),
+            ]
+            .spacing(10),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(theme::card_style)
+        .into()
+    }
+
+    fn view_streaming_card(&self) -> Element<'_, Message> {
+        container(
             column![
                 text("Streaming").size(16).color(theme::TEXT_PRIMARY),
                 self.view_stream_quality(VideoStreamKind::VideoStreamScreen),
@@ -587,40 +646,7 @@ impl EntmootApp {
         )
         .padding(18)
         .width(Length::Fill)
-        .style(theme::card_style);
-
-        let profile_card = container(
-            column![
-                text("Profile").size(16).color(theme::TEXT_PRIMARY),
-                self.view_avatar_picker(),
-            ]
-            .spacing(10),
-        )
-        .padding(18)
-        .width(Length::Fill)
-        .style(theme::card_style);
-
-        column![
-            row![
-                text("Settings").size(22).color(theme::TEXT_PRIMARY),
-                Space::new().width(Length::Fill),
-                button(text("Done").size(13))
-                    .padding([6, 14])
-                    .style(theme::toggle_button(false, false))
-                    .on_press(Message::ToggleAudioSettings),
-            ]
-            .align_y(Alignment::Center),
-            profile_card,
-            devices_card,
-            gating_card,
-            dsp_card,
-            mic_test_card,
-            sounds_card,
-            streaming_card,
-            self.view_update_settings(),
-        ]
-        .spacing(14)
-        .max_width(760)
+        .style(theme::card_style)
         .into()
     }
 }

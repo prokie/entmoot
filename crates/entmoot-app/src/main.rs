@@ -133,7 +133,8 @@ enum Message {
     KeyboardEvent(keyboard::Event),
     WindowClosed(window::Id),
     ShowJoinView,
-    ToggleAudioSettings,
+    /// Opens the settings at a page, or closes them if that page is open.
+    ToggleSettings(SettingsPage),
     DisplayNameChanged(String),
     InviteUriChanged(String),
     ConnectSubmitted,
@@ -141,6 +142,8 @@ enum Message {
     DisconnectPressed,
     /// Tries to reconnect to the viewed server now, rather than after the current delay.
     RetryReconnect,
+    /// Opens (`true`) or closes the viewed server's menu (invite, disconnect, leave).
+    ShowServerMenu(bool),
     /// Opens (`true`) or closes the dialog confirming that we leave the viewed server.
     ShowLeaveServer(bool),
     /// Leaves the viewed server, as confirmed in its dialog.
@@ -321,6 +324,15 @@ enum LocalVideoState {
     },
 }
 
+/// Which settings the settings page shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsPage {
+    /// Every setting.
+    All,
+    /// Audio devices, input mode, voice processing, the mic test and notification sounds.
+    Audio,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveStage {
     TextChat,
@@ -362,6 +374,8 @@ struct ConnectedServerState {
     share_dialog: Option<ShareDialog>,
     /// Whether the dialog confirming that we leave this server is open.
     confirm_leave: bool,
+    /// Whether the server menu under the sidebar's server name is open.
+    server_menu_open: bool,
     /// Files uploading for each channel's next message.
     uploads: PendingUploads,
     /// Decoded thumbnails of the selected channel, the full image in the viewer, and members'
@@ -492,6 +506,7 @@ impl ConnectedServerState {
         self.channel_dialog = None;
         self.share_dialog = None;
         self.confirm_leave = false;
+        self.server_menu_open = false;
     }
 
     /// Drops what only the viewed server keeps, as this one goes to the background: the core
@@ -505,6 +520,7 @@ impl ConnectedServerState {
         self.channel_dialog = None;
         self.share_dialog = None;
         self.confirm_leave = false;
+        self.server_menu_open = false;
         self.files_hovering = false;
     }
 }
@@ -539,7 +555,8 @@ struct EntmootApp {
     /// was when we left it.
     background: Option<ConnectedServerState>,
     show_join_panel: bool,
-    show_audio_settings: bool,
+    /// The settings page shown in place of the main stage, if any.
+    settings_page: Option<SettingsPage>,
     self_muted: bool,
     self_deafened: bool,
     bitrate_kbps: u32,
@@ -623,7 +640,7 @@ impl EntmootApp {
                 connected: None,
                 background: None,
                 show_join_panel: true,
-                show_audio_settings: false,
+                settings_page: None,
                 self_muted: false,
                 self_deafened: false,
                 bitrate_kbps: 192,
@@ -718,7 +735,10 @@ impl EntmootApp {
         ];
         // Push-to-Talk and Esc (to leave a fullscreen stream or close a dialog) need key events.
         let dialog_open = self.connected.as_ref().is_some_and(|c| {
-            c.channel_dialog.is_some() || c.share_dialog.is_some() || c.confirm_leave
+            c.channel_dialog.is_some()
+                || c.share_dialog.is_some()
+                || c.confirm_leave
+                || c.server_menu_open
         });
         if self.input_mode == SavedInputMode::PushToTalk || self.fullscreen.is_some() || dialog_open
         {
@@ -783,7 +803,7 @@ impl EntmootApp {
     }
 
     fn visible_text_channel_id(&self) -> Option<String> {
-        if self.show_join_panel || self.show_audio_settings {
+        if self.show_join_panel || self.settings_page.is_some() {
             return None;
         }
         let conn = self.connected.as_ref()?;
@@ -958,6 +978,7 @@ impl EntmootApp {
                         conn.channel_dialog.take().is_some()
                             || closed_share
                             || std::mem::take(&mut conn.confirm_leave)
+                            || std::mem::take(&mut conn.server_menu_open)
                     }))
                 {
                     return Task::none();
@@ -983,15 +1004,18 @@ impl EntmootApp {
             }
             Message::ShowJoinView => {
                 self.show_join_panel = true;
-                self.show_audio_settings = false;
+                self.settings_page = None;
             }
-            Message::ToggleAudioSettings => {
-                self.show_audio_settings = !self.show_audio_settings;
-                if self.show_audio_settings {
-                    self.send_cmd(ClientCommand::RefreshDevices);
-                    self.send_cmd(ClientCommand::RefreshVideoSources);
-                } else {
+            Message::ToggleSettings(page) => {
+                if self.settings_page == Some(page) {
+                    self.settings_page = None;
                     self.mark_visible_channel_read();
+                } else {
+                    self.settings_page = Some(page);
+                    self.send_cmd(ClientCommand::RefreshDevices);
+                    if page == SettingsPage::All {
+                        self.send_cmd(ClientCommand::RefreshVideoSources);
+                    }
                 }
             }
             Message::DisplayNameChanged(v) => {
@@ -1034,7 +1058,7 @@ impl EntmootApp {
             Message::ConnectSavedServer(idx) => {
                 self.error_banner = None;
                 self.status_toast = None;
-                self.show_audio_settings = false;
+                self.settings_page = None;
                 let Some(srv) = self.saved_servers.get(idx) else {
                     return Task::none();
                 };
@@ -1053,6 +1077,9 @@ impl EntmootApp {
                 }
             }
             Message::DisconnectPressed => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.server_menu_open = false;
+                }
                 self.send_cmd(ClientCommand::Disconnect);
             }
             Message::RetryReconnect => {
@@ -1072,8 +1099,14 @@ impl EntmootApp {
                     });
                 }
             }
+            Message::ShowServerMenu(open) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.server_menu_open = open;
+                }
+            }
             Message::ShowLeaveServer(open) => {
                 if let Some(conn) = self.connected.as_mut() {
+                    conn.server_menu_open = false;
                     conn.confirm_leave = open;
                 }
             }
@@ -1105,7 +1138,7 @@ impl EntmootApp {
             }
             Message::SelectTextChannel(id) => {
                 self.show_join_panel = false;
-                self.show_audio_settings = false;
+                self.settings_page = None;
                 let mut should_load = false;
                 let mut mark_read = None;
                 let mut should_snap = false;
@@ -1163,7 +1196,7 @@ impl EntmootApp {
                 {
                     conn.active_stage = ActiveStage::VoiceStage;
                     self.show_join_panel = false;
-                    self.show_audio_settings = false;
+                    self.settings_page = None;
                 }
             }
             Message::ToggleMembersDrawer => {
@@ -1440,7 +1473,7 @@ impl EntmootApp {
             Message::JoinVoiceChannel(channel_id) => {
                 self.error_banner = None;
                 self.show_join_panel = false;
-                self.show_audio_settings = false;
+                self.settings_page = None;
                 let already_in_channel = self
                     .connected
                     .as_ref()
@@ -1812,6 +1845,9 @@ impl EntmootApp {
                 }
             }
             Message::CreateInvitePressed => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.server_menu_open = false;
+                }
                 self.send_cmd(ClientCommand::CreateInvite {
                     role: Role::Member,
                     max_uses: 5,
@@ -1958,7 +1994,7 @@ impl EntmootApp {
             } => {
                 self.connecting_target = None;
                 self.show_join_panel = false;
-                self.show_audio_settings = false;
+                self.settings_page = None;
                 self.saved_servers = saved_servers;
                 let same_server = |c: &ConnectedServerState| c.host == host && c.port == port;
                 // Back to the server of our call as we left it, or to the viewed server after
@@ -2055,6 +2091,7 @@ impl EntmootApp {
                     channel_dialog: None,
                     share_dialog: None,
                     confirm_leave: false,
+                    server_menu_open: false,
                     uploads: PendingUploads::default(),
                     images: ImageCache::default(),
                     saves: HashMap::new(),
@@ -3070,6 +3107,43 @@ mod tests {
             ["general"],
             "chat missed while away is reloaded"
         );
+    }
+
+    #[test]
+    fn the_server_menu_closes_on_escape_and_when_an_item_is_chosen() {
+        let mut app = connected_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let menu_open = |app: &EntmootApp| app.connected.as_ref().unwrap().server_menu_open;
+
+        let _ = app.update(Message::ShowServerMenu(true));
+        let _ = app.view(app.main_window);
+        assert!(menu_open(&app));
+        let escape = Key::Named(keyboard::key::Named::Escape);
+        let _ = app.update(Message::KeyboardEvent(keyboard::Event::KeyPressed {
+            key: escape.clone(),
+            modified_key: escape,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }));
+        assert!(!menu_open(&app));
+
+        let _ = app.update(Message::ShowServerMenu(true));
+        let _ = app.update(Message::CreateInvitePressed);
+        assert!(!menu_open(&app));
+        assert!(matches!(
+            sent_commands(&mut rx).as_slice(),
+            [ClientCommand::CreateInvite { .. }]
+        ));
+
+        // Leave Server swaps the menu for its confirmation dialog.
+        let _ = app.update(Message::ShowServerMenu(true));
+        let _ = app.update(Message::ShowLeaveServer(true));
+        assert!(!menu_open(&app));
+        assert!(app.connected.as_ref().unwrap().confirm_leave);
     }
 
     #[test]

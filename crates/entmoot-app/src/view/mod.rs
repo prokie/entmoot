@@ -4,6 +4,7 @@
 mod avatar;
 mod channel_dialog;
 mod chat;
+mod icons;
 mod image_viewer;
 mod settings;
 mod share_dialog;
@@ -14,15 +15,28 @@ mod voice;
 use entmoot_client_core::SavedServer;
 use entmoot_proto::wire::{ChannelKind, VoiceParticipant};
 use iced::widget::button::Button;
+use iced::widget::text::Wrapping;
 use iced::widget::{
-    Column, Row, Space, button, center, column, container, image, mouse_area, opaque, progress_bar,
-    row, scrollable, stack, text, text_input,
+    Column, Row, Space, button, center, column, container, hover, image, mouse_area, opaque,
+    progress_bar, row, scrollable, stack, text, text_input, tooltip,
 };
-use iced::{Alignment, Element, Length, window};
+use iced::{Alignment, Element, Length, Padding, window};
 
 use crate::channel_dialog::ChannelDialogMsg;
 use crate::share_dialog::ShareDialogMsg;
-use crate::{ActiveStage, ConnectedServerState, EntmootApp, Message, theme};
+use crate::{ActiveStage, ConnectedServerState, EntmootApp, Message, SettingsPage, theme};
+use icons::Icon;
+
+/// Width of the server rail at the window's left edge.
+const RAIL_WIDTH: f32 = 64.0;
+/// Width of the channel sidebar next to the rail.
+const SIDEBAR_WIDTH: f32 = 260.0;
+/// Padding around the sidebar's channel list and server header.
+const SIDEBAR_PADDING: f32 = 14.0;
+/// Height of the server name button at the top of the sidebar, which opens the server menu.
+const SERVER_HEADER_HEIGHT: f32 = 40.0;
+/// Width and height of the settings button shown over a hovered channel row.
+const CHANNEL_ACTION_SIZE: f32 = 24.0;
 
 /// Shows `dialog` centered over `base`, which is dimmed and sends `on_close` when clicked.
 fn modal<'a>(
@@ -37,6 +51,54 @@ fn modal<'a>(
     )
     .on_press(on_close);
     stack![base, opaque(backdrop)].into()
+}
+
+/// Shows `menu` over `base`, `offset` from the window's top left; a click anywhere else sends
+/// `on_close`.
+fn dropdown<'a>(
+    base: Element<'a, Message>,
+    menu: Element<'a, Message>,
+    offset: Padding,
+    on_close: Message,
+) -> Element<'a, Message> {
+    let backdrop = mouse_area(
+        container(opaque(menu))
+            .padding(offset)
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(on_close);
+    stack![base, opaque(backdrop)].into()
+}
+
+/// A borderless icon button with `tip` shown above it on hover. `danger` draws the icon red
+/// (muted, deafened); `active` highlights the button while what it opens is shown.
+fn dock_button<'a>(
+    icon: Icon,
+    tip: &'a str,
+    danger: bool,
+    active: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let color = if danger {
+        theme::DANGER_RED
+    } else if active {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::ICON
+    };
+    tooltip(
+        button(icons::icon(icon, 16.0, color))
+            .padding(6)
+            .style(theme::icon_button(active))
+            .on_press(on_press),
+        container(text(tip).size(12))
+            .padding([4, 8])
+            .style(theme::tooltip_style),
+        tooltip::Position::Top,
+    )
+    .gap(6)
+    .into()
 }
 
 impl EntmootApp {
@@ -83,8 +145,96 @@ impl EntmootApp {
                 self.view_image_viewer(conn, attachment),
                 Message::CloseImageViewer,
             ),
+            Some(conn) if conn.server_menu_open => dropdown(
+                shell,
+                Self::view_server_menu(conn),
+                Padding {
+                    top: SIDEBAR_PADDING + SERVER_HEADER_HEIGHT + 4.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: RAIL_WIDTH + SIDEBAR_PADDING,
+                },
+                Message::ShowServerMenu(false),
+            ),
             _ => shell,
         }
+    }
+
+    /// The menu under the sidebar's server name: the server's address and connection state,
+    /// then invite, disconnect and leave.
+    fn view_server_menu(conn: &ConnectedServerState) -> Element<'_, Message> {
+        let reconnecting = conn.reconnect_attempt.is_some();
+        let item = |icon: Icon, label: &'static str, danger: bool, on_press: Option<Message>| {
+            let color = match (&on_press, danger) {
+                (None, _) => theme::TEXT_MUTED,
+                (Some(_), true) => theme::DANGER_RED,
+                (Some(_), false) => theme::ICON,
+            };
+            button(
+                row![icons::icon(icon, 16.0, color), text(label).size(13)]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([7, 10])
+            .style(theme::menu_item_button(danger))
+            .on_press_maybe(on_press)
+        };
+        let divider = || {
+            container(Space::new())
+                .width(Length::Fill)
+                .height(1)
+                .style(theme::menu_divider_style)
+        };
+        let status = if reconnecting {
+            text("Reconnecting…").color(theme::WARN_AMBER)
+        } else {
+            text("Connected").color(theme::SPEAKING_GREEN)
+        };
+        let details = row![
+            icons::icon(Icon::Server, 16.0, theme::TEXT_MUTED),
+            column![
+                text(format!("{}:{}", conn.host, conn.port))
+                    .size(12)
+                    .color(theme::TEXT_PRIMARY),
+                status.size(11),
+            ]
+            .spacing(1),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .padding([6, 10]);
+
+        container(
+            column![
+                details,
+                divider(),
+                item(
+                    Icon::UserPlus,
+                    "Invite People",
+                    false,
+                    Some(Message::CreateInvitePressed)
+                ),
+                item(
+                    Icon::Unplug,
+                    "Disconnect",
+                    false,
+                    Some(Message::DisconnectPressed)
+                ),
+                divider(),
+                item(
+                    Icon::LogOut,
+                    "Leave Server",
+                    true,
+                    (!reconnecting).then_some(Message::ShowLeaveServer(true)),
+                ),
+            ]
+            .spacing(4),
+        )
+        .padding(6)
+        .width(SIDEBAR_WIDTH - 2.0 * SIDEBAR_PADDING)
+        .style(theme::menu_style)
+        .into()
     }
 
     /// Asks to confirm that we leave `conn`'s server, or says why we may not.
@@ -191,26 +341,43 @@ impl EntmootApp {
         header.into()
     }
 
-    /// `channel_button`, followed by a settings button for those who may manage channels.
+    /// `channel_button`, with a settings button over its right end while hovered for those who
+    /// may manage channels. `selected` says whether the row is highlighted as the current one.
     fn channel_row<'a>(
         channel_button: Button<'a, Message>,
         channel_id: &str,
+        selected: bool,
         can_manage: bool,
     ) -> Element<'a, Message> {
         let channel_button = channel_button.width(Length::Fill);
         if !can_manage {
             return channel_button.into();
         }
-        row![
+        let settings = button(
+            container(
+                icons::icon(Icon::Settings, 14.0, theme::ICON).style(|_, status| {
+                    iced::widget::svg::Style {
+                        color: Some(match status {
+                            iced::widget::svg::Status::Hovered => theme::TEXT_PRIMARY,
+                            iced::widget::svg::Status::Idle => theme::ICON,
+                        }),
+                    }
+                }),
+            )
+            .center(Length::Fill),
+        )
+        .width(CHANNEL_ACTION_SIZE)
+        .height(CHANNEL_ACTION_SIZE)
+        .padding(0)
+        .style(theme::channel_row_action_button(selected))
+        .on_press(Message::OpenChannelSettings(channel_id.to_string()));
+        hover(
             channel_button,
-            button(text("⚙").size(13))
-                .padding([4, 6])
-                .style(theme::subtle_action_button)
-                .on_press(Message::OpenChannelSettings(channel_id.to_string())),
-        ]
-        .spacing(2)
-        .align_y(Alignment::Center)
-        .into()
+            row![Space::new().width(Length::Fill), settings]
+                .height(Length::Fill)
+                .padding([0, 4])
+                .align_y(Alignment::Center),
+        )
     }
 
     fn view_server_rail(&self) -> Element<'_, Message> {
@@ -224,7 +391,7 @@ impl EntmootApp {
                 c.host == srv.host
                     && c.port == srv.port
                     && !self.show_join_panel
-                    && !self.show_audio_settings
+                    && self.settings_page.is_none()
             });
             let monogram: String = srv
                 .name
@@ -265,57 +432,50 @@ impl EntmootApp {
             .width(44)
             .height(44)
             .style(theme::server_pill_button(
-                self.show_join_panel && !self.show_audio_settings,
+                self.show_join_panel && self.settings_page.is_none(),
             ))
             .on_press(Message::ShowJoinView),
         );
 
         container(scrollable(items))
-            .width(64)
+            .width(RAIL_WIDTH)
             .height(Length::Fill)
             .style(theme::rail_style)
             .into()
     }
 
     fn view_sidebar(&self) -> Element<'_, Message> {
-        let mut body = Column::new().spacing(12).padding(14).height(Length::Fill);
+        let mut body = Column::new()
+            .spacing(12)
+            .padding(SIDEBAR_PADDING)
+            .height(Length::Fill);
 
         if let Some(conn) = &self.connected {
-            let mut leave = button(text("Leave Server").size(11))
-                .padding([2, 6])
-                .style(theme::subtle_action_button);
-            if conn.reconnect_attempt.is_none() {
-                leave = leave.on_press(Message::ShowLeaveServer(true));
-            }
-            let mut header_col = column![
-                text(&conn.server_name).size(19).color(theme::TEXT_PRIMARY),
-                row![
-                    text(format!("{}:{}", conn.host, conn.port))
-                        .size(11)
-                        .color(theme::TEXT_MUTED),
-                    Space::new().width(Length::Fill),
-                    leave,
-                ]
-                .align_y(Alignment::Center),
-            ]
-            .spacing(2);
-
-            let action_row = Row::new()
-                .spacing(6)
-                .push(
-                    button(text("Invite").size(12))
-                        .padding([4, 8])
-                        .style(theme::toggle_button(false, false))
-                        .on_press(Message::CreateInvitePressed),
+            // The server menu (see `view_server_menu`) opens just below this button.
+            let menu_open = conn.server_menu_open;
+            body = body.push(
+                button(
+                    row![
+                        container(
+                            text(&conn.server_name)
+                                .size(16)
+                                .color(theme::TEXT_PRIMARY)
+                                .wrapping(Wrapping::None),
+                        )
+                        .width(Length::Fill)
+                        .clip(true),
+                        icons::icon(Icon::ChevronDown, 16.0, theme::ICON),
+                    ]
+                    .spacing(6)
+                    .height(Length::Fill)
+                    .align_y(Alignment::Center),
                 )
-                .push(
-                    button(text("Disconnect").size(12))
-                        .padding([4, 8])
-                        .style(theme::toggle_button(true, false))
-                        .on_press(Message::DisconnectPressed),
-                );
-            header_col = header_col.push(Space::new().height(4)).push(action_row);
-            body = body.push(header_col);
+                .width(Length::Fill)
+                .height(SERVER_HEADER_HEIGHT)
+                .padding([0, 10])
+                .style(theme::channel_button(menu_open))
+                .on_press(Message::ShowServerMenu(!menu_open)),
+            );
 
             let can_manage = conn.can_manage_channels();
 
@@ -351,6 +511,7 @@ impl EntmootApp {
                     .style(theme::channel_button(in_this_voice))
                     .on_press(Message::JoinVoiceChannel(ch.id.clone())),
                     &ch.id,
+                    in_this_voice,
                     can_manage,
                 ));
 
@@ -412,7 +573,7 @@ impl EntmootApp {
             {
                 let selected = conn.selected_text_channel.as_deref() == Some(ch.id.as_str())
                     && conn.active_stage == ActiveStage::TextChat
-                    && !self.show_audio_settings
+                    && self.settings_page.is_none()
                     && !self.show_join_panel;
                 let unread = conn.chat.unread_count(&ch.id);
                 let mut ch_row = row![
@@ -439,6 +600,7 @@ impl EntmootApp {
                         .style(theme::channel_button(selected))
                         .on_press(Message::SelectTextChannel(ch.id.clone())),
                     &ch.id,
+                    selected,
                     can_manage,
                 ));
             }
@@ -462,7 +624,7 @@ impl EntmootApp {
         let voice_bar = self.view_bottom_voice_bar();
 
         container(column![body, voice_bar].height(Length::Fill))
-            .width(260)
+            .width(SIDEBAR_WIDTH)
             .height(Length::Fill)
             .style(theme::sidebar_style)
             .into()
@@ -533,31 +695,61 @@ impl EntmootApp {
             .unwrap_or(self.display_name_input.as_str());
         let name_label = if name.is_empty() { "Ent" } else { name };
 
+        let (mic_icon, mic_tip) = if self.self_muted {
+            (Icon::MicOff, "Unmute")
+        } else {
+            (Icon::Mic, "Mute")
+        };
+        let (speaker_icon, speaker_tip) = if self.self_deafened {
+            (Icon::HeadphoneOff, "Undeafen")
+        } else {
+            (Icon::Headphones, "Deafen")
+        };
         col = col.push(
             row![
                 self.own_avatar_view(name_label, 30.0),
-                column![
-                    text(name_label).size(13).color(theme::TEXT_PRIMARY),
-                    text(format!("key {}", self.public_key_short))
-                        .size(10)
-                        .color(theme::TEXT_MUTED),
+                container(
+                    text(name_label)
+                        .size(13)
+                        .color(theme::TEXT_PRIMARY)
+                        .wrapping(Wrapping::None),
+                )
+                .width(Length::Fill)
+                .padding([0, 4])
+                .clip(true),
+                row![
+                    dock_button(
+                        mic_icon,
+                        mic_tip,
+                        self.self_muted,
+                        false,
+                        Message::ToggleSelfMute
+                    ),
+                    dock_button(
+                        speaker_icon,
+                        speaker_tip,
+                        self.self_deafened,
+                        false,
+                        Message::ToggleSelfDeafen,
+                    ),
+                    dock_button(
+                        Icon::AudioLines,
+                        "Audio Settings",
+                        false,
+                        self.settings_page == Some(SettingsPage::Audio),
+                        Message::ToggleSettings(SettingsPage::Audio),
+                    ),
+                    dock_button(
+                        Icon::Settings,
+                        "Settings",
+                        false,
+                        self.settings_page == Some(SettingsPage::All),
+                        Message::ToggleSettings(SettingsPage::All),
+                    ),
                 ]
-                .spacing(1),
-                Space::new().width(Length::Fill),
-                button(text(if self.self_muted { "Muted" } else { "Mic" }).size(11))
-                    .padding([5, 7])
-                    .style(theme::toggle_button(self.self_muted, false))
-                    .on_press(Message::ToggleSelfMute),
-                button(text(if self.self_deafened { "Deaf" } else { "Spk" }).size(11))
-                    .padding([5, 7])
-                    .style(theme::toggle_button(self.self_deafened, false))
-                    .on_press(Message::ToggleSelfDeafen),
-                button(text("Audio").size(11))
-                    .padding([5, 7])
-                    .style(theme::toggle_button(false, self.show_audio_settings))
-                    .on_press(Message::ToggleAudioSettings),
+                .spacing(2),
             ]
-            .spacing(5)
+            .spacing(4)
             .align_y(Alignment::Center),
         );
 
@@ -638,7 +830,7 @@ impl EntmootApp {
 
         if let Some(conn) = &self.connected
             && let Some(inv_uri) = &conn.latest_invite
-            && !self.show_audio_settings
+            && self.settings_page.is_none()
         {
             has_banners = true;
             banners = banners.push(
@@ -666,7 +858,7 @@ impl EntmootApp {
             );
         }
 
-        let is_text_chat = !self.show_audio_settings
+        let is_text_chat = self.settings_page.is_none()
             && !self.show_join_panel
             && self
                 .connected
@@ -691,8 +883,8 @@ impl EntmootApp {
             content = content.push(banners);
         }
 
-        if self.show_audio_settings {
-            content = content.push(self.view_audio_settings());
+        if let Some(page) = self.settings_page {
+            content = content.push(self.view_settings(page));
         } else if self.show_join_panel || self.connected.is_none() {
             content = content.push(self.view_join_panel());
         } else if let Some(conn) = &self.connected {

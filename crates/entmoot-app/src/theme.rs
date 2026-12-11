@@ -1,7 +1,7 @@
 //! Dark-slate visual palette and widget styling helpers for the Entmoot desktop client.
 
 use iced::widget::{button, container};
-use iced::{Background, Border, Color, Theme};
+use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
 pub const BG_RAIL: Color = Color::from_rgb(0.08, 0.09, 0.11);
 pub const BG_SIDEBAR: Color = Color::from_rgb(0.11, 0.12, 0.15);
@@ -17,6 +17,13 @@ pub const WARN_AMBER: Color = Color::from_rgb(0.95, 0.72, 0.25);
 
 pub const TEXT_PRIMARY: Color = Color::from_rgb(0.93, 0.95, 0.98);
 pub const TEXT_MUTED: Color = Color::from_rgb(0.60, 0.64, 0.72);
+/// Idle icons: between [`TEXT_MUTED`] and [`TEXT_PRIMARY`], so thin strokes stay legible.
+pub const ICON: Color = Color::from_rgb(0.74, 0.77, 0.84);
+
+/// Background of a hovered channel row.
+const CHANNEL_HOVER: Color = Color::from_rgb(0.16, 0.18, 0.23);
+/// Background of the selected channel row.
+const CHANNEL_ACTIVE: Color = Color::from_rgb(0.22, 0.26, 0.34);
 
 pub fn rail_style(_theme: &Theme) -> container::Style {
     container::Style {
@@ -137,10 +144,10 @@ pub fn server_pill_button(active: bool) -> impl Fn(&Theme, button::Status) -> bu
 pub fn channel_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
         let bg = if active {
-            Color::from_rgb(0.22, 0.26, 0.34)
+            CHANNEL_ACTIVE
         } else {
             match status {
-                button::Status::Hovered => Color::from_rgb(0.16, 0.18, 0.23),
+                button::Status::Hovered | button::Status::Pressed => CHANNEL_HOVER,
                 _ => Color::TRANSPARENT,
             }
         };
@@ -270,6 +277,118 @@ pub fn subtle_action_button(_theme: &Theme, status: button::Status) -> button::S
             ..Border::default()
         },
         ..button::Style::default()
+    }
+}
+
+/// Borderless square button around an icon; `active` while what it opens is shown.
+pub fn icon_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let bg = match status {
+            _ if active => CHANNEL_ACTIVE,
+            button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.20, 0.22, 0.28),
+            _ => Color::TRANSPARENT,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// An icon button shown over the right end of a hovered channel row: its background matches
+/// the row's (selected or hovered) so it covers what the row shows there, such as an unread
+/// count.
+pub fn channel_row_action_button(
+    row_selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let bg = match status {
+            button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.28, 0.31, 0.39),
+            _ if row_selected => CHANNEL_ACTIVE,
+            _ => CHANNEL_HOVER,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                radius: 4.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// A tooltip's label bubble.
+pub fn tooltip_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_RAIL)),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// A dropdown menu floating over the window.
+pub fn menu_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_RAIL)),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+            offset: Vector::new(0.0, 6.0),
+            blur_radius: 18.0,
+        },
+        ..container::Style::default()
+    }
+}
+
+/// An item of a dropdown menu; `danger` ones (such as leaving a server) are red.
+pub fn menu_item_button(danger: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let (bg, text_color) = match status {
+            button::Status::Disabled => (Color::TRANSPARENT, TEXT_MUTED),
+            button::Status::Hovered | button::Status::Pressed if danger => (
+                Color {
+                    a: 0.16,
+                    ..DANGER_RED
+                },
+                DANGER_RED,
+            ),
+            button::Status::Hovered | button::Status::Pressed => {
+                (Color::from_rgb(0.20, 0.23, 0.30), TEXT_PRIMARY)
+            }
+            _ if danger => (Color::TRANSPARENT, DANGER_RED),
+            _ => (Color::TRANSPARENT, TEXT_PRIMARY),
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color,
+            border: Border {
+                radius: 5.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// A thin line between groups of a dropdown menu's items.
+pub fn menu_divider_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BORDER_SUBTLE)),
+        ..container::Style::default()
     }
 }
 
