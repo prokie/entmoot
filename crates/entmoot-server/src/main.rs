@@ -2,7 +2,6 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use entmoot_net::tls::load_or_generate_self_signed;
 use entmoot_proto::invite::InviteUri;
 use entmoot_proto::wire::Role;
 use entmoot_server::config::ServerConfig;
@@ -103,11 +102,7 @@ async fn main() -> anyhow::Result<()> {
                     expires_hours,
                 },
         } => {
-            let tls = load_or_generate_self_signed(
-                &config.cert_path(),
-                &config.key_path(),
-                &config.extra_tls_sans,
-            )?;
+            let tls = config.load_tls()?;
             let db = Database::open(&config.db_path()).await?;
             let invite = db
                 .create_invite(role.into(), None, max_uses, expires_hours * 3600)
@@ -121,11 +116,7 @@ async fn main() -> anyhow::Result<()> {
             println!("{uri}");
         }
         Commands::Fingerprint => {
-            let tls = load_or_generate_self_signed(
-                &config.cert_path(),
-                &config.key_path(),
-                &config.extra_tls_sans,
-            )?;
+            let tls = config.load_tls()?;
             println!("base64url: {}", tls.fingerprint.to_base64_url());
             println!("sha256:    {}", tls.fingerprint.to_colon_hex());
         }

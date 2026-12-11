@@ -15,7 +15,8 @@ public_host = "CHANGE-ME.example.com"
 # changes the server's fingerprint, and everyone has to be invited again.
 data_dir = "/var/lib/entmoot"
 
-# Optional: use your own certificate and key instead of the generated self-signed pair.
+# Optional: use your own certificate and key instead of the generated self-signed pair. Once either
+# is set, both files are only read, never generated: the server won't start if one is missing.
 # tls_cert_path = "/etc/entmoot/cert.pem"
 # tls_key_path = "/etc/entmoot/key.pem"
 

@@ -16,7 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
-use entmoot_net::tls::load_or_generate_self_signed;
 use entmoot_net::transport::bind_server_endpoint;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_sfu::SfuRegistry;
@@ -83,11 +82,7 @@ impl RunningServer {
 pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
     let blobs = BlobStore::open(&config.blobs_dir(), config.blob_limits())?;
 
-    let mut sans = config.extra_tls_sans.clone();
-    if !sans.contains(&config.public_host) {
-        sans.push(config.public_host.clone());
-    }
-    let tls = load_or_generate_self_signed(&config.cert_path(), &config.key_path(), &sans)?;
+    let tls = config.load_tls()?;
     let fingerprint = tls.fingerprint;
 
     let db = Database::open(&config.db_path()).await?;

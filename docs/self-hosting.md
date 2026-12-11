@@ -95,7 +95,7 @@ Everything is in the data directory:
 
 To back up, stop the server, copy the directory, and start it again. Restore `entmoot.db` and `blobs/` together: files that the restored database doesn't use are deleted.
 
-Keep `tls/` safe. If it's lost, the server gets a new fingerprint, and everyone needs a new invite link to reconnect.
+Keep `tls/` safe. If it's lost, the server gets a new fingerprint, and everyone needs a new invite link to reconnect. If only one of `cert.pem` and `key.pem` is there, the server refuses to start instead of making a new pair: restore the missing file, or delete both to start over with a new fingerprint.
 
 ## When something goes wrong
 

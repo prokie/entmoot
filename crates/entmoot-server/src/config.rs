@@ -2,6 +2,8 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use entmoot_net::NetError;
+use entmoot_net::tls::{ServerTlsMaterial, load_or_generate_self_signed, load_pem_tls};
 use entmoot_proto::DEFAULT_PORT;
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +76,23 @@ impl ServerConfig {
             .unwrap_or_else(|| self.data_dir.join("tls").join("key.pem"))
     }
 
+    /// Loads the server's TLS certificate and key.
+    ///
+    /// When `tls_cert_path` or `tls_key_path` is set, both files are only loaded: a missing or
+    /// broken file is an error, never replaced by a generated one. Otherwise the self-signed pair
+    /// in `data_dir/tls/` is loaded, or generated on first start with `public_host` and
+    /// `extra_tls_sans` as its names.
+    pub fn load_tls(&self) -> Result<ServerTlsMaterial, NetError> {
+        if self.tls_cert_path.is_some() || self.tls_key_path.is_some() {
+            return load_pem_tls(&self.cert_path(), &self.key_path());
+        }
+        let mut sans = self.extra_tls_sans.clone();
+        if !sans.contains(&self.public_host) {
+            sans.push(self.public_host.clone());
+        }
+        load_or_generate_self_signed(&self.cert_path(), &self.key_path(), &sans)
+    }
+
     pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
         if path.exists() {
             let raw = fs::read_to_string(path)?;
@@ -90,5 +109,48 @@ impl ServerConfig {
         let rendered = toml::to_string_pretty(&cfg)?;
         fs::write(path, rendered)?;
         Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn generates_self_signed_pair_in_data_dir() {
+        let dir = tempdir().unwrap();
+        let config = ServerConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..ServerConfig::default()
+        };
+
+        let generated = config.load_tls().unwrap();
+        assert!(dir.path().join("tls").join("cert.pem").exists());
+        assert_eq!(
+            config.load_tls().unwrap().fingerprint,
+            generated.fingerprint
+        );
+    }
+
+    #[test]
+    fn configured_paths_are_never_generated() {
+        let dir = tempdir().unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        let config = ServerConfig {
+            data_dir: dir.path().to_path_buf(),
+            tls_cert_path: Some(cert_path.clone()),
+            tls_key_path: Some(key_path.clone()),
+            ..ServerConfig::default()
+        };
+
+        let err = config.load_tls().unwrap_err();
+        assert!(err.to_string().contains("cert.pem"), "{err}");
+        assert!(
+            !cert_path.exists() && !key_path.exists(),
+            "nothing generated"
+        );
     }
 }
