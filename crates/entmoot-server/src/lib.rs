@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use entmoot_net::transport::bind_server_endpoint;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
-use entmoot_sfu::SfuRegistry;
+use entmoot_sfu::{EgressBudget, SfuRegistry};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -105,6 +105,7 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         %local_addr,
         server_name = %config.server_name,
         fingerprint = %fingerprint.to_colon_hex(),
+        max_egress_mbps = config.max_egress_mbps,
         "entmoot-server listening"
     );
     if let Some(uri) = &bootstrap_invite_uri {
@@ -120,7 +121,8 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
 
     let (chat_tx, _) = broadcast::channel(512);
     let auth_timeout = Duration::from_millis(config.auth_timeout_ms.max(100));
-    let sfu = SfuRegistry::new();
+    let egress = Arc::new(EgressBudget::new(config.max_egress_mbps));
+    let sfu = SfuRegistry::with_egress_budget(Arc::clone(&egress));
     let active_speaker_task = sfu.spawn_active_speaker_task();
     let state = Arc::new(ServerState {
         server_name: config.server_name,
@@ -130,6 +132,7 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         blobs,
         roster: OnlineRoster::default(),
         sfu,
+        egress,
         chat_tx,
         next_connection_id: AtomicU64::new(1),
         auth_timeout,

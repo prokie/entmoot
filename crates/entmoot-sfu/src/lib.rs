@@ -3,6 +3,8 @@
 //! Routes live audio datagrams and MoQ-style GOP-per-QUIC-stream video frames verbatim using
 //! reference-counted [`bytes::Bytes`] buffers without decoding or transcoding media payloads.
 
+mod egress;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -19,6 +21,9 @@ use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
+
+pub use crate::egress::EgressBudget;
+use crate::egress::RateMeter;
 
 /// Minimum interval between forwarded PLI keyframe requests for the same video track.
 const PLI_MIN_INTERVAL: Duration = Duration::from_millis(250);
@@ -69,6 +74,9 @@ pub enum SfuError {
     /// Stream parameters (dimensions or framerate) fell outside valid bounds.
     #[error("invalid video stream parameters: {0}")]
     InvalidParams(&'static str),
+    /// Another viewer would take the server's upload past its egress limit.
+    #[error("the server is at its upload limit; try again when fewer streams are being watched")]
+    EgressLimitReached,
 }
 
 /// Non-blocking zero-copy datagram output sink implemented by each connected peer transport.
@@ -269,6 +277,9 @@ struct ActiveVideoStream {
     /// its own uni-stream read by its own task, and the publisher sends newer GOPs first, so the
     /// tail of an older GOP can arrive after a newer one started. Such stale messages are dropped.
     latest_gop: AtomicU64,
+    /// Bytes the publisher sends, what each new viewer adds to the server's egress. Only
+    /// recorded with an egress limit.
+    ingress: RateMeter,
 }
 
 impl ActiveVideoStream {
@@ -316,10 +327,33 @@ pub struct SfuRegistry {
     inner: RwLock<RegistryInner>,
     /// Participant list of a voice channel, sent (under the write lock) whenever it changes.
     voice_channels_tx: broadcast::Sender<VoiceChannelParticipants>,
+    /// The server's upload budget. Audio is always sent and counted; video is sent while
+    /// budget is left.
+    egress: Arc<EgressBudget>,
+    /// Voice and stream audio sent to peers. Only recorded with an egress limit.
+    audio_egress: RateMeter,
 }
 
 impl Default for SfuRegistry {
     fn default() -> Self {
+        Self::with_egress(Arc::new(EgressBudget::unlimited()))
+    }
+}
+
+impl SfuRegistry {
+    /// Creates a new shared [`SfuRegistry`] without an egress limit.
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Creates a new shared [`SfuRegistry`] that keeps its media within `egress`. Voice is
+    /// always forwarded. A viewer's video skips the rest of a GOP once the budget runs out, and
+    /// [`Self::subscribe_video`] refuses viewers that would take the server past the limit.
+    pub fn with_egress_budget(egress: Arc<EgressBudget>) -> Arc<Self> {
+        Arc::new(Self::with_egress(egress))
+    }
+
+    fn with_egress(egress: Arc<EgressBudget>) -> Self {
         Self {
             started_at: Instant::now(),
             next_track_id: AtomicU32::new(1),
@@ -328,14 +362,9 @@ impl Default for SfuRegistry {
                 user_room: HashMap::new(),
             }),
             voice_channels_tx: broadcast::channel(VOICE_CHANNEL_UPDATES_CAPACITY).0,
+            egress,
+            audio_egress: RateMeter::new(),
         }
-    }
-}
-
-impl SfuRegistry {
-    /// Creates a new shared [`SfuRegistry`].
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
     }
 
     /// Returns the number of currently occupied voice rooms.
@@ -613,6 +642,7 @@ impl SfuRegistry {
                 subscribers: HashMap::new(),
                 last_pli_ms: AtomicU64::new(0),
                 latest_gop: AtomicU64::new(NO_GOP_STARTED),
+                ingress: RateMeter::new(),
             },
         );
         if audio_track_id != 0 {
@@ -703,6 +733,11 @@ impl SfuRegistry {
             .get(viewer_user_id)
             .cloned()
             .ok_or(SfuError::NotInVoice)?;
+        // Media the server sends now, for the egress limit check below.
+        let egress_now = self
+            .egress
+            .is_limited()
+            .then(|| self.projected_egress(&inner.rooms));
         let room = inner
             .rooms
             .get_mut(&channel_id)
@@ -721,6 +756,23 @@ impl SfuRegistry {
                 .streams
                 .get_mut(&video_track_id)
                 .ok_or(SfuError::StreamNotFound)?;
+            if let (Some(limit), Some(egress_now)) = (self.egress.limit_bytes_per_sec(), egress_now)
+                && !stream.subscribers.contains_key(viewer_user_id)
+            {
+                let stream_rate = stream.ingress.bytes_per_sec();
+                if egress_now.saturating_add(stream_rate) > limit {
+                    warn!(
+                        %viewer_user_id,
+                        %channel_id,
+                        video_track_id,
+                        egress_kbps = egress_now / 125,
+                        stream_kbps = stream_rate / 125,
+                        limit_kbps = limit / 125,
+                        "refused video subscription over the egress limit"
+                    );
+                    return Err(SfuError::EgressLimitReached);
+                }
+            }
             let new_viewer = stream
                 .subscribers
                 .insert(
@@ -998,10 +1050,18 @@ impl SfuRegistry {
             };
         }
 
+        let frame_bytes = raw_frame_header.len() + payload.len();
+        if self.egress.is_limited() {
+            stream.ingress.record(frame_bytes);
+        }
         let mut stats = ForwardStats::default();
         let mut trigger_pli = false;
         let gop_u64 = u64::from(gop_id);
-        for (viewer_id, sub) in &stream.subscribers {
+        // Viewers late in the order are the first to go without when the egress budget runs
+        // out, so each GOP starts at a different viewer.
+        let viewers = stream.subscribers.len();
+        let first = gop_id as usize % viewers.max(1);
+        for (viewer_id, sub) in stream.subscribers.iter().cycle().skip(first).take(viewers) {
             let Some(peer) = room.peers.get(viewer_id) else {
                 continue;
             };
@@ -1009,6 +1069,20 @@ impl SfuRegistry {
                 continue;
             }
             if sub.dropped_gop.load(Ordering::Relaxed) == gop_u64 {
+                stats.dropped += 1;
+                continue;
+            }
+            if !self.egress.try_spend(frame_bytes) {
+                // The viewer resumes at the next GOP's keyframe. No PLI: an early keyframe
+                // would only cost more of the budget.
+                if sub.mark_gop_dropped(gop_id) {
+                    debug!(
+                        %viewer_id,
+                        track_id,
+                        gop_id,
+                        "skipping the rest of a GOP for a viewer at the egress limit"
+                    );
+                }
                 stats.dropped += 1;
                 continue;
             }
@@ -1184,6 +1258,7 @@ impl SfuRegistry {
                     Err(_) => stats.dropped += 1,
                 }
             }
+            self.count_audio_egress(packet.len() * stats.delivered);
             return stats;
         }
 
@@ -1209,6 +1284,7 @@ impl SfuRegistry {
                     Err(_) => stats.dropped += 1,
                 }
             }
+            self.count_audio_egress(packet.len() * stats.delivered);
             return stats;
         }
 
@@ -1268,6 +1344,32 @@ impl SfuRegistry {
 
     fn now_ms(&self) -> u64 {
         (self.started_at.elapsed().as_millis() as u64).max(1)
+    }
+
+    /// Charges audio sent to peers to the egress budget. Audio is never held back for it.
+    fn count_audio_egress(&self, bytes: usize) {
+        if bytes == 0 || !self.egress.is_limited() {
+            return;
+        }
+        self.egress.spend_always(bytes);
+        self.audio_egress.record(bytes);
+    }
+
+    /// Bytes per second of media the server sends: recent audio, plus each video stream's
+    /// rate once per viewer. Counts what viewers would get even while the egress limit holds
+    /// some of it back.
+    fn projected_egress(&self, rooms: &HashMap<String, VoiceRoom>) -> u64 {
+        let video: u64 = rooms
+            .values()
+            .flat_map(|room| room.streams.values())
+            .map(|stream| {
+                stream
+                    .ingress
+                    .bytes_per_sec()
+                    .saturating_mul(stream.subscribers.len() as u64)
+            })
+            .fold(0, u64::saturating_add);
+        video.saturating_add(self.audio_egress.bytes_per_sec())
     }
 
     fn try_send_rate_limited_pli(
@@ -2536,5 +2638,113 @@ mod tests {
                 .capabilities,
             Some(bob_caps)
         );
+    }
+
+    async fn forward_frame_of(
+        sfu: &SfuRegistry,
+        track_id: u32,
+        gop_id: u32,
+        len: usize,
+    ) -> ForwardStats {
+        let hdr = VideoFrameHeader {
+            frame_idx: 0,
+            flags: 0,
+            pts_us: 0,
+            payload_len: len as u32,
+        };
+        sfu.forward_video_frame(
+            "alice",
+            1,
+            track_id,
+            gop_id,
+            encode_frame_header(hdr),
+            Bytes::from(vec![0u8; len]),
+        )
+        .await
+    }
+
+    async fn start_gop(sfu: &SfuRegistry, track_id: u32, gop_id: u32) -> ForwardStats {
+        let gop = gop_header(track_id, gop_id);
+        sfu.forward_video_gop_start("alice", 1, gop, encode_gop_header(gop))
+            .await
+    }
+
+    #[tokio::test]
+    async fn video_over_the_egress_limit_skips_gops_while_voice_goes_out() {
+        // 8 Mbps: 1 MB per second, and a 1 MB bucket.
+        let sfu = SfuRegistry::with_egress_budget(Arc::new(EgressBudget::new(8)));
+        let (alice, mut alice_ev, _alice_vrx) = join_peer("alice", 1);
+        let (bob, _bob_ev, _bob_vrx) = join_peer("bob", 2);
+        let (carol, _carol_ev, _carol_vrx) = join_peer("carol", 3);
+        sfu.join_voice("lounge", alice).await;
+        let bob_voice = sfu.join_voice("lounge", bob).await.assigned_voice_track_id;
+        sfu.join_voice("lounge", carol).await;
+        let track = sfu
+            .start_video_stream("alice", 1, screen_params())
+            .await
+            .unwrap()
+            .video_track_id;
+        sfu.subscribe_video("bob", 2, track, false).await.unwrap();
+        sfu.subscribe_video("carol", 3, track, false).await.unwrap();
+        // Let the subscriptions' keyframe requests stop holding back the next one.
+        tokio::time::sleep(PLI_MIN_INTERVAL + Duration::from_millis(50)).await;
+        while alice_ev.try_recv().is_ok() {}
+
+        // A frame larger than the bucket reaches one viewer, who overdraws it; the other
+        // skips the rest of the GOP, and so does the first one while the debt lasts.
+        assert_eq!(start_gop(&sfu, track, 1).await.delivered, 2);
+        let big = forward_frame_of(&sfu, track, 1, 1_200_000).await;
+        assert_eq!((big.delivered, big.dropped), (1, 1));
+        let next = forward_frame_of(&sfu, track, 1, 1000).await;
+        assert_eq!((next.delivered, next.dropped), (0, 2));
+        assert!(
+            next_non_viewer_event(&mut alice_ev).is_none(),
+            "no keyframe request: a keyframe would only cost more"
+        );
+
+        // Voice still goes out, deeper into debt.
+        let voice = sfu
+            .forward_audio_datagram("bob", 2, build_audio_packet(bob_voice, 0, 1, &[0; 100]))
+            .await;
+        assert_eq!(voice.delivered, 2);
+
+        // Once the 200 kB debt is repaid, both viewers get the next GOP.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(start_gop(&sfu, track, 2).await.delivered, 2);
+        assert_eq!(forward_frame_of(&sfu, track, 2, 1000).await.delivered, 2);
+    }
+
+    #[tokio::test]
+    async fn viewers_are_refused_once_watched_streams_would_exceed_the_egress_limit() {
+        // 8 Mbps: 1 MB per second.
+        let sfu = SfuRegistry::with_egress_budget(Arc::new(EgressBudget::new(8)));
+        let mut receivers = Vec::new();
+        for (i, user) in ["alice", "bob", "carol", "dave"].into_iter().enumerate() {
+            let (peer, events, video) = join_peer(user, i as u64 + 1);
+            sfu.join_voice("lounge", peer).await;
+            receivers.push((events, video));
+        }
+        let track = sfu
+            .start_video_stream("alice", 1, screen_params())
+            .await
+            .unwrap()
+            .video_track_id;
+        sfu.subscribe_video("bob", 2, track, false).await.unwrap();
+
+        // 800 kB in the meter's first window reads as about 400 kB per second.
+        start_gop(&sfu, track, 1).await;
+        forward_frame_of(&sfu, track, 1, 800_000).await;
+
+        // Bob's 400 kB/s plus Carol's fits in 1 MB/s; Dave's would not.
+        sfu.subscribe_video("carol", 3, track, false).await.unwrap();
+        assert_eq!(
+            sfu.subscribe_video("dave", 4, track, false).await,
+            Err(SfuError::EgressLimitReached)
+        );
+        // Changing an existing subscription adds no viewer.
+        sfu.subscribe_video("bob", 2, track, true).await.unwrap();
+        // A viewer leaving makes room.
+        sfu.unsubscribe_video("carol", 3, track).await.unwrap();
+        sfu.subscribe_video("dave", 4, track, false).await.unwrap();
     }
 }

@@ -179,5 +179,7 @@ fn sfu_err_payload(user_id: &str, err: SfuError) -> Reply {
             error_payload("FORBIDDEN", err.to_string())
         }
         SfuError::InvalidParams(_) => error_payload("INVALID_ARGUMENT", err.to_string()),
+        // The SFU logs the refusal with the rates behind it.
+        SfuError::EgressLimitReached => error_payload("EGRESS_LIMIT", err.to_string()),
     }
 }

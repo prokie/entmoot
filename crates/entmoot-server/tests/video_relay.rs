@@ -2,7 +2,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{TestServer, first_channel};
+use common::{TestServer, first_channel, rejection_code};
 use entmoot_client_core::{
     ClientError, ClientIdentity, ClientSession, ServerEvent, negotiate_codec_for_participants,
 };
@@ -540,5 +540,89 @@ async fn voice_participants_relay_capabilities_for_codec_negotiation() {
     alice.close().await;
     bob.close().await;
     carol.close().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn viewers_are_refused_over_the_egress_limit() {
+    // 1 Mbps: 125 kB per second.
+    let server = TestServer::start_with("EgressLimit", |config| config.max_egress_mbps = 1).await;
+    let mut alice = server.connect_owner("Alice").await;
+    let member_uri = server.invite(&mut alice, 1).await;
+    let mut bob = server
+        .connect(&member_uri, &ClientIdentity::generate(), "Bob")
+        .await;
+    let channels = alice.list_channels().await.unwrap();
+    let voice_channel = first_channel(&channels, ChannelKind::ChannelVoice);
+    alice
+        .join_voice(&voice_channel.id, true, false)
+        .await
+        .unwrap();
+    bob.join_voice(&voice_channel.id, true, false)
+        .await
+        .unwrap();
+
+    let stream = alice
+        .start_video_stream(StartVideoStreamRequest {
+            kind: VideoStreamKind::VideoStreamScreen as i32,
+            codec: VideoCodec::H264 as i32,
+            width: 1920,
+            height: 1080,
+            fps_num: 60,
+            chroma_444: false,
+            with_audio: false,
+        })
+        .await
+        .unwrap();
+
+    // 1 MB in the first seconds is far more than one viewer's 125 kB/s.
+    let mut gop = alice
+        .video_transport()
+        .open_gop_stream(VideoGopHeader {
+            codec: VideoCodecId::H264,
+            layer_id: 0,
+            flags: VideoGopHeader::FLAG_SCREEN_SHARE,
+            track_id: stream.video_track_id,
+            gop_id: 1,
+            width: 1920,
+            height: 1080,
+            fps_num: 60,
+        })
+        .await
+        .unwrap();
+    let payload = vec![0x5Au8; 100_000];
+    for frame_idx in 0..10 {
+        let header = VideoFrameHeader {
+            frame_idx,
+            flags: if frame_idx == 0 {
+                VideoFrameHeader::FLAG_KEYFRAME
+            } else {
+                0
+            },
+            pts_us: u64::from(frame_idx) * 16_666,
+            payload_len: payload.len() as u32,
+        };
+        gop.send_frame(header, &payload).await.unwrap();
+    }
+
+    // The server reads the frames on its own time: Bob may still get in until it has.
+    let refused = timeout(Duration::from_secs(5), async {
+        loop {
+            match bob.subscribe_video(stream.video_track_id, false).await {
+                Ok(_) => {
+                    bob.unsubscribe_video(stream.video_track_id).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                refused => return rejection_code(refused),
+            }
+        }
+    })
+    .await
+    .expect("Bob was never refused");
+    assert_eq!(refused, "EGRESS_LIMIT");
+
+    gop.finish();
+    alice.close().await;
+    bob.close().await;
     server.shutdown().await;
 }

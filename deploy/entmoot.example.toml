@@ -23,7 +23,10 @@ data_dir = "/var/lib/entmoot"
 # Extra DNS names or IPs for the generated certificate (public_host is always included).
 extra_tls_sans = []
 
-# Not enforced yet.
+# Upload bandwidth the server may use, in Mbps (0 = no limit). Set it a bit below your upload speed
+# so Entmoot leaves room for everything else. Voice always goes out. Video gets what is left, and
+# file downloads get what video leaves over. Once the streams being watched would need more,
+# members can't start watching another stream.
 max_egress_mbps = 900
 
 # How long a new connection gets to authenticate, in milliseconds.

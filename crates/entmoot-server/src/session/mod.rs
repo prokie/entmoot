@@ -13,7 +13,7 @@ use bytes::Bytes;
 use entmoot_net::framing::write_proto;
 use entmoot_proto::invite::CertFingerprint;
 use entmoot_proto::wire::{ChatEvent, ServerEnvelope, UserInfo, VoiceRoomEvent};
-use entmoot_sfu::{DatagramSendError, DatagramSink, SfuRegistry, ViewerVideoMessage};
+use entmoot_sfu::{DatagramSendError, DatagramSink, EgressBudget, SfuRegistry, ViewerVideoMessage};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, info, warn};
 
@@ -47,6 +47,8 @@ pub struct ServerState {
     pub roster: OnlineRoster,
     /// Zero-decode passthrough SFU router.
     pub sfu: Arc<SfuRegistry>,
+    /// Upload budget (`max_egress_mbps`) shared by the SFU and file downloads.
+    pub egress: Arc<EgressBudget>,
     /// Broadcast hub pushing real-time [`ChatEvent`]s to all connected clients.
     pub chat_tx: broadcast::Sender<ChatEvent>,
     /// Monotonic counter assigning a unique connection ID to each accepted QUIC session.

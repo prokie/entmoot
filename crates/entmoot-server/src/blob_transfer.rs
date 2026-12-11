@@ -1,4 +1,5 @@
 //! Blob uploads and downloads, one bidirectional QUIC stream each, at the lowest send priority.
+//! Downloads also take only the egress budget that voice and video leave over.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -285,6 +286,7 @@ async fn send_download(
         if n == 0 {
             return Err(TransferError::Aborted("blob shorter than its size".into()));
         }
+        state.egress.spend_spare(n).await;
         match timeout(IDLE_TIMEOUT, send.write_all(&buf[..n])).await {
             Ok(Ok(())) => sent += n as u64,
             Ok(Err(e)) => return Err(TransferError::Aborted(format!("download broke off: {e}"))),

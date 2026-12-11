@@ -7,7 +7,7 @@ One person runs the server, and everyone else installs the app and joins with an
 - **A home PC or server** works if you can forward a UDP port on your router. It has to be on while you use Entmoot.
 - **A VPS** works if your ISP puts you behind CGNAT, which makes port forwarding impossible. A sign of CGNAT is that the WAN address on your router differs from what `curl ifconfig.me` shows.
 
-The server forwards media and never re-encodes it, so it needs little CPU, but it does need upload bandwidth. Each stream goes out once per viewer. For example, a 12 Mbps screen share watched by three friends needs about 36 Mbps of upload. Voice is small next to that.
+The server forwards media and never re-encodes it, so it needs little CPU, but it does need upload bandwidth. Each stream goes out once per viewer. For example, a 12 Mbps screen share watched by three friends needs about 36 Mbps of upload. Voice is small next to that. Set `max_egress_mbps` in the config a bit below your upload speed: once the streams being watched would need more, members can't start watching another one.
 
 ## 2. Install the server
 

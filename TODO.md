@@ -64,7 +64,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [x] Cleaner UI by default: stream information (format, encoder, frame rates, bitrate and timings on the sharing line, the stream list and video tiles) is hidden unless "Show Stream Information" is turned on in Settings → Streaming. A remote stream still says when it is waiting for a keyframe.
 - [x] Multi-tile video grid: balanced Grid and Spotlight + horizontal Filmstrip layouts across watched streams and local previews, plus a resizable popout window (with Always-on-Top and per-window fullscreen).
 - [ ] Optional dual-layer simulcast (source + 720p30), with per-viewer layer selection in the SFU.
-- [ ] Enforce the server egress cap (`max_egress_mbps` exists in config but is unused).
+- [x] Enforce the server egress cap (`max_egress_mbps`, 0 = unlimited): a token bucket in the SFU always sends voice, sends video while budget is left (a viewer skips the rest of a GOP when it runs out, without a PLI), and lets file downloads use only what is left over. A new viewer is refused (`EGRESS_LIMIT`) when the measured stream rates times their viewers, plus audio, would exceed the cap.
 - [ ] `sfu_loadtest` example in `entmoot-sfu`.
 - [x] Server packaging: static musl `entmoot-server` Docker image, `docker-compose.yml` and a hardened systemd unit (`deploy/`); graceful shutdown on SIGTERM.
 - [x] Release workflow: on a `v*` tag, a portable Windows zip (app + server + FFmpeg and MSVC runtime DLLs) and a static Linux server tarball, attached to a draft release. Not yet run on GitHub.

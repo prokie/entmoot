@@ -16,6 +16,9 @@ pub struct ServerConfig {
     pub bind_addr: SocketAddr,
     pub public_host: String,
     pub data_dir: PathBuf,
+    /// Upload bandwidth the server may use, in Mbps (`0` = unlimited). Voice always goes out;
+    /// video gets what is left, file downloads what video leaves over, and new viewers are
+    /// refused once watched streams would need more.
     pub max_egress_mbps: u32,
     pub tls_cert_path: Option<PathBuf>,
     pub tls_key_path: Option<PathBuf>,
