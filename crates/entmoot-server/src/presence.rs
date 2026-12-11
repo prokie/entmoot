@@ -15,11 +15,22 @@ const PRESENCE_CHANNEL_CAPACITY: usize = 256;
 pub enum MemberUpdate {
     /// A member came online, went offline, joined the server or changed their profile.
     Updated(UserInfo),
-    /// A member left the server.
+    /// A member left the server, or was removed from it.
     Left {
         /// Who left.
         user_id: String,
+        /// Set when an Admin or Owner removed them.
+        removal: Option<Removal>,
     },
+}
+
+/// How a member was removed from the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removal {
+    /// The Admin or Owner who removed them.
+    pub by_user_id: String,
+    /// Whether they were banned too.
+    pub banned: bool,
 }
 
 /// One online member: how many authenticated connections they have, and the profile their most
@@ -122,14 +133,31 @@ impl OnlineRoster {
         }
     }
 
-    /// Broadcasts that `user_id` left the server. Their connections, which the sessions then
-    /// close, no longer count: closing them announces nothing more.
-    pub async fn member_left(&self, user_id: &str) {
+    /// Broadcasts that `user_id` left the server, or was removed from it with `removal`. Their
+    /// connections, which the sessions then close, no longer count: closing them announces
+    /// nothing more.
+    pub async fn member_left(&self, user_id: &str, removal: Option<Removal>) {
         let mut map = self.online.write().await;
         map.remove(user_id);
         let _ = self.updates.send(MemberUpdate::Left {
             user_id: user_id.to_string(),
+            removal,
         });
+    }
+
+    /// Records that `user`, as stored, got another role, and broadcasts their profile. Returns
+    /// that profile, marked online if they are connected.
+    pub async fn set_role(&self, mut user: UserInfo) -> UserInfo {
+        let mut map = self.online.write().await;
+        match map.get_mut(&user.id) {
+            Some(entry) => {
+                entry.info.role = user.role;
+                user = entry.info.clone();
+            }
+            None => user.online = false,
+        }
+        let _ = self.updates.send(MemberUpdate::Updated(user.clone()));
+        user
     }
 
     /// Returns true if `user_id` has at least one active authenticated connection.
@@ -140,6 +168,8 @@ impl OnlineRoster {
 
 #[cfg(test)]
 mod tests {
+    use entmoot_proto::wire::Role;
+
     use super::*;
 
     fn member(id: &str, name: &str) -> UserInfo {
@@ -227,11 +257,12 @@ mod tests {
         roster.mark_online(member("bob", "Bob")).await;
         let mut rx = roster.subscribe();
 
-        roster.member_left("bob").await;
+        roster.member_left("bob", None).await;
         assert_eq!(
             rx.try_recv().unwrap(),
             MemberUpdate::Left {
-                user_id: "bob".to_string()
+                user_id: "bob".to_string(),
+                removal: None,
             }
         );
         assert!(!roster.is_online("bob").await);
@@ -240,5 +271,45 @@ mod tests {
         roster.mark_offline("bob").await;
         roster.mark_offline("bob").await;
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn role_changes_are_broadcast_for_members_online_or_not() {
+        let roster = OnlineRoster::default();
+        roster
+            .mark_online(UserInfo {
+                avatar_hash: Some("abc".to_string()),
+                ..member("bob", "Bob")
+            })
+            .await;
+        let mut rx = roster.subscribe();
+
+        // An online member keeps their live profile, now with the new role.
+        let admin = Role::Admin as i32;
+        let bob = roster
+            .set_role(UserInfo {
+                role: admin,
+                ..member("bob", "Bob")
+            })
+            .await;
+        assert_eq!(
+            (bob.role, bob.online, bob.avatar_hash.as_deref()),
+            (admin, true, Some("abc"))
+        );
+        assert_eq!(updated(&mut rx), bob);
+        // Later connections with that profile announce nothing.
+        roster.mark_online(bob).await;
+        assert!(rx.try_recv().is_err());
+
+        // An offline member is announced offline, as stored.
+        let carol = roster
+            .set_role(UserInfo {
+                role: admin,
+                online: true,
+                ..member("carol", "Carol")
+            })
+            .await;
+        assert_eq!((carol.role, carol.online), (admin, false));
+        assert_eq!(updated(&mut rx), carol);
     }
 }

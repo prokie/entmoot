@@ -9,7 +9,7 @@ use tracing::{debug, info, warn};
 
 use super::{RpcCtx, db_err_payload, error_payload, is_admin_or_owner};
 use crate::avatars::{self, AvatarError};
-use crate::db::LeaveServerError;
+use crate::db::MemberError;
 use crate::session::build_user_list;
 
 impl RpcCtx<'_> {
@@ -43,12 +43,16 @@ impl RpcCtx<'_> {
 
     pub(super) async fn create_invite(&self, req: CreateInviteRequest) -> Reply {
         let (state, user) = (self.state, self.user);
+        let role = match self.current_role().await {
+            Ok(role) => role,
+            Err(reply) => return *reply,
+        };
         // Everyone can invite people, but not into a higher role than their own.
         let requested_role = Role::try_from(req.role).unwrap_or(Role::Member);
-        if !can_invite_as(user.role, requested_role) {
+        if !can_invite_as(role, requested_role) {
             warn!(
                 user_id = %user.id,
-                role = ?user.role,
+                ?role,
                 ?requested_role,
                 "refused an invite for a higher role than the inviter's"
             );
@@ -85,24 +89,26 @@ impl RpcCtx<'_> {
         match self.state.db.leave_server(&user.id).await {
             Ok(()) => {
                 info!(user_id = %user.id, connection_id = self.connection_id, "member left the server");
-                self.state.roster.member_left(&user.id).await;
+                self.state.roster.member_left(&user.id, None).await;
                 Reply::LeaveServer(LeaveServerResponse {})
             }
-            Err(LeaveServerError::LastOwner) => {
+            // `leave_server` counts leaving again as done, so it never says this.
+            Err(MemberError::NotMember) => Reply::LeaveServer(LeaveServerResponse {}),
+            Err(MemberError::LastOwner) => {
                 warn!(user_id = %user.id, "refused to let the server's last owner leave");
                 error_payload(
                     "FORBIDDEN",
                     "the server's last owner cannot leave; invite another owner first",
                 )
             }
-            Err(LeaveServerError::Sqlx(e)) => db_err_payload(&user.id, "leave server", e),
+            Err(MemberError::Sqlx(e)) => db_err_payload(&user.id, "leave server", e),
         }
     }
 }
 
 /// Whether someone with `inviter`'s role may create an invite that grants `invited`: anyone can
 /// invite members, admins can also invite admins, and only owners can invite owners.
-fn can_invite_as(inviter: Role, invited: Role) -> bool {
+pub(super) fn can_invite_as(inviter: Role, invited: Role) -> bool {
     match invited {
         Role::Member => true,
         Role::Admin => is_admin_or_owner(inviter),

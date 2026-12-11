@@ -3,12 +3,14 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use entmoot_client_core::{ClientCommand, ClientUpdate, SavedServer, UpdateStatus, VideoFrameSlot};
+use entmoot_client_core::{
+    ClientCommand, ClientUpdate, Departure, ListedInvite, SavedServer, UpdateStatus, VideoFrameSlot,
+};
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::wire::{
-    AttachmentInfo, ChannelInfo, ChannelKind, Role, UserInfo, VideoStreamInfo, VideoStreamKind,
-    VoiceParticipant,
+    AttachmentInfo, BanInfo, ChannelInfo, ChannelKind, InviteInfo, Role, UserInfo, VideoStreamInfo,
+    VideoStreamKind, VoiceParticipant,
 };
 use iced::keyboard::{self, Key, Location};
 use iced::window;
@@ -18,8 +20,8 @@ use crate::attachments::{self, SaveState};
 use crate::channel_drag::DropEdge;
 use crate::video_stage::{VideoLayout, VideoStageState};
 use crate::{
-    ActiveStage, ConnectedServerState, EntmootApp, FullscreenState, LocalVideoState, MentionKey,
-    MenuPlace, Message, ParticipantMenu, SettingsPage, TOAST_FADE, TOAST_SHOWN,
+    ActiveStage, AdminTab, ConnectedServerState, EntmootApp, FullscreenState, LocalVideoState,
+    MentionKey, MenuPlace, Message, ParticipantMenu, SettingsPage, TOAST_FADE, TOAST_SHOWN,
 };
 
 pub(crate) fn connected_app() -> EntmootApp {
@@ -821,6 +823,7 @@ fn leaving_a_server_asks_first_and_forgets_it() {
     let _ = app.update(core_update(ClientUpdate::LeftServer {
         server_name: "Server 10.0.0.1".into(),
         saved_servers: app.saved_servers[1..].to_vec(),
+        departure: Departure::Left,
     }));
     assert!(app.connected.is_none());
     assert!(app.show_join_panel);
@@ -829,6 +832,228 @@ fn leaving_a_server_asks_first_and_forgets_it() {
     assert_eq!(
         app.status_toast.as_ref().map(|toast| toast.text.as_str()),
         Some("You left Server 10.0.0.1.")
+    );
+}
+
+#[test]
+fn admins_manage_members_and_owners_anyone_but_themselves() {
+    let (mut app, _) = EntmootApp::boot();
+    let _ = app.update(connected_to("10.0.0.1"));
+    let member = |id: &str, role: Role| UserInfo {
+        id: id.into(),
+        display_name: id.into(),
+        role: role as i32,
+        ..UserInfo::default()
+    };
+    let conn = app.connected.as_mut().unwrap();
+    conn.self_user = member("me", Role::Admin);
+    conn.users = vec![
+        member("me", Role::Admin),
+        member("max", Role::Member),
+        member("ada", Role::Admin),
+        member("olive", Role::Owner),
+    ];
+
+    assert!(conn.can_manage_member("max"));
+    assert_eq!(conn.assignable_roles("max"), [Role::Member, Role::Admin]);
+    for other in ["ada", "olive", "me", "nobody"] {
+        assert!(!conn.can_manage_member(other), "{other}");
+        assert!(conn.assignable_roles(other).is_empty(), "{other}");
+    }
+
+    conn.self_user.role = Role::Owner as i32;
+    assert!(conn.can_manage_member("olive"));
+    assert_eq!(
+        conn.assignable_roles("ada"),
+        [Role::Member, Role::Admin, Role::Owner]
+    );
+    assert!(!conn.can_manage_member("me"));
+
+    conn.self_user.role = Role::Member as i32;
+    assert!(!conn.can_manage_member("max"));
+}
+
+#[test]
+fn removing_a_member_asks_first() {
+    let (mut app, _) = EntmootApp::boot();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+    let _ = app.update(connected_to("10.0.0.1"));
+    let conn = app.connected.as_mut().unwrap();
+    conn.self_user.id = "me".into();
+    conn.self_user.role = Role::Admin as i32;
+    conn.users = vec![
+        UserInfo {
+            id: "max".into(),
+            display_name: "Max".into(),
+            ..UserInfo::default()
+        },
+        UserInfo {
+            id: "olive".into(),
+            role: Role::Owner as i32,
+            ..UserInfo::default()
+        },
+    ];
+    sent_commands(&mut rx);
+
+    // Asking about an owner does nothing for an admin.
+    let _ = app.update(Message::AskRemoveMember {
+        user_id: "olive".into(),
+        ban: true,
+    });
+    assert!(app.connected.as_ref().unwrap().confirm_removal.is_none());
+
+    // The profile card closes for the dialog, which says what happens; cancelling sends nothing.
+    let _ = app.update(Message::ShowProfile(Some("max".into())));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::AskRemoveMember {
+        user_id: "max".into(),
+        ban: true,
+    });
+    let conn = app.connected.as_ref().unwrap();
+    assert!(conn.profile.is_none());
+    assert!(conn.confirm_removal.as_ref().is_some_and(|c| c.ban));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::CancelRemoveMember);
+    assert!(sent_commands(&mut rx).is_empty());
+
+    let _ = app.update(Message::AskRemoveMember {
+        user_id: "max".into(),
+        ban: false,
+    });
+    let _ = app.update(Message::ConfirmRemoveMember);
+    let sent = sent_commands(&mut rx);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [ClientCommand::RemoveMember { user_id, ban: false }] if user_id == "max"
+        ),
+        "{sent:?}"
+    );
+    assert!(app.connected.as_ref().unwrap().confirm_removal.is_none());
+
+    // Roles we may not give are not sent.
+    let _ = app.update(Message::SetMemberRole {
+        user_id: "max".into(),
+        role: Role::Owner,
+    });
+    let _ = app.update(Message::SetMemberRole {
+        user_id: "max".into(),
+        role: Role::Admin,
+    });
+    let sent = sent_commands(&mut rx);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [ClientCommand::SetMemberRole { user_id, role: Role::Admin }] if user_id == "max"
+        ),
+        "{sent:?}"
+    );
+}
+
+#[test]
+fn the_invites_and_bans_dialog_lists_both_and_closes_when_we_are_demoted() {
+    let (mut app, _) = EntmootApp::boot();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+    let _ = app.update(connected_to("10.0.0.1"));
+    let me = UserInfo {
+        id: "me".into(),
+        role: Role::Admin as i32,
+        online: true,
+        ..UserInfo::default()
+    };
+    app.connected.as_mut().unwrap().self_user = me.clone();
+    sent_commands(&mut rx);
+
+    let _ = app.update(Message::ShowServerMenu(true));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::ShowAdminDialog(true));
+    let sent = sent_commands(&mut rx);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [ClientCommand::ListInvites, ClientCommand::ListBans]
+        ),
+        "{sent:?}"
+    );
+    let _ = app.view(app.main_window);
+
+    let invite = ListedInvite {
+        info: InviteInfo {
+            code: "abcdefghijkl".into(),
+            max_uses: 5,
+            uses: 2,
+            expires_at_ms: Some(i64::MAX),
+            created_by_user_id: Some("me".into()),
+            ..InviteInfo::default()
+        },
+        uri: InviteUri::new("10.0.0.1", 4433, None, Some("abcdefghijkl".into())),
+    };
+    let _ = app.update(core_update(ClientUpdate::InvitesListed(vec![invite])));
+    let _ = app.update(core_update(ClientUpdate::BansListed(vec![BanInfo {
+        user_id: "max".into(),
+        display_name: "Max".into(),
+        banned_at_ms: 1_700_000_000_000,
+        ..BanInfo::default()
+    }])));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::ShowAdminTab(AdminTab::Bans));
+    let _ = app.view(app.main_window);
+    let dialog = app
+        .connected
+        .as_ref()
+        .unwrap()
+        .admin_dialog
+        .as_ref()
+        .unwrap();
+    assert_eq!(dialog.tab, AdminTab::Bans);
+    assert_eq!(dialog.invites.as_ref().map(Vec::len), Some(1));
+    assert_eq!(dialog.bans.as_ref().map(Vec::len), Some(1));
+
+    let _ = app.update(Message::Unban("max".into()));
+    let _ = app.update(Message::RevokeInvite("abcdefghijkl".into()));
+    let sent = sent_commands(&mut rx);
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [ClientCommand::Unban { user_id }, ClientCommand::RevokeInvite { code }]
+                if user_id == "max" && code == "abcdefghijkl"
+        ),
+        "{sent:?}"
+    );
+
+    // Made a member, we lose the dialog.
+    let _ = app.update(core_update(ClientUpdate::UserUpdated(UserInfo {
+        role: Role::Member as i32,
+        ..me
+    })));
+    assert!(app.connected.as_ref().unwrap().admin_dialog.is_none());
+    let _ = app.update(Message::ShowAdminDialog(true));
+    assert!(app.connected.as_ref().unwrap().admin_dialog.is_none());
+    assert!(sent_commands(&mut rx).is_empty());
+}
+
+#[test]
+fn being_removed_or_banned_is_explained() {
+    let (mut app, _) = EntmootApp::boot();
+    let _ = app.update(core_update(ClientUpdate::LeftServer {
+        server_name: "Friends".into(),
+        saved_servers: Vec::new(),
+        departure: Departure::Banned,
+    }));
+    assert_eq!(
+        app.error_banner.as_deref(),
+        Some("You were banned from Friends.")
+    );
+    let _ = app.update(core_update(ClientUpdate::LeftServer {
+        server_name: "Friends".into(),
+        saved_servers: Vec::new(),
+        departure: Departure::Removed,
+    }));
+    assert_eq!(
+        app.error_banner.as_deref(),
+        Some("You were removed from Friends. A new invite brings you back.")
     );
 }
 

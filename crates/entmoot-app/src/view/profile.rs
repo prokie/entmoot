@@ -1,7 +1,7 @@
-//! A voice participant's right-click menu, and the profile card it opens.
+//! A voice participant's right-click menu, and the profile card it and the member list open.
 
 use entmoot_proto::wire::{Role, VoiceParticipant};
-use iced::widget::{Column, Space, button, column, container, row, slider, text};
+use iced::widget::{Column, Row, Space, button, column, container, row, slider, text};
 use iced::{Alignment, Element, Font, Length};
 
 use super::context_menu::context_area;
@@ -27,7 +27,7 @@ pub(super) fn role_label(role: i32) -> &'static str {
 
 /// The first four and last two bytes of a public key, which tell members apart even when
 /// they share a name: `ab12cd34…ef01`.
-fn short_key(key: &[u8]) -> Option<String> {
+pub(super) fn short_key(key: &[u8]) -> Option<String> {
     match key {
         [a, b, c, d, .., y, z] if key.len() >= 8 => {
             Some(format!("{a:02x}{b:02x}{c:02x}{d:02x}…{y:02x}{z:02x}"))
@@ -132,7 +132,8 @@ impl EntmootApp {
 
     /// The profile card of member `user_id`: their avatar, name, role and whether they are
     /// online, the voice channel they are in and their key, with muting and removing them
-    /// from voice where we may.
+    /// from voice, and changing their role and removing or banning them from the server, where
+    /// we may.
     pub(super) fn view_member_profile<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
@@ -216,6 +217,11 @@ impl EntmootApp {
             ));
         }
 
+        let roles = conn.assignable_roles(&user.id);
+        if !roles.is_empty() {
+            body = body.push(detail_row("ROLE", role_picker(&user.id, user.role, roles)));
+        }
+
         if let Some(track_id) = conn.voice_track_of(&user.id) {
             let muted = self.track_mutes.get(&track_id).copied().unwrap_or(false);
             let (icon, color, label) = if muted {
@@ -240,6 +246,23 @@ impl EntmootApp {
             );
         }
 
+        if conn.can_manage_member(&user.id) {
+            let remove = |label, ban| {
+                button(text(label).size(13))
+                    .padding([7, 12])
+                    .style(theme::ghost_danger_button)
+                    .on_press(Message::AskRemoveMember {
+                        user_id: user.id.clone(),
+                        ban,
+                    })
+            };
+            body = body.push(menu_divider()).push(
+                row![remove("Remove from Server", false), remove("Ban", true)]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+            );
+        }
+
         let mut actions = row![].spacing(8).align_y(Alignment::Center);
         if voice_channel.is_some() && conn.can_kick_from_voice(&user.id) {
             actions = actions.push(
@@ -254,6 +277,28 @@ impl EntmootApp {
             .push(actions.push(Space::new().width(Length::Fill)).push(close));
         profile_card(body)
     }
+}
+
+/// A segmented control giving member `user_id`, who has `current` role, one of `roles`.
+fn role_picker<'a>(user_id: &'a str, current: i32, roles: &[Role]) -> Element<'a, Message> {
+    let mut bar = Row::new().spacing(2);
+    for &role in roles {
+        let selected = role as i32 == current;
+        let mut segment = button(text(role_label(role as i32)).size(12))
+            .padding([4, 12])
+            .style(theme::segment_button(selected));
+        if !selected {
+            segment = segment.on_press(Message::SetMemberRole {
+                user_id: user_id.to_string(),
+                role,
+            });
+        }
+        bar = bar.push(segment);
+    }
+    container(bar)
+        .padding(2)
+        .style(theme::segmented_bar_style)
+        .into()
 }
 
 /// The card a profile is shown on.

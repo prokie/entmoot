@@ -6,7 +6,7 @@ mod events;
 mod rpc;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -160,6 +160,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
 
     // Forward asynchronous SFU voice room events, voice channel participant changes and broadcast
     // chat events into the writer.
+    let membership_ended = Arc::new(AtomicBool::new(false));
     let (voice_ev_tx, voice_ev_rx) = mpsc::channel::<VoiceRoomEvent>(256);
     let event_bridge_task = tokio::spawn(
         EventBridge {
@@ -167,6 +168,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
             conn: conn.clone(),
             connection_id,
             user_id: user.id.clone(),
+            membership_ended: Arc::clone(&membership_ended),
             outbound_tx: outbound_tx.clone(),
             voice_events: voice_ev_rx,
             chat_rx: state.chat_tx.subscribe(),
@@ -222,6 +224,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
         sink: &sink,
         connection_id,
         user: &user,
+        membership_ended: &membership_ended,
         capabilities: capabilities.as_ref(),
         state: &state,
     };

@@ -27,7 +27,7 @@ pub use client::{
 pub use entmoot_video::{CaptureSourceKind, CaptureTargetInfo, CaptureThumbnail, WebcamDeviceInfo};
 pub use identity::{ClientIdentity, IdentityError};
 pub use ptt::{GlobalPttListener, PttKey, PttStatus};
-pub use runtime::{ClientCommand, ClientUpdate, run_client_actor};
+pub use runtime::{ClientCommand, ClientUpdate, Departure, ListedInvite, run_client_actor};
 pub use storage::{ClientConfig, ClientProfileStore, SavedInputMode, SavedServer, StorageError};
 pub use update::{AvailableUpdate, CURRENT_VERSION, UpdateStatus};
 pub use video::{

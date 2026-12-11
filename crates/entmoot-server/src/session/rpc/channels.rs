@@ -23,7 +23,11 @@ impl RpcCtx<'_> {
 
     pub(super) async fn create_channel(&self, req: CreateChannelRequest) -> Reply {
         let user = self.user;
-        if !is_admin_or_owner(user.role) {
+        let role = match self.current_role().await {
+            Ok(role) => role,
+            Err(reply) => return *reply,
+        };
+        if !is_admin_or_owner(role) {
             warn!(user_id = %user.id, "non-admin attempted to create channel");
             return error_payload("FORBIDDEN", "only admins and owners can create channels");
         }
@@ -46,7 +50,11 @@ impl RpcCtx<'_> {
 
     pub(super) async fn update_channel(&self, req: UpdateChannelRequest) -> Reply {
         let user = self.user;
-        if !is_admin_or_owner(user.role) {
+        let role = match self.current_role().await {
+            Ok(role) => role,
+            Err(reply) => return *reply,
+        };
+        if !is_admin_or_owner(role) {
             warn!(user_id = %user.id, channel_id = %req.channel_id, "non-admin attempted to change channel");
             return error_payload("FORBIDDEN", "only admins and owners can change channels");
         }
@@ -77,7 +85,11 @@ impl RpcCtx<'_> {
 
     pub(super) async fn delete_channel(&self, req: DeleteChannelRequest) -> Reply {
         let user = self.user;
-        if !is_admin_or_owner(user.role) {
+        let role = match self.current_role().await {
+            Ok(role) => role,
+            Err(reply) => return *reply,
+        };
+        if !is_admin_or_owner(role) {
             warn!(user_id = %user.id, channel_id = %req.channel_id, "non-admin attempted to delete channel");
             return error_payload("FORBIDDEN", "only admins and owners can delete channels");
         }

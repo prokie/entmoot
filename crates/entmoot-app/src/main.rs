@@ -41,11 +41,13 @@ use iced::{Size, Theme, window};
 #[cfg(test)]
 pub(crate) use message::MentionKey;
 pub(crate) use message::{
-    ActiveStage, DeviceOption, MenuPlace, Message, ParticipantMenu, SettingsPage,
+    ActiveStage, AdminTab, DeviceOption, MenuPlace, Message, ParticipantMenu, SettingsPage,
 };
 #[cfg(test)]
 pub(crate) use state::FullscreenState;
-pub(crate) use state::{ConnectedServerState, EntmootApp, LocalVideoState};
+pub(crate) use state::{
+    AdminDialog, ConfirmRemoval, ConnectedServerState, EntmootApp, LocalVideoState,
+};
 
 pub(crate) const CHAT_TIMELINE_ID: Id = Id::new("chat-timeline");
 /// The message composer, focused again after completing an `@name` in it.

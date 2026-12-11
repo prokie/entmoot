@@ -16,17 +16,19 @@ use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::media::{AudioPacketHeader, MediaHeaderError, VideoFrameHeader, VideoGopHeader};
 use entmoot_proto::wire::{
-    AuthErrorCode, ChannelInfo, ChannelKind, ChatEvent, ChatMessage, ClientAuth,
+    AuthErrorCode, BanInfo, ChannelInfo, ChannelKind, ChatEvent, ChatMessage, ClientAuth,
     ClientCapabilities, ClientEnvelope, ClientHello, CreateChannelRequest, CreateInviteRequest,
     CreateInviteResponse, DeleteChannelRequest, DeleteMessageRequest, EditMessageRequest,
     JoinVoiceRequest, JoinVoiceResponse, KickFromVoiceRequest, LeaveServerRequest,
-    LeaveVoiceRequest, ListChannelsRequest, ListMessagesRequest, ListUsersRequest, MarkReadRequest,
-    MoveVoiceUserRequest, NewAttachment, Ping, ReactionSummary, ReadStateInfo, RequestKeyframe,
-    Role, SendMessageRequest, ServerAuthResponse, ServerChallenge, ServerEnvelope,
-    SetAvatarRequest, SetVoiceStateRequest, StartVideoStreamRequest, StopVideoStreamRequest,
-    SubscribeVideoRequest, ToggleReactionRequest, UnsubscribeVideoRequest, UpdateChannelRequest,
-    UserInfo, VideoStreamInfo, VoiceChannelParticipants, VoiceRoomEvent, client_envelope,
-    server_auth_response, server_envelope,
+    LeaveVoiceRequest, ListBansRequest, ListChannelsRequest, ListInvitesRequest,
+    ListInvitesResponse, ListMessagesRequest, ListUsersRequest, MarkReadRequest,
+    MoveVoiceUserRequest, NewAttachment, Ping, ReactionSummary, ReadStateInfo, RemoveMemberRequest,
+    RequestKeyframe, RevokeInviteRequest, Role, SendMessageRequest, ServerAuthResponse,
+    ServerChallenge, ServerEnvelope, SetAvatarRequest, SetMemberRoleRequest, SetVoiceStateRequest,
+    StartVideoStreamRequest, StopVideoStreamRequest, SubscribeVideoRequest, ToggleReactionRequest,
+    UnbanRequest, UnsubscribeVideoRequest, UpdateChannelRequest, UserInfo, VideoStreamInfo,
+    VoiceChannelParticipants, VoiceRoomEvent, client_envelope, server_auth_response,
+    server_envelope,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -48,11 +50,15 @@ pub enum ServerEvent {
     VoiceChannelParticipants(VoiceChannelParticipants),
     /// A member came online, went offline, joined the server or changed their profile.
     UserUpdated(UserInfo),
-    /// A member left the server. When that is our own user (who left on another connection), the
-    /// server closes this connection soon.
+    /// A member left the server or was removed from it. When that is our own user (who left on
+    /// another connection, or was removed), the server closes this connection soon.
     MemberLeft {
         /// Who left.
         user_id: String,
+        /// The Admin or Owner who removed them, if they did not leave by themselves.
+        removed_by: Option<String>,
+        /// Whether they were banned.
+        banned: bool,
     },
     /// A channel was created, changed or deleted; the complete new channel list.
     ChannelsUpdated(Vec<ChannelInfo>),
@@ -507,6 +513,8 @@ impl ClientSession {
                                     if event_tx
                                         .try_send(ServerEvent::MemberLeft {
                                             user_id: left.user_id,
+                                            removed_by: left.removed_by_user_id,
+                                            banned: left.banned,
                                         })
                                         .is_err()
                                     {
@@ -860,6 +868,114 @@ impl ClientSession {
             server_envelope::Payload::MoveVoiceUser(_) => Ok(()),
             other => Err(ClientError::UnexpectedResponse(format!(
                 "expected MoveVoiceUserResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Removes `user_id` from the server, banning them with `ban` (requires Admin or Owner
+    /// role; Owners can remove anyone but themselves, Admins only Members).
+    pub async fn remove_member(
+        &mut self,
+        user_id: impl Into<String>,
+        ban: bool,
+    ) -> Result<(), ClientError> {
+        match self
+            .request(client_envelope::Payload::RemoveMember(
+                RemoveMemberRequest {
+                    user_id: user_id.into(),
+                    ban,
+                },
+            ))
+            .await?
+        {
+            server_envelope::Payload::RemoveMember(_) => Ok(()),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected RemoveMemberResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Gives `user_id` `role` and returns them as they are now (requires Admin or Owner role;
+    /// Owners can give anyone but themselves any role, Admins only make Members into Admins).
+    pub async fn set_member_role(
+        &mut self,
+        user_id: impl Into<String>,
+        role: Role,
+    ) -> Result<UserInfo, ClientError> {
+        match self
+            .request(client_envelope::Payload::SetMemberRole(
+                SetMemberRoleRequest {
+                    user_id: user_id.into(),
+                    role: role as i32,
+                },
+            ))
+            .await?
+        {
+            server_envelope::Payload::SetMemberRole(resp) => resp.user.ok_or_else(|| {
+                ClientError::UnexpectedResponse("SetMemberRoleResponse missing user".into())
+            }),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected SetMemberRoleResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Lists the invites that can still be used, newest first (requires Admin or Owner role;
+    /// Admins see no invites for Owners).
+    pub async fn list_invites(&mut self) -> Result<ListInvitesResponse, ClientError> {
+        match self
+            .request(client_envelope::Payload::ListInvites(ListInvitesRequest {}))
+            .await?
+        {
+            server_envelope::Payload::ListInvites(resp) => Ok(resp),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected ListInvitesResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Deletes the invite `code`, so nobody can join with it any more (requires Admin or Owner
+    /// role; only Owners can revoke invites for Owners).
+    pub async fn revoke_invite(&mut self, code: impl Into<String>) -> Result<(), ClientError> {
+        match self
+            .request(client_envelope::Payload::RevokeInvite(
+                RevokeInviteRequest { code: code.into() },
+            ))
+            .await?
+        {
+            server_envelope::Payload::RevokeInvite(_) => Ok(()),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected RevokeInviteResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Lists the people banned from the server, most recently banned first (requires Admin or
+    /// Owner role).
+    pub async fn list_bans(&mut self) -> Result<Vec<BanInfo>, ClientError> {
+        match self
+            .request(client_envelope::Payload::ListBans(ListBansRequest {}))
+            .await?
+        {
+            server_envelope::Payload::ListBans(resp) => Ok(resp.bans),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected ListBansResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Lifts the ban on `user_id` (requires Admin or Owner role). They still need a new invite
+    /// to come back.
+    pub async fn unban(&mut self, user_id: impl Into<String>) -> Result<(), ClientError> {
+        match self
+            .request(client_envelope::Payload::Unban(UnbanRequest {
+                user_id: user_id.into(),
+            }))
+            .await?
+        {
+            server_envelope::Payload::Unban(_) => Ok(()),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected UnbanResponse, got {other:?}"
             ))),
         }
     }

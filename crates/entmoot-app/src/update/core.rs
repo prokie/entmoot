@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use entmoot_client_core::{
-    ClientCommand, ClientUpdate, UpdateStatus, VideoTelemetrySnapshot, VoiceTelemetrySnapshot,
+    ClientCommand, ClientUpdate, Departure, UpdateStatus, VideoTelemetrySnapshot,
+    VoiceTelemetrySnapshot,
 };
 use entmoot_proto::wire::{ChannelKind, UserInfo, VideoStreamKind, VoiceChannelParticipants};
 use iced::Task;
@@ -188,6 +189,8 @@ impl EntmootApp {
                     voice_user_drag: None,
                     share_dialog: None,
                     confirm_leave: false,
+                    confirm_removal: None,
+                    admin_dialog: None,
                     server_menu_open: false,
                     participant_menu: None,
                     profile: None,
@@ -255,9 +258,20 @@ impl EntmootApp {
             ClientUpdate::LeftServer {
                 server_name,
                 saved_servers,
+                departure,
             } => {
                 self.saved_servers = saved_servers;
-                self.show_toast(format!("You left {server_name}."));
+                match departure {
+                    Departure::Left => self.show_toast(format!("You left {server_name}.")),
+                    Departure::Removed => {
+                        self.error_banner = Some(format!(
+                            "You were removed from {server_name}. A new invite brings you back."
+                        ));
+                    }
+                    Departure::Banned => {
+                        self.error_banner = Some(format!("You were banned from {server_name}."));
+                    }
+                }
             }
             ClientUpdate::SavedServerRemoved {
                 server_name,
@@ -311,17 +325,23 @@ impl EntmootApp {
             ClientUpdate::MemberLeft { user_id } => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.users.retain(|u| u.id != user_id);
+                    conn.confirm_removal.take_if(|c| c.user_id == user_id);
                 }
                 self.sync_images();
             }
             ClientUpdate::UserUpdated(user) => {
                 let renamed = self.connected.as_mut().map(|conn| {
                     if user.id == conn.self_user.id {
-                        // Another device of ours may have renamed us; we stay online here.
+                        // Another device of ours may have renamed us, or an admin changed our
+                        // role; we stay online here.
                         conn.self_user = UserInfo {
                             online: true,
                             ..user.clone()
                         };
+                        if !conn.can_manage_channels() {
+                            conn.admin_dialog = None;
+                            conn.confirm_removal = None;
+                        }
                     }
                     let renamed = conn.chat.set_members(std::slice::from_ref(&user));
                     match conn.users.iter_mut().find(|u| u.id == user.id) {
@@ -619,6 +639,24 @@ impl EntmootApp {
             ClientUpdate::InviteCreated { uri } => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.latest_invite = Some(uri.to_string());
+                }
+            }
+            ClientUpdate::InvitesListed(invites) => {
+                if let Some(dialog) = self
+                    .connected
+                    .as_mut()
+                    .and_then(|conn| conn.admin_dialog.as_mut())
+                {
+                    dialog.invites = Some(invites);
+                }
+            }
+            ClientUpdate::BansListed(bans) => {
+                if let Some(dialog) = self
+                    .connected
+                    .as_mut()
+                    .and_then(|conn| conn.admin_dialog.as_mut())
+                {
+                    dialog.bans = Some(bans);
                 }
             }
             ClientUpdate::MessagesLoaded {

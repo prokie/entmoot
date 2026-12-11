@@ -30,6 +30,7 @@ pub(super) enum Icon {
     ScreenShare,
     Server,
     Settings,
+    Shield,
     Unplug,
     User,
     UserPlus,
@@ -42,7 +43,7 @@ pub(super) enum Icon {
 impl Icon {
     /// Every icon.
     #[cfg(test)]
-    const ALL: [Self; 30] = [
+    const ALL: [Self; 31] = [
         Self::AudioLines,
         Self::Bell,
         Self::ChevronDown,
@@ -66,6 +67,7 @@ impl Icon {
         Self::ScreenShare,
         Self::Server,
         Self::Settings,
+        Self::Shield,
         Self::Unplug,
         Self::User,
         Self::UserPlus,
@@ -102,6 +104,7 @@ impl Icon {
             Self::ScreenShare => include_bytes!("../../assets/icons/screen-share.svg"),
             Self::Server => include_bytes!("../../assets/icons/server.svg"),
             Self::Settings => include_bytes!("../../assets/icons/settings.svg"),
+            Self::Shield => include_bytes!("../../assets/icons/shield.svg"),
             Self::Unplug => include_bytes!("../../assets/icons/unplug.svg"),
             Self::User => include_bytes!("../../assets/icons/user.svg"),
             Self::UserPlus => include_bytes!("../../assets/icons/user-plus.svg"),

@@ -596,18 +596,24 @@ impl EntmootApp {
                 u.online,
             );
             roster = roster.push(
-                row![
-                    face,
-                    text(&u.display_name).size(13).color(if u.online {
-                        theme::TEXT_PRIMARY
-                    } else {
-                        theme::TEXT_MUTED
-                    }),
-                    Space::new().width(Length::Fill),
-                    text(role_tag).size(11).color(theme::TEXT_MUTED),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                button(
+                    row![
+                        face,
+                        text(&u.display_name).size(13).color(if u.online {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
+                        Space::new().width(Length::Fill),
+                        text(role_tag).size(11).color(theme::TEXT_MUTED),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([3, 4])
+                .width(Length::Fill)
+                .style(theme::channel_button(false))
+                .on_press(Message::ShowProfile(Some(u.id.clone()))),
             );
         }
 

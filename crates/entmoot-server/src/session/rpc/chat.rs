@@ -78,10 +78,14 @@ impl RpcCtx<'_> {
     }
 
     pub(super) async fn delete_message(&self, req: DeleteMessageRequest) -> Reply {
+        let role = match self.current_role().await {
+            Ok(role) => role,
+            Err(reply) => return *reply,
+        };
         match self
             .state
             .db
-            .delete_message(&req.message_id, &self.user.id, self.user.role)
+            .delete_message(&req.message_id, &self.user.id, role)
             .await
         {
             Ok(channel_id) => {

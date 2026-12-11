@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use entmoot_proto::wire::server_envelope::Payload;
 use entmoot_proto::wire::{
@@ -37,6 +38,8 @@ pub(super) struct EventBridge {
     pub(super) conn: quinn::Connection,
     pub(super) connection_id: u64,
     pub(super) user_id: String,
+    /// Set once our user stops being a member, so the control loop answers no more requests.
+    pub(super) membership_ended: Arc<AtomicBool>,
     /// The control stream writer.
     pub(super) outbound_tx: mpsc::Sender<ServerEnvelope>,
     /// Events of the voice room this connection is in.
@@ -164,16 +167,28 @@ impl EventBridge {
                     self.presence.members.insert(user.id.clone());
                     (Payload::UserUpdated(user), false)
                 }
-                MemberUpdate::Left { user_id } => {
+                MemberUpdate::Left { user_id, removal } => {
                     self.presence.members.remove(&user_id);
                     let we_left = user_id == self.user_id;
-                    (Payload::MemberLeft(MemberLeft { user_id }), we_left)
+                    let (removed_by_user_id, banned) = match removal {
+                        Some(r) => (Some(r.by_user_id), r.banned),
+                        None => (None, false),
+                    };
+                    let left = MemberLeft {
+                        user_id,
+                        removed_by_user_id,
+                        banned,
+                    };
+                    (Payload::MemberLeft(left), we_left)
                 }
             };
+            if we_left {
+                self.membership_ended.store(true, Ordering::Relaxed);
+            }
             self.send(payload).await?;
             if we_left {
-                // Our user left, here or on another connection, and is no longer a member. The
-                // client should close the connection when it reads that.
+                // Our user left or was removed, here or on another connection, and is no longer
+                // a member. The client should close the connection when it reads that.
                 let _ = tokio::time::timeout(LEFT_SERVER_CLOSE_GRACE, self.conn.closed()).await;
                 info!(
                     connection_id = self.connection_id,
@@ -239,6 +254,7 @@ fn resync_members(members: &HashSet<String>, users: Vec<UserInfo>) -> Vec<Member
         .filter(|id| !current.contains(id.as_str()))
         .map(|id| MemberUpdate::Left {
             user_id: id.clone(),
+            removal: None,
         })
         .collect();
     users
@@ -300,7 +316,8 @@ mod tests {
                 MemberUpdate::Updated(member("alice")),
                 MemberUpdate::Updated(member("carol")),
                 MemberUpdate::Left {
-                    user_id: "bob".to_string()
+                    user_id: "bob".to_string(),
+                    removal: None,
                 },
             ]
         );

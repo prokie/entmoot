@@ -29,6 +29,8 @@ enum AuthErrorCode {
   AUTH_ERROR_INVITE_EXHAUSTED = 6;
   AUTH_ERROR_INVALID_DISPLAY_NAME = 7;
   AUTH_ERROR_INTERNAL = 8;
+  // The key was banned from the server; no invite lets it join until an admin unbans it.
+  AUTH_ERROR_BANNED = 9;
 }
 
 message ClientCapabilities {
@@ -183,11 +185,96 @@ message LeaveServerRequest {}
 
 message LeaveServerResponse {}
 
-// A member left the server, pushed to every connected client (the leaver's other connections
-// included); clients remove them from their member list.
+// A member left the server or was removed from it, pushed to every connected client (the
+// member's own connections included, which the server then closes); clients remove them from
+// their member list.
 message MemberLeft {
   string user_id = 1;
+  // Set when an Admin or Owner removed them with `RemoveMemberRequest`: who did it.
+  optional string removed_by_user_id = 2;
+  // They were removed with a ban.
+  bool banned = 3;
 }
+
+// Removes a member from the server (Admin/Owner only). Owners can remove anyone but themselves,
+// Admins only Members. It is as if the member had left: their messages stay, every client gets
+// `member_left` naming who removed them, and the server closes the member's connections. A new
+// invite brings them back, unless `ban` is set: then no invite does until they are unbanned.
+message RemoveMemberRequest {
+  string user_id = 1;
+  bool ban = 2;
+}
+
+message RemoveMemberResponse {}
+
+// Gives a member another role (Admin/Owner only). Owners can give anyone but themselves any
+// role; Admins can only make Members into Admins. Every client gets the member's
+// `user_updated`, and the new role applies to the member's requests at once.
+message SetMemberRoleRequest {
+  string user_id = 1;
+  Role role = 2;
+}
+
+message SetMemberRoleResponse {
+  UserInfo user = 1;
+}
+
+// An invite that can still be used.
+message InviteInfo {
+  string code = 1;
+  Role role = 2;
+  // 0 means unlimited uses.
+  uint32 max_uses = 3;
+  uint32 uses = 4;
+  optional int64 expires_at_ms = 5;
+  // Absent for invites the server made itself, such as the first owner's.
+  optional string created_by_user_id = 6;
+  int64 created_at_ms = 7;
+}
+
+// Lists the invites that can still be used, newest first (Admin/Owner only). Admins see only
+// invites for Members and Admins.
+message ListInvitesRequest {}
+
+message ListInvitesResponse {
+  repeated InviteInfo invites = 1;
+  // As in `CreateInviteResponse`.
+  string public_host = 2;
+  uint32 public_port = 3;
+}
+
+// Deletes an invite, so nobody can join with it any more (Admin/Owner only; only Owners can
+// revoke invites for Owners). People who already joined with it stay.
+message RevokeInviteRequest {
+  string code = 1;
+}
+
+message RevokeInviteResponse {}
+
+// Someone banned from the server.
+message BanInfo {
+  string user_id = 1;
+  // Their name when they were banned.
+  string display_name = 2;
+  bytes public_key = 3;
+  // Absent if who banned them is unknown.
+  optional string banned_by_user_id = 4;
+  int64 banned_at_ms = 5;
+}
+
+// Lists the people banned from the server, most recently banned first (Admin/Owner only).
+message ListBansRequest {}
+
+message ListBansResponse {
+  repeated BanInfo bans = 1;
+}
+
+// Lifts a ban (Admin/Owner only). It does not make them a member again: they need a new invite.
+message UnbanRequest {
+  string user_id = 1;
+}
+
+message UnbanResponse {}
 
 // Sets the caller's avatar from an uploaded PNG, JPEG, GIF or WebP image. The server crops it
 // to a square, stores it as a WebP at most 256 pixels wide, and pushes the caller's
@@ -589,6 +676,12 @@ message ClientEnvelope {
     SetAvatarRequest set_avatar = 24;
     KickFromVoiceRequest kick_from_voice = 25;
     MoveVoiceUserRequest move_voice_user = 26;
+    RemoveMemberRequest remove_member = 27;
+    SetMemberRoleRequest set_member_role = 28;
+    ListInvitesRequest list_invites = 29;
+    RevokeInviteRequest revoke_invite = 30;
+    ListBansRequest list_bans = 31;
+    UnbanRequest unban = 32;
   }
 }
 
@@ -630,5 +723,11 @@ message ServerEnvelope {
     SetAvatarResponse set_avatar = 30;
     KickFromVoiceResponse kick_from_voice = 31;
     MoveVoiceUserResponse move_voice_user = 32;
+    RemoveMemberResponse remove_member = 33;
+    SetMemberRoleResponse set_member_role = 34;
+    ListInvitesResponse list_invites = 35;
+    RevokeInviteResponse revoke_invite = 36;
+    ListBansResponse list_bans = 37;
+    UnbanResponse unban = 38;
   }
 }

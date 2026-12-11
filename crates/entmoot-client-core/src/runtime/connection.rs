@@ -19,7 +19,7 @@ use crate::storage::SavedServer;
 use crate::video::capabilities_to_proto;
 
 use super::voice::{ActiveVoice, capped_voice_bitrate_kbps};
-use super::{ActorState, ClientUpdate, UpdateSender};
+use super::{ActorState, ClientUpdate, Departure, UpdateSender};
 
 /// Delays before successive reconnect attempts; the last one repeats.
 const RECONNECT_DELAYS: [Duration; 6] = [
@@ -387,7 +387,8 @@ impl ActorState {
             return;
         }
         if let Some(conn) = self.servers.viewed.take() {
-            self.finish_leaving(conn, Slot::Viewed).await;
+            self.finish_leaving(conn, Slot::Viewed, Departure::Left)
+                .await;
         }
     }
 
@@ -424,15 +425,25 @@ impl ActorState {
                     self.update_tx.emit(ClientUpdate::UserUpdated(user)).await;
                 }
             }
-            Some(ServerEvent::MemberLeft { user_id }) => {
+            Some(ServerEvent::MemberLeft {
+                user_id,
+                removed_by,
+                banned,
+            }) => {
                 let we_left = self
                     .servers
                     .get_mut(slot)
                     .is_some_and(|conn| conn.session.self_user().id == user_id);
                 if we_left {
-                    // On another device; the server closes this connection soon.
+                    // On another device, or an admin removed us; the server closes this
+                    // connection soon.
+                    let departure = match (removed_by, banned) {
+                        (None, _) => Departure::Left,
+                        (Some(_), false) => Departure::Removed,
+                        (Some(_), true) => Departure::Banned,
+                    };
                     if let Some(conn) = self.servers.take(slot) {
-                        self.finish_leaving(conn, slot).await;
+                        self.finish_leaving(conn, slot, departure).await;
                     }
                 } else if viewed {
                     debug!(%user_id, "member left the server");
@@ -449,10 +460,16 @@ impl ActorState {
         }
     }
 
-    /// Closes `conn`, the server in `slot`, which we left, and removes it from the saved servers.
-    async fn finish_leaving(&mut self, conn: ActiveConnection, slot: Slot) {
+    /// Closes `conn`, the server in `slot`, which we left or were removed from, and removes it
+    /// from the saved servers.
+    async fn finish_leaving(&mut self, conn: ActiveConnection, slot: Slot, departure: Departure) {
         let server_name = conn.session.server_name().to_string();
-        info!(server = %server_name, ?slot, "left the server");
+        match departure {
+            Departure::Left => info!(server = %server_name, ?slot, "left the server"),
+            Departure::Removed | Departure::Banned => {
+                info!(server = %server_name, ?slot, ?departure, "removed from the server");
+            }
+        }
         if self.config.remove_server(&conn.host, conn.port)
             && let Err(e) = self.store.save_config(&self.config)
         {
@@ -468,6 +485,7 @@ impl ActorState {
             .emit(ClientUpdate::LeftServer {
                 server_name,
                 saved_servers: self.config.servers.clone(),
+                departure,
             })
             .await;
         if slot == Slot::Viewed {

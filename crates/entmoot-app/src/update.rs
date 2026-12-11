@@ -24,8 +24,8 @@ use iced::{Task, clipboard, window};
 use crate::channel_dialog::{ChannelDialog, ChannelDialogMsg, DialogOutcome};
 use crate::channel_drag::ChannelDrag;
 use crate::mentions;
-use crate::message::{ActiveStage, Message};
-use crate::state::{EntmootApp, VoiceUserDrag};
+use crate::message::{ActiveStage, AdminTab, Message};
+use crate::state::{AdminDialog, ConfirmRemoval, EntmootApp, VoiceUserDrag};
 use crate::{CHANNEL_NAME_INPUT_ID, COMPOSER_INPUT_ID, RESTART_AFTER_EXIT};
 
 impl EntmootApp {
@@ -207,6 +207,65 @@ impl EntmootApp {
                     }
                 }
             }
+            Message::SetMemberRole { user_id, role } => {
+                if let Some(conn) = self.connected.as_ref()
+                    && conn.assignable_roles(&user_id).contains(&role)
+                {
+                    self.send_cmd(ClientCommand::SetMemberRole { user_id, role });
+                }
+            }
+            Message::AskRemoveMember { user_id, ban } => {
+                if let Some(conn) = self.connected.as_mut()
+                    && conn.can_manage_member(&user_id)
+                {
+                    conn.participant_menu = None;
+                    conn.profile = None;
+                    conn.confirm_removal = Some(ConfirmRemoval { user_id, ban });
+                }
+            }
+            Message::CancelRemoveMember => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.confirm_removal = None;
+                }
+            }
+            Message::ConfirmRemoveMember => {
+                if let Some(conn) = self.connected.as_mut()
+                    && let Some(ConfirmRemoval { user_id, ban }) = conn.confirm_removal.take()
+                    && conn.can_manage_member(&user_id)
+                {
+                    self.send_cmd(ClientCommand::RemoveMember { user_id, ban });
+                }
+            }
+            Message::ShowAdminDialog(open) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.server_menu_open = false;
+                    conn.admin_dialog =
+                        (open && conn.can_manage_channels()).then_some(AdminDialog {
+                            tab: AdminTab::Invites,
+                            invites: None,
+                            bans: None,
+                        });
+                    if conn.admin_dialog.is_some() {
+                        self.send_cmd(ClientCommand::ListInvites);
+                        self.send_cmd(ClientCommand::ListBans);
+                    }
+                }
+            }
+            Message::ShowAdminTab(tab) => {
+                if let Some(dialog) = self
+                    .connected
+                    .as_mut()
+                    .and_then(|conn| conn.admin_dialog.as_mut())
+                {
+                    dialog.tab = tab;
+                }
+            }
+            Message::CopyListedInvite(uri) => {
+                self.show_toast("Invite URI copied to clipboard");
+                return clipboard::write(uri);
+            }
+            Message::RevokeInvite(code) => self.send_cmd(ClientCommand::RevokeInvite { code }),
+            Message::Unban(user_id) => self.send_cmd(ClientCommand::Unban { user_id }),
             Message::ConfirmLeaveServer => {
                 if let Some(conn) = self.connected.as_mut()
                     && std::mem::take(&mut conn.confirm_leave)

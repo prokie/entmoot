@@ -12,8 +12,8 @@ use entmoot_proto::wire::{
     ReadStateInfo, Role, UserInfo,
 };
 use rand::Rng;
-use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+use sqlx::{Row, SqliteConnection};
 use ulid::{Generator as UlidGenerator, Ulid};
 
 /// Maximum permitted length of a single chat message in Unicode scalar values.
@@ -75,16 +75,18 @@ pub enum ChatDbError {
     Internal(String),
 }
 
-/// Why [`Database::leave_server`] failed.
+/// Why a member could not leave, be removed or get another role.
 #[derive(Debug)]
-pub enum LeaveServerError {
-    /// The member is the server's last owner, who cannot leave.
+pub enum MemberError {
+    /// They are not a member (any more).
+    NotMember,
+    /// They are the server's last owner, who must stay one.
     LastOwner,
     /// Underlying SQLite failure.
     Sqlx(sqlx::Error),
 }
 
-impl From<sqlx::Error> for LeaveServerError {
+impl From<sqlx::Error> for MemberError {
     fn from(value: sqlx::Error) -> Self {
         Self::Sqlx(value)
     }
@@ -165,6 +167,21 @@ pub struct InviteRow {
     pub max_uses: u32,
     pub uses: u32,
     pub expires_at_ms: Option<i64>,
+    /// Who created it; `None` for invites the server made itself.
+    pub created_by: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Someone banned from the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BanRow {
+    pub user_id: String,
+    /// Their name when they were banned.
+    pub display_name: String,
+    pub public_key: Vec<u8>,
+    /// Who banned them, if known.
+    pub banned_by: Option<String>,
+    pub banned_at_ms: i64,
 }
 
 #[derive(Clone)]
@@ -226,7 +243,7 @@ impl Database {
 
         if user_count == 0 {
             let existing_owner_invite = sqlx::query(
-                "SELECT code, role, max_uses, uses, expires_at_ms \
+                "SELECT code, role, created_by, max_uses, uses, expires_at_ms, created_at_ms \
                  FROM invites \
                  WHERE role = ?1 AND (max_uses = 0 OR uses < max_uses) \
                  ORDER BY created_at_ms DESC LIMIT 1",
@@ -509,42 +526,141 @@ impl Database {
             max_uses,
             uses: 0,
             expires_at_ms,
+            created_by: created_by.map(str::to_string),
+            created_at_ms: now_ms,
         })
+    }
+
+    /// The invites that can still be used and grant at most `max_role`, newest first.
+    pub async fn list_invites(&self, max_role: Role) -> Result<Vec<InviteRow>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT code, role, created_by, max_uses, uses, expires_at_ms, created_at_ms \
+             FROM invites \
+             WHERE role <= ?1 AND (max_uses = 0 OR uses < max_uses) \
+                 AND (expires_at_ms IS NULL OR expires_at_ms > ?2) \
+             ORDER BY created_at_ms DESC, code ASC",
+        )
+        .bind(max_role as i32)
+        .bind(unix_now_ms())
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(row_to_invite).collect())
+    }
+
+    /// The invite with this code, used up or not.
+    pub async fn find_invite(&self, code: &str) -> Result<Option<InviteRow>, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT code, role, created_by, max_uses, uses, expires_at_ms, created_at_ms \
+             FROM invites WHERE code = ?1",
+        )
+        .bind(code)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.as_ref().map(row_to_invite))
+    }
+
+    /// Deletes the invite with this code. Returns false if there was none.
+    pub async fn delete_invite(&self, code: &str) -> Result<bool, sqlx::Error> {
+        let deleted = sqlx::query("DELETE FROM invites WHERE code = ?1")
+            .bind(code)
+            .execute(&self.pool)
+            .await?;
+        Ok(deleted.rows_affected() > 0)
     }
 
     /// Stops `user_id` from being a member and drops their read markers. Their messages and
     /// reactions stay. Leaving again does nothing.
-    pub async fn leave_server(&self, user_id: &str) -> Result<(), LeaveServerError> {
+    pub async fn leave_server(&self, user_id: &str) -> Result<(), MemberError> {
         let mut tx = self.pool.begin().await?;
-        // One statement, so two owners leaving at once cannot both see the other one stay.
-        let left = sqlx::query(
-            "UPDATE users SET left_at_ms = ?1 \
-             WHERE id = ?2 AND left_at_ms IS NULL AND (role != ?3 OR EXISTS ( \
-                 SELECT 1 FROM users o \
-                 WHERE o.role = ?3 AND o.left_at_ms IS NULL AND o.id != ?2))",
-        )
-        .bind(unix_now_ms())
-        .bind(user_id)
-        .bind(Role::Owner as i32)
-        .execute(&mut *tx)
-        .await?;
-        if left.rows_affected() == 0 {
-            let still_member: Option<String> =
-                sqlx::query_scalar("SELECT id FROM users WHERE id = ?1 AND left_at_ms IS NULL")
-                    .bind(user_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            return match still_member {
-                Some(_) => Err(LeaveServerError::LastOwner),
-                None => Ok(()),
-            };
+        match end_membership(&mut tx, user_id).await {
+            Ok(()) => {}
+            Err(MemberError::NotMember) => return Ok(()),
+            Err(e) => return Err(e),
         }
-        sqlx::query("DELETE FROM read_states WHERE user_id = ?1")
-            .bind(user_id)
-            .execute(&mut *tx)
-            .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Removes member `user_id` as if they had left (see [`Self::leave_server`]). With `ban`,
+    /// their key also cannot join again until [`Self::unban`].
+    pub async fn remove_member(
+        &self,
+        user_id: &str,
+        removed_by: &str,
+        ban: bool,
+    ) -> Result<(), MemberError> {
+        let mut tx = self.pool.begin().await?;
+        end_membership(&mut tx, user_id).await?;
+        if ban {
+            sqlx::query(
+                "INSERT INTO bans (user_id, banned_by, banned_at_ms) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (user_id) DO UPDATE SET \
+                     banned_by = excluded.banned_by, banned_at_ms = excluded.banned_at_ms",
+            )
+            .bind(user_id)
+            .bind(removed_by)
+            .bind(unix_now_ms())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Gives member `user_id` `role`, and returns them as they are now. The server's last owner
+    /// keeps their role.
+    pub async fn set_member_role(&self, user_id: &str, role: Role) -> Result<UserRow, MemberError> {
+        // One statement, so two owners demoting each other at once cannot both see the other
+        // one stay an owner.
+        let row = sqlx::query(
+            "UPDATE users SET role = ?2 \
+             WHERE id = ?1 AND left_at_ms IS NULL AND (?2 = ?3 OR role != ?3 OR EXISTS ( \
+                 SELECT 1 FROM users o \
+                 WHERE o.role = ?3 AND o.left_at_ms IS NULL AND o.id != ?1)) \
+             RETURNING id, public_key, display_name, role, created_at_ms, avatar_blob_hash",
+        )
+        .bind(user_id)
+        .bind(role as i32)
+        .bind(Role::Owner as i32)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some(row) => Ok(row_to_user(&row)),
+            None => {
+                let mut conn = self.pool.acquire().await?;
+                Err(unchanged_member_error(&mut conn, user_id).await?)
+            }
+        }
+    }
+
+    /// Everyone banned from the server, most recently banned first.
+    pub async fn list_bans(&self) -> Result<Vec<BanRow>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT b.user_id, u.display_name, u.public_key, b.banned_by, b.banned_at_ms \
+             FROM bans b JOIN users u ON u.id = b.user_id \
+             ORDER BY b.banned_at_ms DESC, b.user_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| BanRow {
+                user_id: r.get("user_id"),
+                display_name: r.get("display_name"),
+                public_key: r.get("public_key"),
+                banned_by: r.get("banned_by"),
+                banned_at_ms: r.get("banned_at_ms"),
+            })
+            .collect())
+    }
+
+    /// Lifts the ban on `user_id`. Returns false if they were not banned.
+    pub async fn unban(&self, user_id: &str) -> Result<bool, sqlx::Error> {
+        let deleted = sqlx::query("DELETE FROM bans WHERE user_id = ?1")
+            .bind(user_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(deleted.rows_affected() > 0)
     }
 
     /// Atomically validates and consumes an invite code and registers the new Ed25519 identity.
@@ -560,8 +676,20 @@ impl Database {
         let mut tx = self.pool.begin().await?;
         let now_ms = unix_now_ms();
 
+        // No invite lets a banned key back in.
+        let banned: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM bans b JOIN users u ON u.id = b.user_id WHERE u.public_key = ?1",
+        )
+        .bind(pubkey)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if banned.is_some() {
+            return Ok(Err(AuthErrorCode::AuthErrorBanned));
+        }
+
         let invite_row = sqlx::query(
-            "SELECT code, role, max_uses, uses, expires_at_ms FROM invites WHERE code = ?1",
+            "SELECT code, role, created_by, max_uses, uses, expires_at_ms, created_at_ms \
+             FROM invites WHERE code = ?1",
         )
         .bind(invite_code)
         .fetch_optional(&mut *tx)
@@ -1146,6 +1274,47 @@ fn row_to_chat_message(row: &sqlx::sqlite::SqliteRow) -> ChatMessage {
     }
 }
 
+/// Ends `user_id`'s membership and drops their read markers.
+async fn end_membership(conn: &mut SqliteConnection, user_id: &str) -> Result<(), MemberError> {
+    // One statement, so two owners leaving at once cannot both see the other one stay.
+    let left = sqlx::query(
+        "UPDATE users SET left_at_ms = ?1 \
+         WHERE id = ?2 AND left_at_ms IS NULL AND (role != ?3 OR EXISTS ( \
+             SELECT 1 FROM users o \
+             WHERE o.role = ?3 AND o.left_at_ms IS NULL AND o.id != ?2))",
+    )
+    .bind(unix_now_ms())
+    .bind(user_id)
+    .bind(Role::Owner as i32)
+    .execute(&mut *conn)
+    .await?;
+    if left.rows_affected() == 0 {
+        return Err(unchanged_member_error(conn, user_id).await?);
+    }
+    sqlx::query("DELETE FROM read_states WHERE user_id = ?1")
+        .bind(user_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Why an update guarded against leaving the server without an owner changed nothing for
+/// `user_id`: they are not a member, or they are its last owner.
+async fn unchanged_member_error(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+) -> Result<MemberError, sqlx::Error> {
+    let still_member: Option<String> =
+        sqlx::query_scalar("SELECT id FROM users WHERE id = ?1 AND left_at_ms IS NULL")
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    Ok(match still_member {
+        Some(_) => MemberError::LastOwner,
+        None => MemberError::NotMember,
+    })
+}
+
 fn generate_invite_code() -> String {
     let mut raw = [0u8; 16];
     rand::rng().fill_bytes(&mut raw);
@@ -1202,6 +1371,8 @@ fn row_to_invite(row: &sqlx::sqlite::SqliteRow) -> InviteRow {
         max_uses: max_uses.max(0) as u32,
         uses: uses.max(0) as u32,
         expires_at_ms: row.get("expires_at_ms"),
+        created_by: row.get("created_by"),
+        created_at_ms: row.get("created_at_ms"),
     }
 }
 
@@ -1284,7 +1455,7 @@ mod tests {
         // The last owner cannot leave.
         assert!(matches!(
             db.leave_server(&owner.id).await,
-            Err(LeaveServerError::LastOwner)
+            Err(MemberError::LastOwner)
         ));
 
         db.leave_server(&bob.id).await.unwrap();
@@ -1338,8 +1509,188 @@ mod tests {
         db.leave_server(&owner.id).await.unwrap();
         assert!(matches!(
             db.leave_server(&co_owner.id).await,
-            Err(LeaveServerError::LastOwner)
+            Err(MemberError::LastOwner)
         ));
+    }
+
+    /// A database with its first owner, who joined with the bootstrap invite and key `[1; 32]`.
+    async fn db_with_owner(dir: &Path) -> (Database, UserRow) {
+        let db = Database::open(&dir.join("entmoot.db")).await.unwrap();
+        let bootstrap = db.ensure_defaults().await.unwrap().unwrap();
+        let owner = db
+            .register_user_with_invite(&[1u8; 32], "Owner", &bootstrap.code)
+            .await
+            .unwrap()
+            .unwrap();
+        (db, owner)
+    }
+
+    #[tokio::test]
+    async fn removed_members_rejoin_with_an_invite_unless_banned() {
+        let dir = tempdir().unwrap();
+        let (db, owner) = db_with_owner(dir.path()).await;
+        let invite = db.create_invite(Role::Member, None, 0, 0).await.unwrap();
+        let bob = db
+            .register_user_with_invite(&[2u8; 32], "Bob", &invite.code)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Removed without a ban, Bob is no member until an invite brings him back.
+        db.remove_member(&bob.id, &owner.id, false).await.unwrap();
+        assert!(db.find_user_by_id(&bob.id).await.unwrap().is_none());
+        assert!(matches!(
+            db.remove_member(&bob.id, &owner.id, false).await,
+            Err(MemberError::NotMember)
+        ));
+        assert!(db.list_bans().await.unwrap().is_empty());
+        db.register_user_with_invite(&[2u8; 32], "Bob", &invite.code)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Banned, no invite brings him back, and trying does not use the invite up.
+        db.remove_member(&bob.id, &owner.id, true).await.unwrap();
+        let single_use = db.create_invite(Role::Member, None, 1, 0).await.unwrap();
+        assert_eq!(
+            db.register_user_with_invite(&[2u8; 32], "Bob", &single_use.code)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            AuthErrorCode::AuthErrorBanned
+        );
+        assert_eq!(
+            db.find_invite(&single_use.code)
+                .await
+                .unwrap()
+                .unwrap()
+                .uses,
+            0
+        );
+        let bans = db.list_bans().await.unwrap();
+        assert_eq!(bans.len(), 1);
+        assert_eq!(
+            (
+                bans[0].user_id.as_str(),
+                bans[0].display_name.as_str(),
+                bans[0].public_key.as_slice(),
+                bans[0].banned_by.as_deref(),
+            ),
+            (
+                bob.id.as_str(),
+                "Bob",
+                &[2u8; 32][..],
+                Some(owner.id.as_str())
+            )
+        );
+
+        // Unbanned, he still needs an invite, and the same one now works.
+        assert!(db.unban(&bob.id).await.unwrap());
+        assert!(!db.unban(&bob.id).await.unwrap());
+        assert!(db.find_user_by_pubkey(&[2u8; 32]).await.unwrap().is_none());
+        let back = db
+            .register_user_with_invite(&[2u8; 32], "Bob", &single_use.code)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(back.id, bob.id);
+
+        // The last owner cannot be removed, even by another member's request.
+        assert!(matches!(
+            db.remove_member(&owner.id, &bob.id, true).await,
+            Err(MemberError::LastOwner)
+        ));
+        assert!(db.list_bans().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn roles_change_but_the_server_keeps_an_owner() {
+        let dir = tempdir().unwrap();
+        let (db, owner) = db_with_owner(dir.path()).await;
+        let invite = db.create_invite(Role::Owner, None, 0, 0).await.unwrap();
+        let co = db
+            .register_user_with_invite(&[2u8; 32], "Co", &invite.code)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let demoted = db.set_member_role(&co.id, Role::Admin).await.unwrap();
+        assert_eq!(
+            (demoted.id.as_str(), demoted.role),
+            (co.id.as_str(), Role::Admin)
+        );
+        assert_eq!(
+            db.find_user_by_id(&co.id).await.unwrap().unwrap().role,
+            Role::Admin
+        );
+
+        // The only owner keeps the role; once there is another, they may give it up.
+        assert!(matches!(
+            db.set_member_role(&owner.id, Role::Member).await,
+            Err(MemberError::LastOwner)
+        ));
+        db.set_member_role(&co.id, Role::Owner).await.unwrap();
+        db.set_member_role(&owner.id, Role::Member).await.unwrap();
+        assert!(matches!(
+            db.set_member_role(&co.id, Role::Admin).await,
+            Err(MemberError::LastOwner)
+        ));
+        // Making the last owner an owner again changes nothing and is allowed.
+        db.set_member_role(&co.id, Role::Owner).await.unwrap();
+
+        db.leave_server(&owner.id).await.unwrap();
+        assert!(matches!(
+            db.set_member_role(&owner.id, Role::Admin).await,
+            Err(MemberError::NotMember)
+        ));
+    }
+
+    #[tokio::test]
+    async fn usable_invites_are_listed_up_to_a_role_and_revoked_ones_stop_working() {
+        let dir = tempdir().unwrap();
+        let (db, owner) = db_with_owner(dir.path()).await;
+        let member = db
+            .create_invite(Role::Member, Some(&owner.id), 0, 3600)
+            .await
+            .unwrap();
+        let admin = db.create_invite(Role::Admin, None, 2, 0).await.unwrap();
+        let owners = db.create_invite(Role::Owner, None, 1, 0).await.unwrap();
+        let used_up = db.create_invite(Role::Member, None, 1, 0).await.unwrap();
+        db.register_user_with_invite(&[2u8; 32], "Bob", &used_up.code)
+            .await
+            .unwrap()
+            .unwrap();
+        let expired = db.create_invite(Role::Member, None, 0, 0).await.unwrap();
+        sqlx::query("UPDATE invites SET expires_at_ms = 1 WHERE code = ?1")
+            .bind(&expired.code)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+
+        let codes = |invites: Vec<InviteRow>| -> HashSet<String> {
+            invites.into_iter().map(|i| i.code).collect()
+        };
+        assert_eq!(
+            codes(db.list_invites(Role::Admin).await.unwrap()),
+            HashSet::from([member.code.clone(), admin.code.clone()])
+        );
+        assert_eq!(
+            codes(db.list_invites(Role::Owner).await.unwrap()),
+            HashSet::from([member.code.clone(), admin.code.clone(), owners.code.clone()])
+        );
+        let listed = db.find_invite(&member.code).await.unwrap().unwrap();
+        assert_eq!(listed.created_by.as_deref(), Some(owner.id.as_str()));
+        assert!(listed.expires_at_ms.is_some());
+
+        assert!(db.delete_invite(&member.code).await.unwrap());
+        assert!(!db.delete_invite(&member.code).await.unwrap());
+        assert_eq!(
+            db.register_user_with_invite(&[3u8; 32], "Carol", &member.code)
+                .await
+                .unwrap()
+                .unwrap_err(),
+            AuthErrorCode::AuthErrorInvalidInvite
+        );
     }
 
     fn names(channels: &[ChannelRow], kind: ChannelKind) -> Vec<&str> {

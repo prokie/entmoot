@@ -79,7 +79,11 @@ impl RpcCtx<'_> {
     /// cannot remove Owners.
     pub(super) async fn kick_from_voice(&self, req: KickFromVoiceRequest) -> Reply {
         let actor = self.user;
-        if !is_admin_or_owner(actor.role) {
+        let role = match self.current_role().await {
+            Ok(role) => role,
+            Err(reply) => return *reply,
+        };
+        if !is_admin_or_owner(role) {
             warn!(user_id = %actor.id, target_user_id = %req.user_id, "non-admin attempted to kick from voice");
             return error_payload(
                 "FORBIDDEN",
@@ -98,7 +102,7 @@ impl RpcCtx<'_> {
             Err(e) => return db_err_payload(&actor.id, "kick from voice", e),
         };
         // Roles are numbered by rank: Member < Admin < Owner.
-        if (target.role as i32) > (actor.role as i32) {
+        if (target.role as i32) > (role as i32) {
             warn!(user_id = %actor.id, target_user_id = %target.id, "admin attempted to kick an owner from voice");
             return error_payload("FORBIDDEN", "admins cannot remove owners from voice");
         }
@@ -115,7 +119,11 @@ impl RpcCtx<'_> {
     /// Owners only, and Admins cannot move Owners.
     pub(super) async fn move_voice_user(&self, req: MoveVoiceUserRequest) -> Reply {
         let actor = self.user;
-        if !is_admin_or_owner(actor.role) {
+        let role = match self.current_role().await {
+            Ok(role) => role,
+            Err(reply) => return *reply,
+        };
+        if !is_admin_or_owner(role) {
             warn!(user_id = %actor.id, target_user_id = %req.user_id, "non-admin attempted to move member in voice");
             return error_payload(
                 "FORBIDDEN",
@@ -134,7 +142,7 @@ impl RpcCtx<'_> {
             Err(e) => return db_err_payload(&actor.id, "move voice user", e),
         };
         // Roles are numbered by rank: Member < Admin < Owner.
-        if (target.role as i32) > (actor.role as i32) {
+        if (target.role as i32) > (role as i32) {
             warn!(user_id = %actor.id, target_user_id = %target.id, "admin attempted to move an owner in voice");
             return error_payload(
                 "FORBIDDEN",

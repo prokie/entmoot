@@ -16,7 +16,7 @@ async fn next_member_event(session: &mut ClientSession) -> Result<UserInfo, Stri
             .expect("event stream closed unexpectedly")
         {
             ServerEvent::UserUpdated(user) => return Ok(user),
-            ServerEvent::MemberLeft { user_id } => return Err(user_id),
+            ServerEvent::MemberLeft { user_id, .. } => return Err(user_id),
             ServerEvent::VoiceChannelParticipants(_) | ServerEvent::Chat(_) => {}
             other => panic!("expected a member event, got {other:?}"),
         }
@@ -69,7 +69,7 @@ async fn members_leave_the_server_and_need_an_invite_to_return() {
             .await
             .expect("the server must close the other device's connection")
         {
-            Some(ServerEvent::MemberLeft { user_id }) => assert_eq!(user_id, bob_user_id),
+            Some(ServerEvent::MemberLeft { user_id, .. }) => assert_eq!(user_id, bob_user_id),
             Some(_) => {}
             None => break,
         }

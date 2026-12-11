@@ -8,7 +8,7 @@ use entmoot_audio::{NoiseSuppressionMode, SoundEffect};
 use entmoot_client_core::{
     ClientCommand, ClientUpdate, PttKey, SavedInputMode, StreamQuality, UploadId,
 };
-use entmoot_proto::wire::{AttachmentInfo, ChannelKind, VideoStreamKind};
+use entmoot_proto::wire::{AttachmentInfo, ChannelKind, Role, VideoStreamKind};
 use iced::keyboard;
 use iced::widget::markdown;
 use iced::window;
@@ -83,6 +83,15 @@ pub(crate) struct ParticipantMenu {
     pub(crate) place: MenuPlace,
 }
 
+/// A tab of the Invites & Bans dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdminTab {
+    /// The invites that can still be used.
+    Invites,
+    /// The people banned from the server.
+    Bans,
+}
+
 /// Which main view fills the stage while connected to a server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActiveStage {
@@ -138,6 +147,31 @@ pub(crate) enum Message {
     ShowProfile(Option<String>),
     /// Removes the member with this user ID from their voice channel (Admins and Owners).
     KickFromVoice(String),
+    /// Gives a member another role (Admins and Owners).
+    SetMemberRole {
+        user_id: String,
+        role: Role,
+    },
+    /// Opens the dialog confirming that we remove the member with this user ID from the server,
+    /// banning them with `ban`.
+    AskRemoveMember {
+        user_id: String,
+        ban: bool,
+    },
+    /// Closes that dialog without removing them.
+    CancelRemoveMember,
+    /// Removes the member, as confirmed in its dialog.
+    ConfirmRemoveMember,
+    /// Opens (`true`) or closes the Invites & Bans dialog (Admins and Owners).
+    ShowAdminDialog(bool),
+    /// Shows a tab of the Invites & Bans dialog.
+    ShowAdminTab(AdminTab),
+    /// Copies the URI of an invite listed in the Invites & Bans dialog.
+    CopyListedInvite(String),
+    /// Revokes the invite with this code.
+    RevokeInvite(String),
+    /// Lifts the ban on the person with this user ID.
+    Unban(String),
     /// Leaves the viewed server, as confirmed in its dialog.
     ConfirmLeaveServer,
     /// Opens the dialog confirming that we remove the saved server at this index, without

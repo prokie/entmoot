@@ -90,6 +90,16 @@ Each link carries the server's certificate fingerprint. The app saves the server
 
 Anyone can leave with **Leave Server** under the server's name. They need a new invite to come back, and their messages stay. The last owner can't leave, so give someone else an owner invite first.
 
+### Managing members and invites
+
+Owners and admins manage members from their profile cards: click someone in the member list, or right-click them in voice and pick **View Profile**. Owners can do this to anyone but themselves; admins only to members.
+
+- **Role** changes take effect at once, without reconnecting. Admins can make members admins; only owners can make owners or take a role away. The server always keeps at least one owner.
+- **Remove from Server** works like leaving: they need a new invite to come back, and their messages stay.
+- **Ban** removes them too, but no invite lets them back in until the ban is lifted.
+
+**Invites & Bans** under the server's name lists every invite that can still be used, with its uses and expiry, and every ban. Revoke a leaked invite there, or lift a ban. Admins don't see owner invites. A ban follows the person's identity key, so someone banned can still come back with a new identity and an invite that still works. If that happens, revoke the invites that may have leaked.
+
 ## 5. Install the app
 
 - **Windows:** download `entmoot-<version>-windows-x64.zip` from the [releases page](https://github.com/prokie/entmoot/releases), unzip it anywhere and run `entmoot-app.exe`. The app isn't code-signed yet, so Windows SmartScreen asks first: click **More info**, then **Run anyway**.

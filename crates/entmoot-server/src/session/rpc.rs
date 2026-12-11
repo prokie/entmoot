@@ -4,8 +4,10 @@ mod channels;
 mod chat;
 mod media;
 mod members;
+mod moderation;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use entmoot_net::framing::{FramingError, read_proto};
 use entmoot_proto::wire::client_envelope::Payload as Request;
@@ -24,7 +26,8 @@ use crate::db::{UserRow, unix_now_us};
 pub(super) enum SessionEnd {
     /// The client finished the stream or the connection is going away.
     Closed,
-    /// The client left the server, and the reply saying so is queued.
+    /// The client's user left the server or was removed from it; any reply saying so is
+    /// queued.
     LeftServer,
 }
 
@@ -36,7 +39,11 @@ pub(super) struct RpcCtx<'a> {
     pub(super) video_tx: &'a mpsc::Sender<ViewerVideoMessage>,
     pub(super) sink: &'a Arc<dyn DatagramSink>,
     pub(super) connection_id: u64,
+    /// The user as they authenticated. Their role may have changed since: see
+    /// [`RpcCtx::current_role`].
     pub(super) user: &'a UserRow,
+    /// Set once the user stops being a member, on this connection or another.
+    pub(super) membership_ended: &'a AtomicBool,
     pub(super) capabilities: Option<&'a ClientCapabilities>,
     pub(super) state: &'a ServerState,
 }
@@ -52,6 +59,11 @@ pub(super) async fn control_loop(
             Err(FramingError::UnexpectedEof) => return Ok(SessionEnd::Closed),
             Err(e) => return Err(e),
         };
+        if ctx.membership_ended.load(Ordering::Relaxed) {
+            // Removed or left elsewhere: nothing more is done for them while the connection
+            // closes.
+            return Ok(SessionEnd::LeftServer);
+        }
         let reply_to = envelope.request_id;
         let Some(reply) = ctx.handle(envelope.payload).await else {
             continue;
@@ -91,6 +103,12 @@ impl RpcCtx<'_> {
             Request::SetAvatar(req) => self.set_avatar(req).await,
             Request::CreateInvite(req) => self.create_invite(req).await,
             Request::LeaveServer(_) => self.leave_server().await,
+            Request::RemoveMember(req) => self.remove_member(req).await,
+            Request::SetMemberRole(req) => self.set_member_role(req).await,
+            Request::ListInvites(_) => self.list_invites().await,
+            Request::RevokeInvite(req) => self.revoke_invite(req).await,
+            Request::ListBans(_) => self.list_bans().await,
+            Request::Unban(req) => self.unban(req).await,
 
             Request::SendMessage(req) => self.send_message(req).await,
             Request::ListMessages(req) => self.list_messages(req).await,
@@ -114,6 +132,20 @@ impl RpcCtx<'_> {
             }
         };
         Some(reply)
+    }
+
+    /// The caller's role now, which an Admin or Owner may have changed since they
+    /// authenticated. Errs with the reply to send when they are no longer a member or the
+    /// database failed.
+    async fn current_role(&self) -> Result<Role, Box<Reply>> {
+        match self.state.db.find_user_by_id(&self.user.id).await {
+            Ok(Some(user)) => Ok(user.role),
+            Ok(None) => Err(Box::new(error_payload(
+                "FORBIDDEN",
+                "you are no longer a member of this server",
+            ))),
+            Err(e) => Err(Box::new(db_err_payload(&self.user.id, "read role", e))),
+        }
     }
 }
 

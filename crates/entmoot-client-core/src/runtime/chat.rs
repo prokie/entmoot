@@ -289,7 +289,7 @@ impl ActorState {
 ///
 /// A server owner usually connects through `127.0.0.1`, which is useless to anyone else, while
 /// a member connecting from outside knows a working address even if the owner never set one.
-fn invite_address(
+pub(super) fn invite_address(
     public_host: &str,
     public_port: u32,
     connected_host: &str,

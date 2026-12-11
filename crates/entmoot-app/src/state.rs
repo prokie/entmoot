@@ -5,15 +5,15 @@ use std::time::Instant;
 
 use entmoot_audio::{AudioAppSource, AudioDeviceInfo, MicTestSnapshot, VoiceDspConfig};
 use entmoot_client_core::{
-    CaptureTargetInfo, ClientCommand, PttKey, PttStatus, SavedInputMode, SavedServer,
+    CaptureTargetInfo, ClientCommand, ListedInvite, PttKey, PttStatus, SavedInputMode, SavedServer,
     StreamQuality, UpdateStatus, UploadId, VideoFrameSlot, VideoTelemetrySnapshot,
     VoiceTelemetrySnapshot, WebcamDeviceInfo,
 };
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::CertFingerprint;
 use entmoot_proto::wire::{
-    AttachmentInfo, ChannelInfo, ChannelKind, Role, UserInfo, VideoStreamInfo, VideoStreamKind,
-    VoiceParticipant,
+    AttachmentInfo, BanInfo, ChannelInfo, ChannelKind, Role, UserInfo, VideoStreamInfo,
+    VideoStreamKind, VoiceParticipant,
 };
 use iced::{Task, window};
 use tokio::sync::mpsc;
@@ -23,7 +23,7 @@ use crate::channel_dialog::ChannelDialog;
 use crate::channel_drag::ChannelDrag;
 use crate::chat::ChatStore;
 use crate::mentions::{self, MentionPick};
-use crate::message::{ActiveStage, Message, ParticipantMenu, SettingsPage};
+use crate::message::{ActiveStage, AdminTab, Message, ParticipantMenu, SettingsPage};
 use crate::share_dialog::ShareDialog;
 use crate::stats::RateMeter;
 use crate::video_stage::VideoStageState;
@@ -82,6 +82,24 @@ impl StatusToast {
     }
 }
 
+/// The dialog confirming that we remove a member from the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConfirmRemoval {
+    pub(crate) user_id: String,
+    /// Whether they are banned too.
+    pub(crate) ban: bool,
+}
+
+/// The Invites & Bans dialog, with the viewed server's invites and bans as last listed.
+#[derive(Debug, Clone)]
+pub(crate) struct AdminDialog {
+    pub(crate) tab: AdminTab,
+    /// The invites that can still be used; `None` until the core lists them.
+    pub(crate) invites: Option<Vec<ListedInvite>>,
+    /// The people banned; `None` until the core lists them.
+    pub(crate) bans: Option<Vec<BanInfo>>,
+}
+
 /// A paste into the composer: the channel's draft before it and after it.
 pub(crate) struct ComposerPaste {
     pub(crate) channel_id: String,
@@ -132,6 +150,10 @@ pub(crate) struct ConnectedServerState {
     pub(crate) share_dialog: Option<ShareDialog>,
     /// Whether the dialog confirming that we leave this server is open.
     pub(crate) confirm_leave: bool,
+    /// The dialog confirming that we remove or ban a member, while open.
+    pub(crate) confirm_removal: Option<ConfirmRemoval>,
+    /// The Invites & Bans dialog, while open.
+    pub(crate) admin_dialog: Option<AdminDialog>,
     /// Whether the server menu under the sidebar's server name is open.
     pub(crate) server_menu_open: bool,
     /// The voice participant menu, while open.
@@ -238,6 +260,35 @@ impl ConnectedServerState {
                 .iter()
                 .find(|u| u.id == user_id)
                 .is_some_and(|u| u.role <= self.self_user.role)
+    }
+
+    /// Whether we may remove `user_id` from the server or change their role: Owners anyone,
+    /// Admins only Members, and nobody themselves. The server checks the same.
+    pub(crate) fn can_manage_member(&self, user_id: &str) -> bool {
+        let own = Role::try_from(self.self_user.role).unwrap_or(Role::Member);
+        user_id != self.self_user.id
+            && self
+                .users
+                .iter()
+                .find(|u| u.id == user_id)
+                .is_some_and(|u| match own {
+                    Role::Owner => true,
+                    Role::Admin => u.role == Role::Member as i32,
+                    Role::Member => false,
+                })
+    }
+
+    /// The roles we may give `user_id`, lowest first; none if we may not change theirs.
+    /// Admins can make Members into Admins, Owners give anyone any role.
+    pub(crate) fn assignable_roles(&self, user_id: &str) -> &'static [Role] {
+        if !self.can_manage_member(user_id) {
+            return &[];
+        }
+        match Role::try_from(self.self_user.role) {
+            Ok(Role::Owner) => &[Role::Member, Role::Admin, Role::Owner],
+            Ok(Role::Admin) => &[Role::Member, Role::Admin],
+            _ => &[],
+        }
     }
 
     /// Whether we may drag `user_id` between voice channels: anyone can drag themselves, and

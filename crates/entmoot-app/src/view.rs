@@ -1,6 +1,7 @@
 //! View layer: the window shell (server rail, channel sidebar, voice bar, main stage) and the
 //! screens it hosts.
 
+mod admin;
 mod avatar;
 mod channel_dialog;
 mod chat;
@@ -249,6 +250,16 @@ impl EntmootApp {
                 Self::view_leave_server_dialog(conn),
                 Message::ShowLeaveServer(false),
             ),
+            Some(conn) if let Some(confirm) = &conn.confirm_removal => modal(
+                shell,
+                Self::view_remove_member_dialog(conn, confirm),
+                Message::CancelRemoveMember,
+            ),
+            Some(conn) if let Some(dialog) = &conn.admin_dialog => modal(
+                shell,
+                Self::view_admin_dialog(conn, dialog),
+                Message::ShowAdminDialog(false),
+            ),
             Some(conn) if let Some(user_id) = &conn.profile => modal(
                 shell,
                 self.view_member_profile(conn, user_id),
@@ -275,7 +286,7 @@ impl EntmootApp {
     }
 
     /// The menu under the sidebar's server name: the server's address and connection state,
-    /// then invite, disconnect and leave.
+    /// then invite, the Invites & Bans dialog for Admins and Owners, disconnect and leave.
     fn view_server_menu(conn: &ConnectedServerState) -> Element<'_, Message> {
         let reconnecting = conn.reconnect_attempt.is_some();
         let status = if reconnecting {
@@ -297,36 +308,44 @@ impl EntmootApp {
         .align_y(Alignment::Center)
         .padding([6, 10]);
 
-        container(
-            column![
-                details,
-                menu_divider(),
-                menu_item(
-                    Icon::UserPlus,
-                    "Invite People",
-                    false,
-                    Some(Message::CreateInvitePressed)
-                ),
-                menu_item(
-                    Icon::Unplug,
-                    "Disconnect",
-                    false,
-                    Some(Message::DisconnectPressed)
-                ),
-                menu_divider(),
-                menu_item(
-                    Icon::LogOut,
-                    "Leave Server",
-                    true,
-                    (!reconnecting).then_some(Message::ShowLeaveServer(true)),
-                ),
-            ]
-            .spacing(4),
-        )
-        .padding(6)
-        .width(SIDEBAR_WIDTH - 2.0 * SIDEBAR_PADDING)
-        .style(theme::menu_style)
-        .into()
+        let mut items = column![
+            details,
+            menu_divider(),
+            menu_item(
+                Icon::UserPlus,
+                "Invite People",
+                false,
+                Some(Message::CreateInvitePressed)
+            ),
+        ]
+        .spacing(4);
+        if conn.can_manage_channels() {
+            items = items.push(menu_item(
+                Icon::Shield,
+                "Invites & Bans",
+                false,
+                (!reconnecting).then_some(Message::ShowAdminDialog(true)),
+            ));
+        }
+        items = items
+            .push(menu_item(
+                Icon::Unplug,
+                "Disconnect",
+                false,
+                Some(Message::DisconnectPressed),
+            ))
+            .push(menu_divider())
+            .push(menu_item(
+                Icon::LogOut,
+                "Leave Server",
+                true,
+                (!reconnecting).then_some(Message::ShowLeaveServer(true)),
+            ));
+        container(items)
+            .padding(6)
+            .width(SIDEBAR_WIDTH - 2.0 * SIDEBAR_PADDING)
+            .style(theme::menu_style)
+            .into()
     }
 
     /// Asks to confirm that we leave `conn`'s server, or says why we may not.

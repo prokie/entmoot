@@ -19,6 +19,7 @@ mod avatar;
 mod chat;
 mod connection;
 mod messages;
+mod moderation;
 mod video;
 mod voice;
 
@@ -41,7 +42,7 @@ use self::avatar::AvatarEvent;
 use self::connection::{ActiveConnection, ReconnectDone, Servers, Slot, next_server_event};
 use self::video::{LocalStream, PendingPublish};
 
-pub use self::messages::{ClientCommand, ClientUpdate};
+pub use self::messages::{ClientCommand, ClientUpdate, Departure, ListedInvite};
 
 /// Internal channels carrying results from background worker tasks back into the actor loop.
 struct InternalSenders {
@@ -365,6 +366,14 @@ impl ActorState {
             } => self.update_channel(channel_id, changes).await,
             ClientCommand::DeleteChannel { channel_id } => self.delete_channel(channel_id).await,
             ClientCommand::KickFromVoice { user_id } => self.kick_from_voice(user_id).await,
+            ClientCommand::RemoveMember { user_id, ban } => self.remove_member(user_id, ban).await,
+            ClientCommand::SetMemberRole { user_id, role } => {
+                self.set_member_role(user_id, role).await;
+            }
+            ClientCommand::ListInvites => self.list_invites().await,
+            ClientCommand::RevokeInvite { code } => self.revoke_invite(code).await,
+            ClientCommand::ListBans => self.list_bans().await,
+            ClientCommand::Unban { user_id } => self.unban(user_id).await,
             ClientCommand::MoveVoiceUser {
                 user_id,
                 target_channel_id,

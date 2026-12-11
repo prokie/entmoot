@@ -173,6 +173,7 @@ pub(super) async fn authenticate(
             {
                 Ok(Ok(new_user)) => new_user,
                 Ok(Err(code)) => {
+                    warn!(?code, "refused to register a new key");
                     send_auth_err(send, code, auth_error_message(code)).await?;
                     return Ok(None);
                 }
@@ -305,6 +306,7 @@ fn auth_error_message(code: AuthErrorCode) -> &'static str {
         AuthErrorCode::AuthErrorInvalidInvite => "invite code does not exist",
         AuthErrorCode::AuthErrorInviteExpired => "invite code has expired",
         AuthErrorCode::AuthErrorInviteExhausted => "invite code has no remaining uses",
+        AuthErrorCode::AuthErrorBanned => "you are banned from this server",
         _ => "authentication failed",
     }
 }

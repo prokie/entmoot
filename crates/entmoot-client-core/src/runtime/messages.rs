@@ -10,8 +10,9 @@ use entmoot_audio::{
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::wire::{
-    ChannelInfo, ChannelKind, ChatEvent, ChatMessage, NewAttachment, ReadStateInfo, Role, UserInfo,
-    VideoStreamInfo, VideoStreamKind, VoiceChannelParticipants, VoiceParticipant,
+    BanInfo, ChannelInfo, ChannelKind, ChatEvent, ChatMessage, InviteInfo, NewAttachment,
+    ReadStateInfo, Role, UserInfo, VideoStreamInfo, VideoStreamKind, VoiceChannelParticipants,
+    VoiceParticipant,
 };
 use entmoot_video::{CaptureTargetInfo, CaptureThumbnail, VideoCapabilities, WebcamDeviceInfo};
 
@@ -24,6 +25,26 @@ use crate::video::{
     ScreenShareConfig, StreamQuality, VideoFrameSlot, VideoTelemetrySnapshot, WebcamShareConfig,
 };
 use crate::voice::VoiceTelemetrySnapshot;
+
+/// How we stopped being a member of a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Departure {
+    /// We left, here or on another device.
+    Left,
+    /// An Admin or Owner removed us; a new invite brings us back.
+    Removed,
+    /// An Admin or Owner banned us; no invite brings us back until they lift the ban.
+    Banned,
+}
+
+/// An invite that can still be used, as [`ClientUpdate::InvitesListed`] lists it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListedInvite {
+    /// The invite as the server describes it.
+    pub info: InviteInfo,
+    /// The `entmoot://` URI joining with it, as [`ClientUpdate::InviteCreated`] gives one.
+    pub uri: InviteUri,
+}
 
 /// Commands issued by the UI layer into the headless client actor.
 #[derive(Debug, Clone)]
@@ -116,6 +137,40 @@ pub enum ClientCommand {
         user_id: String,
         /// Destination voice channel ID.
         target_channel_id: String,
+    },
+    /// Remove a member from the viewed server, banning them with `ban` (Admin/Owner only; Owners
+    /// can remove anyone but themselves, Admins only Members).
+    RemoveMember {
+        /// Who to remove.
+        user_id: String,
+        /// Whether to ban them too, so no invite brings them back until they are unbanned.
+        ban: bool,
+    },
+    /// Give a member of the viewed server another role (Admin/Owner only; Owners can give anyone
+    /// but themselves any role, Admins only make Members into Admins).
+    SetMemberRole {
+        /// Whose role to change.
+        user_id: String,
+        /// Their new role.
+        role: Role,
+    },
+    /// List the viewed server's usable invites (Admin/Owner only). Answered with
+    /// [`ClientUpdate::InvitesListed`].
+    ListInvites,
+    /// Delete an invite of the viewed server so nobody can join with it any more (Admin/Owner
+    /// only). Answered with [`ClientUpdate::InvitesListed`].
+    RevokeInvite {
+        /// The invite's code.
+        code: String,
+    },
+    /// List the people banned from the viewed server (Admin/Owner only). Answered with
+    /// [`ClientUpdate::BansListed`].
+    ListBans,
+    /// Lift a ban on the viewed server (Admin/Owner only). Answered with
+    /// [`ClientUpdate::BansListed`].
+    Unban {
+        /// Who to unban.
+        user_id: String,
     },
     /// Request the server to mint a new invite code (Admin/Owner only).
     CreateInvite {
@@ -375,14 +430,16 @@ pub enum ClientUpdate {
         /// Optional human-readable disconnect reason.
         reason: Option<String>,
     },
-    /// We left a server, here or on another device, and are disconnected from it: after
-    /// [`Self::Disconnected`] for the viewed server, or [`Self::VoiceLeft`] for one kept for a
-    /// voice call.
+    /// We left a server, here or on another device, or were removed from it, and are
+    /// disconnected from it: after [`Self::Disconnected`] for the viewed server, or
+    /// [`Self::VoiceLeft`] for one kept for a voice call.
     LeftServer {
         /// The server's name.
         server_name: String,
         /// The saved servers, without that one.
         saved_servers: Vec<SavedServer>,
+        /// Whether we left or were removed.
+        departure: Departure,
     },
     /// A saved server was removed with [`ClientCommand::RemoveSavedServer`].
     SavedServerRemoved {
@@ -530,6 +587,12 @@ pub enum ClientUpdate {
         /// Ready-to-share TOFU-pinned invite URI.
         uri: InviteUri,
     },
+    /// The viewed server's usable invites, newest first, after [`ClientCommand::ListInvites`]
+    /// or [`ClientCommand::RevokeInvite`].
+    InvitesListed(Vec<ListedInvite>),
+    /// The people banned from the viewed server, most recently banned first, after
+    /// [`ClientCommand::ListBans`] or [`ClientCommand::Unban`].
+    BansListed(Vec<BanInfo>),
     /// Page of historical messages fetched for a text channel.
     MessagesLoaded {
         /// Channel whose messages were loaded.
