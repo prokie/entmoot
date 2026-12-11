@@ -11,12 +11,12 @@ use entmoot_proto::{
     MAX_SOUNDBOARD_DURATION_MS, MAX_SOUNDBOARD_FILE_BYTES, MAX_SOUNDBOARD_NAME_CHARS,
     MAX_SOUNDBOARD_SOUNDS, is_valid_soundboard_name,
 };
-use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
 use tokio::sync::{Mutex, watch};
 use tracing::{error, warn};
 
@@ -190,45 +190,50 @@ pub fn inspect_audio_clip(path: &Path) -> Result<u32, String> {
     let file = File::open(path).map_err(|e| format!("failed to open audio blob: {e}"))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
-    let probed = symphonia::default::get_probe()
-        .format(
+    let mut format = symphonia::default::get_probe()
+        .probe(
             &Hint::new(),
             mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )
         .map_err(|e| format!("unsupported audio format: {e}"))?;
 
-    let mut format = probed.format;
     let track = format
-        .default_track()
-        .filter(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .default_track(TrackType::Audio)
+        .filter(|t| t.codec_params.as_ref().is_some_and(|p| p.is_audio()))
         .or_else(|| {
             format
                 .tracks()
                 .iter()
-                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+                .find(|t| t.codec_params.as_ref().is_some_and(|p| p.is_audio()))
         })
         .ok_or_else(|| "file contains no supported audio track".to_string())?;
 
     let track_id = track.id;
-    let codec_params = track.codec_params.clone();
-    if let Some(rate) = codec_params.sample_rate
+    let audio_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|p| p.audio())
+        .ok_or_else(|| "file contains no supported audio track".to_string())?
+        .clone();
+    if let Some(rate) = audio_params.sample_rate
         && !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&rate)
     {
         return Err(format!("unsupported sample rate: {rate} Hz"));
     }
 
     let mut decoder = symphonia::default::get_codecs()
-        .make(&codec_params, &DecoderOptions::default())
+        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
         .map_err(|e| format!("unsupported audio codec: {e}"))?;
 
-    let mut sample_rate = codec_params.sample_rate;
+    let mut sample_rate = audio_params.sample_rate;
     let mut total_frames: u64 = 0;
 
     loop {
         let packet = match format.next_packet() {
-            Ok(pkt) => pkt,
+            Ok(Some(pkt)) => pkt,
+            Ok(None) => break,
             Err(SymphoniaError::IoError(err)) if err.kind() == ErrorKind::UnexpectedEof => break,
             Err(SymphoniaError::ResetRequired) => {
                 decoder.reset();
@@ -237,7 +242,7 @@ pub fn inspect_audio_clip(path: &Path) -> Result<u32, String> {
             Err(e) => return Err(format!("failed to read audio packet: {e}")),
         };
 
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
 
@@ -254,7 +259,7 @@ pub fn inspect_audio_clip(path: &Path) -> Result<u32, String> {
         let rate = match sample_rate {
             Some(r) => r,
             None => {
-                let r = decoded.spec().rate;
+                let r = decoded.spec().rate();
                 if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&r) {
                     return Err(format!("unsupported sample rate: {r} Hz"));
                 }

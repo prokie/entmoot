@@ -8,13 +8,12 @@ use std::io::{Cursor, ErrorKind};
 use std::sync::Arc;
 
 use entmoot_proto::{MAX_SOUNDBOARD_DURATION_MS, MAX_SOUNDBOARD_FILE_BYTES};
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
 use thiserror::Error;
 
 use crate::codec::SAMPLE_RATE;
@@ -82,7 +81,7 @@ pub fn decode_audio_clip(
         return Err(ClipDecodeError::EmptyAudio);
     }
 
-    let cursor = Cursor::new(bytes.to_vec());
+    let cursor = Cursor::new(bytes);
     let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
 
     let mut hint = Hint::new();
@@ -92,45 +91,51 @@ pub fn decode_audio_clip(
         hint.with_extension(ext);
     }
 
-    let probed = symphonia::default::get_probe()
-        .format(
+    let mut format = symphonia::default::get_probe()
+        .probe(
             &hint,
             mss,
-            &FormatOptions::default(),
-            &MetadataOptions::default(),
+            FormatOptions::default(),
+            MetadataOptions::default(),
         )
         .map_err(|err| ClipDecodeError::UnsupportedFormat(err.to_string()))?;
 
-    let mut format = probed.format;
     let track = format
-        .default_track()
-        .filter(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .default_track(TrackType::Audio)
+        .filter(|t| t.codec_params.as_ref().is_some_and(|p| p.is_audio()))
         .or_else(|| {
             format
                 .tracks()
                 .iter()
-                .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+                .find(|t| t.codec_params.as_ref().is_some_and(|p| p.is_audio()))
         })
         .ok_or(ClipDecodeError::NoAudioTrack)?;
 
     let track_id = track.id;
-    let codec_params = track.codec_params.clone();
+    let audio_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|p| p.audio())
+        .ok_or(ClipDecodeError::NoAudioTrack)?
+        .clone();
 
-    if let Some(rate) = codec_params.sample_rate {
+    if let Some(rate) = audio_params.sample_rate {
         validate_sample_rate(rate)?;
     }
 
     let mut decoder = symphonia::default::get_codecs()
-        .make(&codec_params, &DecoderOptions::default())
+        .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
         .map_err(|err| ClipDecodeError::UnsupportedFormat(err.to_string()))?;
 
-    let mut source_rate = codec_params.sample_rate;
+    let mut source_rate = audio_params.sample_rate;
     let mut source_stereo: Vec<f32> = Vec::new();
+    let mut interleaved: Vec<f32> = Vec::new();
     let mut source_frames: u64 = 0;
 
     loop {
         let packet = match format.next_packet() {
-            Ok(pkt) => pkt,
+            Ok(Some(pkt)) => pkt,
+            Ok(None) => break,
             Err(SymphoniaError::IoError(err)) if err.kind() == ErrorKind::UnexpectedEof => break,
             Err(SymphoniaError::ResetRequired) => {
                 decoder.reset();
@@ -139,7 +144,7 @@ pub fn decode_audio_clip(
             Err(err) => return Err(ClipDecodeError::DecodeFailed(err.to_string())),
         };
 
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
 
@@ -153,23 +158,22 @@ pub fn decode_audio_clip(
             Err(err) => return Err(ClipDecodeError::DecodeFailed(err.to_string())),
         };
 
-        let spec = *decoded.spec();
+        let spec = decoded.spec();
         let rate = match source_rate {
             Some(r) => r,
             None => {
-                validate_sample_rate(spec.rate)?;
-                source_rate = Some(spec.rate);
-                spec.rate
+                let r = spec.rate();
+                validate_sample_rate(r)?;
+                source_rate = Some(r);
+                r
             }
         };
-        let channels = spec.channels.count();
+        let channels = spec.channels().count();
         if channels == 0 {
             continue;
         }
 
-        let mut sample_buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
-        sample_buf.copy_interleaved_ref(decoded);
-        let interleaved = sample_buf.samples();
+        decoded.copy_to_vec_interleaved(&mut interleaved);
         let frames = interleaved.len() / channels;
         if frames == 0 {
             continue;
@@ -187,7 +191,7 @@ pub fn decode_audio_clip(
         source_stereo.reserve(frames * 2);
         match channels {
             1 => {
-                for &s in interleaved {
+                for &s in &interleaved {
                     let s = sanitize_sample(s);
                     source_stereo.push(s);
                     source_stereo.push(s);
