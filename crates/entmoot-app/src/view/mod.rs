@@ -13,6 +13,8 @@ mod update;
 mod video;
 mod voice;
 
+use std::time::Instant;
+
 use entmoot_client_core::SavedServer;
 use entmoot_proto::wire::{ChannelKind, VoiceParticipant};
 use iced::widget::button::Button;
@@ -21,7 +23,7 @@ use iced::widget::{
     Column, Row, Space, button, center, column, container, hover, image, mouse_area, opaque,
     progress_bar, row, scrollable, stack, text, text_input, tooltip,
 };
-use iced::{Alignment, Element, Length, Padding, window};
+use iced::{Alignment, Color, Element, Length, Padding, window};
 
 use crate::channel_dialog::ChannelDialogMsg;
 use crate::share_dialog::ShareDialogMsg;
@@ -976,7 +978,11 @@ impl EntmootApp {
 
         if let Some(toast) = &self.status_toast {
             has_banners = true;
-            banners = banners.push(text(toast).size(12).color(theme::SPEAKING_GREEN));
+            let color = Color {
+                a: toast.opacity(Instant::now()),
+                ..theme::SPEAKING_GREEN
+            };
+            banners = banners.push(text(&toast.text).size(12).color(color));
         }
 
         if let Some(conn) = &self.connected

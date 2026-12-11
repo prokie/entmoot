@@ -71,6 +71,10 @@ const CHANNEL_NAME_INPUT_ID: Id = Id::new("channel-name-input");
 
 /// Initial logical size of the main Entmoot window.
 const MAIN_WINDOW_SIZE: Size = Size::new(1180.0, 760.0);
+/// How long a status toast shows before it fades out.
+const TOAST_SHOWN: Duration = Duration::from_secs(4);
+/// How long a status toast takes to fade out.
+const TOAST_FADE: Duration = Duration::from_millis(500);
 /// Initial logical size of the video popout window.
 const POPOUT_WINDOW_SIZE: Size = Size::new(960.0, 600.0);
 /// Minimum logical size of the video popout window (allows compact PiP resizing).
@@ -228,6 +232,8 @@ enum Message {
     CloseImageViewer,
     /// Time to draw the next frames of the animated images on screen.
     AnimationTick(Instant),
+    /// Time to fade the status toast, or to hide it once it has faded.
+    ToastTick(Instant),
     /// A window gained (`true`) or lost focus.
     WindowFocusChanged(window::Id, bool),
     /// Asks where to save an attachment.
@@ -403,6 +409,21 @@ struct MentionPicker {
     dismissed: bool,
 }
 
+/// A short confirmation under the header, such as "Invite URI copied to clipboard", that
+/// fades out after [`TOAST_SHOWN`].
+struct StatusToast {
+    text: String,
+    shown_at: Instant,
+}
+
+impl StatusToast {
+    /// How opaque the toast is at `now`: 1 until it starts fading, then down to 0.
+    fn opacity(&self, now: Instant) -> f32 {
+        let fading = now.saturating_duration_since(self.shown_at + TOAST_SHOWN);
+        1.0 - (fading.as_secs_f32() / TOAST_FADE.as_secs_f32()).min(1.0)
+    }
+}
+
 /// A paste into the composer: the channel's draft before it and after it.
 struct ComposerPaste {
     channel_id: String,
@@ -470,6 +491,9 @@ struct ConnectedServerState {
     composer_paste: Option<ComposerPaste>,
     /// The mention suggestions for the `@name` being typed in the composer.
     mention_picker: MentionPicker,
+    /// The channel whose message goes out once its files finish uploading: Send was pressed
+    /// while they uploaded.
+    send_after_uploads: Option<String>,
     /// While the core reconnects after the connection dropped: the attempt under way (`0`
     /// before the first).
     reconnect_attempt: Option<u32>,
@@ -556,6 +580,8 @@ impl ConnectedServerState {
         let ids: HashSet<&str> = self.channels.iter().map(|c| c.id.as_str()).collect();
         self.chat.retain_channels(|id| ids.contains(id));
         let cancelled = self.uploads.retain_channels(|id| ids.contains(id));
+        self.send_after_uploads
+            .take_if(|id| !ids.contains(id.as_str()));
         self.voice_channel_participants
             .retain(|id, _| ids.contains(id.as_str()));
         if self
@@ -842,7 +868,7 @@ struct EntmootApp {
     /// Per-second rates of the voice and video telemetry counters.
     rates: RateMeter,
     error_banner: Option<String>,
-    status_toast: Option<String>,
+    status_toast: Option<StatusToast>,
     /// Multi-tile video stage layout (grid, spotlight, filmstrip).
     video_stage: VideoStageState,
     /// Video tile shown fullscreen in place of its host window's UI.
@@ -994,6 +1020,15 @@ impl EntmootApp {
         if self.connected.is_some() {
             subs.push(event::listen_with(connected_window_event));
         }
+        // Ticks hide the status toast after a while: slowly until it fades, then every frame.
+        if let Some(toast) = &self.status_toast {
+            let tick = if toast.opacity(Instant::now()) < 1.0 {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(250)
+            };
+            subs.push(iced::time::every(tick).map(Message::ToastTick));
+        }
         // Animations pause while no window of ours has focus.
         if !self.focused_windows.is_empty()
             && let Some(tick) = self
@@ -1004,6 +1039,14 @@ impl EntmootApp {
             subs.push(iced::time::every(tick).map(Message::AnimationTick));
         }
         Subscription::batch(subs)
+    }
+
+    /// Shows `text` under the header until it fades out.
+    fn show_toast(&mut self, text: impl Into<String>) {
+        self.status_toast = Some(StatusToast {
+            text: text.into(),
+            shown_at: Instant::now(),
+        });
     }
 
     fn send_cmd(&self, cmd: ClientCommand) {
@@ -1542,41 +1585,12 @@ impl EntmootApp {
                 {
                     return operation::focus(COMPOSER_INPUT_ID);
                 }
-                let pending = self.connected.as_mut().and_then(|conn| {
-                    // The core drops requests while it reconnects; the draft waits.
-                    if conn.reconnect_attempt.is_some() {
-                        return None;
-                    }
-                    let ch_id = conn.selected_text_channel.clone()?;
-                    // Sending waits until every upload has finished.
-                    if conn.uploads.any_in_progress(&ch_id) {
-                        return None;
-                    }
-                    let attachments = conn.uploads.ready_attachments(&ch_id);
-                    let content = conn.chat.draft(&ch_id).trim().to_string();
-                    if content.is_empty() && attachments.is_empty() {
-                        return None;
-                    }
-                    let picks = conn.chat.take_mention_picks(&ch_id);
-                    let content = mentions::encode(&content, &conn.users, &picks);
-                    conn.chat.set_draft(&ch_id, String::new());
-                    conn.mention_picker = MentionPicker::default();
-                    conn.uploads.clear(&ch_id);
-                    let reply_to_id = conn
-                        .chat
-                        .replying_to
-                        .take()
-                        .filter(|r| r.channel_id == ch_id)
-                        .map(|r| r.message_id);
-                    Some((ch_id, content, reply_to_id, attachments))
-                });
-                if let Some((channel_id, content, reply_to_id, attachments)) = pending {
-                    self.send_cmd(ClientCommand::SendMessage {
-                        channel_id,
-                        content,
-                        reply_to_id,
-                        attachments,
-                    });
+                if let Some(channel_id) = self
+                    .connected
+                    .as_ref()
+                    .and_then(|conn| conn.selected_text_channel.clone())
+                {
+                    self.send_chat(channel_id);
                 }
             }
             Message::PickMention(user_id) => {
@@ -1655,6 +1669,7 @@ impl EntmootApp {
                     .is_some_and(|u| matches!(u.state, attachments::UploadState::Uploading { .. }))
                 {
                     self.send_cmd(ClientCommand::CancelUpload { upload_id });
+                    self.send_after_uploads();
                 }
             }
             Message::FilesHovered(window_id) => {
@@ -1688,6 +1703,15 @@ impl EntmootApp {
                     && conn.image_viewer.take().is_some()
                 {
                     self.sync_images();
+                }
+            }
+            Message::ToastTick(now) => {
+                if self
+                    .status_toast
+                    .as_ref()
+                    .is_some_and(|toast| toast.opacity(now) <= 0.0)
+                {
+                    self.status_toast = None;
                 }
             }
             Message::AnimationTick(now) => {
@@ -1846,7 +1870,7 @@ impl EntmootApp {
             // Mentions are drawn as pills, not links, except in headings.
             Message::MarkdownLinkClicked(uri) if uri.starts_with(mentions::LINK_SCHEME) => {}
             Message::MarkdownLinkClicked(uri) => {
-                self.status_toast = Some(format!("Copied link: {uri}"));
+                self.show_toast(format!("Copied link: {uri}"));
                 return clipboard::write(uri);
             }
             Message::JoinVoiceChannel(channel_id) => {
@@ -2171,7 +2195,7 @@ impl EntmootApp {
             }
             Message::DismissUpdateBanner => self.update_banner_dismissed = true,
             Message::CopyReleaseLink(url) => {
-                self.status_toast = Some("Release link copied to clipboard".into());
+                self.show_toast("Release link copied to clipboard");
                 return clipboard::write(url);
             }
             Message::RefreshDevicesPressed => {
@@ -2299,7 +2323,7 @@ impl EntmootApp {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.latest_invite = None;
                 }
-                self.status_toast = Some("Invite URI copied to clipboard".into());
+                self.show_toast("Invite URI copied to clipboard");
                 return clipboard::write(uri);
             }
             Message::DismissInvite => {
@@ -2562,6 +2586,7 @@ impl EntmootApp {
                     files_hovering: false,
                     composer_paste: None,
                     mention_picker: MentionPicker::default(),
+                    send_after_uploads: None,
                     reconnect_attempt: None,
                 });
 
@@ -2633,14 +2658,14 @@ impl EntmootApp {
                 saved_servers,
             } => {
                 self.saved_servers = saved_servers;
-                self.status_toast = Some(format!("You left {server_name}."));
+                self.show_toast(format!("You left {server_name}."));
             }
             ClientUpdate::SavedServerRemoved {
                 server_name,
                 saved_servers,
             } => {
                 self.saved_servers = saved_servers;
-                self.status_toast = Some(format!("Removed {server_name} from your servers."));
+                self.show_toast(format!("Removed {server_name} from your servers."));
             }
             ClientUpdate::ChannelsUpdated(channels) => {
                 let Some(conn) = self.connected.as_mut() else {
@@ -3008,6 +3033,8 @@ impl EntmootApp {
                 filename,
                 size_bytes,
             } => {
+                let visible =
+                    self.visible_text_channel_id().as_deref() == Some(channel_id.as_str());
                 let Some(conn) = self.connected.as_mut() else {
                     return Task::none();
                 };
@@ -3020,6 +3047,16 @@ impl EntmootApp {
                         "A message can attach at most {} files",
                         attachments::MAX_ATTACHMENTS_PER_MESSAGE
                     ));
+                } else if visible {
+                    // Attaching with the + button, a drop or a paste outside the composer leaves
+                    // it without focus; focus it so Enter sends the files.
+                    return operation::is_focused(COMPOSER_INPUT_ID).then(|focused| {
+                        if focused {
+                            Task::none()
+                        } else {
+                            operation::focus(COMPOSER_INPUT_ID)
+                        }
+                    });
                 }
             }
             ClientUpdate::UploadProgress {
@@ -3034,11 +3071,13 @@ impl EntmootApp {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.uploads.finish(upload_id, Ok(hash));
                 }
+                self.send_after_uploads();
             }
             ClientUpdate::UploadFailed { upload_id, error } => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.uploads.finish(upload_id, Err(error));
                 }
+                self.send_after_uploads();
             }
             ClientUpdate::ImageLoaded { hash, result } => {
                 if let Some(conn) = self.connected.as_mut() {
@@ -3103,6 +3142,70 @@ impl EntmootApp {
     }
 
     /// Uploads `paths` for the visible text channel's next message.
+    /// Sends the composer's message in `ch_id`: its draft (with mentions as tokens), the reply
+    /// it answers and its uploaded files. If files are still uploading, it is sent once they
+    /// have finished instead.
+    fn send_chat(&mut self, ch_id: String) {
+        let pending = self.connected.as_mut().and_then(|conn| {
+            // The core drops requests while it reconnects; the draft waits.
+            if conn.reconnect_attempt.is_some() {
+                return None;
+            }
+            if conn.uploads.any_in_progress(&ch_id) {
+                conn.send_after_uploads = Some(ch_id);
+                return None;
+            }
+            let attachments = conn.uploads.ready_attachments(&ch_id);
+            let content = conn.chat.draft(&ch_id).trim().to_string();
+            if content.is_empty() && attachments.is_empty() {
+                return None;
+            }
+            let picks = conn.chat.take_mention_picks(&ch_id);
+            let content = mentions::encode(&content, &conn.users, &picks);
+            conn.chat.set_draft(&ch_id, String::new());
+            conn.mention_picker = MentionPicker::default();
+            conn.uploads.clear(&ch_id);
+            let reply_to_id = conn
+                .chat
+                .replying_to
+                .take()
+                .filter(|r| r.channel_id == ch_id)
+                .map(|r| r.message_id);
+            Some((ch_id, content, reply_to_id, attachments))
+        });
+        if let Some((channel_id, content, reply_to_id, attachments)) = pending {
+            self.send_cmd(ClientCommand::SendMessage {
+                channel_id,
+                content,
+                reply_to_id,
+                attachments,
+            });
+        }
+    }
+
+    /// Sends the message whose Send was pressed while its files uploaded, once none is still
+    /// uploading. A failed upload cancels it, so the failure stays in the composer to be seen.
+    fn send_after_uploads(&mut self) {
+        let Some(conn) = self.connected.as_mut() else {
+            return;
+        };
+        let Some(ch_id) = conn.send_after_uploads.clone() else {
+            return;
+        };
+        if conn.uploads.any_in_progress(&ch_id) {
+            return;
+        }
+        conn.send_after_uploads = None;
+        let failed = conn
+            .uploads
+            .for_channel(&ch_id)
+            .iter()
+            .any(|u| matches!(u.state, attachments::UploadState::Failed(_)));
+        if !failed {
+            self.send_chat(ch_id);
+        }
+    }
+
     fn attach_files(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -3904,7 +4007,7 @@ mod tests {
         let hosts: Vec<&str> = app.saved_servers.iter().map(|s| s.host.as_str()).collect();
         assert_eq!(hosts, ["10.0.0.2"]);
         assert_eq!(
-            app.status_toast.as_deref(),
+            app.status_toast.as_ref().map(|toast| toast.text.as_str()),
             Some("You left Server 10.0.0.1.")
         );
     }
@@ -4035,6 +4138,89 @@ mod tests {
 
     fn blob(n: u8) -> BlobHash {
         BlobHash::from_bytes([n; 32])
+    }
+
+    #[test]
+    fn sending_while_files_upload_sends_once_they_finish() {
+        let mut app = connected_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let general = ChannelInfo {
+            id: "general".into(),
+            name: "general".into(),
+            kind: ChannelKind::ChannelText as i32,
+            ..ChannelInfo::default()
+        };
+        let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![general])));
+        let started = |upload_id| {
+            core_update(ClientUpdate::UploadStarted {
+                upload_id,
+                channel_id: "general".into(),
+                filename: format!("{upload_id}.png"),
+                size_bytes: 100,
+            })
+        };
+        let queued = |app: &EntmootApp| app.connected.as_ref().unwrap().send_after_uploads.clone();
+        sent_commands(&mut rx);
+
+        // Enter while the image uploads queues the message.
+        let _ = app.update(started(1));
+        let _ = app.update(Message::ChatDraftChanged("look".into()));
+        let _ = app.update(Message::SendChat);
+        assert_eq!(queued(&app), Some("general".into()));
+        let _ = app.view(app.main_window);
+        assert!(sent_commands(&mut rx).is_empty());
+
+        let _ = app.update(core_update(ClientUpdate::UploadFinished {
+            upload_id: 1,
+            hash: blob(1),
+        }));
+        let sent = sent_commands(&mut rx);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ClientCommand::SendMessage { content, attachments, .. }]
+                    if content == "look" && attachments.len() == 1
+            ),
+            "{sent:?}"
+        );
+        assert_eq!(queued(&app), None);
+
+        // A failed upload cancels the queued message, leaving the failure in the composer.
+        let _ = app.update(started(2));
+        let _ = app.update(started(3));
+        let _ = app.update(Message::SendChat);
+        let _ = app.update(core_update(ClientUpdate::UploadFailed {
+            upload_id: 2,
+            error: "too large".into(),
+        }));
+        let _ = app.update(core_update(ClientUpdate::UploadFinished {
+            upload_id: 3,
+            hash: blob(3),
+        }));
+        assert!(sent_commands(&mut rx).is_empty());
+        assert_eq!(queued(&app), None);
+        let conn = app.connected.as_ref().unwrap();
+        assert_eq!(conn.uploads.for_channel("general").len(), 2);
+    }
+
+    #[test]
+    fn status_toasts_fade_out() {
+        let mut app = connected_app();
+        let _ = app.update(Message::CopyInvitePressed("entmoot://invite".into()));
+        let shown_at = app.status_toast.as_ref().unwrap().shown_at;
+        assert_eq!(app.status_toast.as_ref().unwrap().opacity(shown_at), 1.0);
+
+        let _ = app.update(Message::ToastTick(shown_at + TOAST_SHOWN));
+        let half_faded = app
+            .status_toast
+            .as_ref()
+            .unwrap()
+            .opacity(shown_at + TOAST_SHOWN + TOAST_FADE / 2);
+        assert!((half_faded - 0.5).abs() < 0.01, "{half_faded}");
+
+        let _ = app.update(Message::ToastTick(shown_at + TOAST_SHOWN + TOAST_FADE));
+        assert!(app.status_toast.is_none());
     }
 
     #[test]

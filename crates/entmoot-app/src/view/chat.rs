@@ -272,15 +272,16 @@ impl EntmootApp {
         }
 
         let draft = conn.chat.draft(ch_id);
-        let uploading = conn.uploads.any_in_progress(ch_id);
+        // Pressed while files upload, the message goes out once they finish.
+        let queued = conn.send_after_uploads.as_deref() == Some(ch_id);
         let has_files = uploads
             .iter()
-            .any(|u| matches!(u.state, UploadState::Ready(_)));
+            .any(|u| !matches!(u.state, UploadState::Failed(_)));
         let can_send = !ch_id.is_empty()
-            && !uploading
+            && !queued
             && conn.reconnect_attempt.is_none()
             && (!draft.trim().is_empty() || has_files);
-        let mut send_btn = button(text(if uploading { "Uploading…" } else { "Send" }).size(13))
+        let mut send_btn = button(text(if queued { "Sending…" } else { "Send" }).size(13))
             .padding([9, 16])
             .style(theme::toggle_button(false, can_send));
         if can_send {

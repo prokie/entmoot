@@ -8,16 +8,20 @@ use iced::widget::{
     Row, Space, button, column, container, mouse_area, responsive, row, scrollable, slider, stack,
     text, tooltip,
 };
-use iced::{Alignment, Color, Element, Length, Padding};
+use iced::{Alignment, Color, Element, Length, Padding, Size};
 
 use super::avatar;
 use super::icons::{self, Icon};
 use crate::{ConnectedServerState, EntmootApp, LocalVideoState, Message, theme};
 
-/// Width of a participant tile.
-const TILE_WIDTH: f32 = 220.0;
-/// Height of a participant tile, without audio information.
-const TILE_HEIGHT: f32 = 188.0;
+/// Narrowest a participant tile gets; participants who don't fit at this width scroll.
+const MIN_TILE_WIDTH: f32 = 240.0;
+/// Widest a participant tile gets, when few participants share a large stage.
+const MAX_TILE_WIDTH: f32 = 360.0;
+/// A participant tile's height for its width, without audio information.
+const TILE_ASPECT: f32 = 0.85;
+/// A participant's avatar size for their tile's width.
+const TILE_AVATAR_RATIO: f32 = 0.3;
 /// Extra tile height for the per-track audio information line.
 const TILE_STATS_HEIGHT: f32 = 44.0;
 /// Space between participant tiles, across and down.
@@ -113,18 +117,22 @@ impl EntmootApp {
                 .height(Length::Fill)
                 .into()
         } else {
-            // Only participants: centered on the stage when they fit, else scrolling.
-            let tile_height = self.tile_height();
+            // Only participants: as large as the stage allows, centered on it when they fit,
+            // else scrolling.
             let participants = responsive(move |size| {
-                let per_row = ((size.width - 2.0 * STAGE_PADDING + TILE_SPACING)
-                    / (TILE_WIDTH + TILE_SPACING))
+                let area = Size::new(
+                    size.width - 2.0 * STAGE_PADDING,
+                    size.height - 2.0 * STAGE_PADDING - CONTROLS_CLEARANCE,
+                );
+                let tile_width = fit_tile_width(area, in_call, self.tile_stats_height());
+                let per_row = ((area.width + TILE_SPACING) / (tile_width + TILE_SPACING))
                     .floor()
                     .max(1.0) as usize;
                 let rows = in_call.div_ceil(per_row);
-                let grid_height =
-                    rows as f32 * tile_height + rows.saturating_sub(1) as f32 * TILE_SPACING;
-                if grid_height + 2.0 * STAGE_PADDING + CONTROLS_CLEARANCE <= size.height {
-                    container(self.view_participant_tiles(conn))
+                let grid_height = rows as f32 * self.tile_height(tile_width)
+                    + rows.saturating_sub(1) as f32 * TILE_SPACING;
+                if grid_height <= area.height {
+                    container(self.view_participant_tiles(conn, tile_width))
                         .center(Length::Fill)
                         .padding(Padding {
                             top: STAGE_PADDING,
@@ -136,7 +144,8 @@ impl EntmootApp {
                 } else {
                     scrollable(
                         column![
-                            container(self.view_participant_tiles(conn)).center_x(Length::Fill),
+                            container(self.view_participant_tiles(conn, tile_width))
+                                .center_x(Length::Fill),
                             Space::new().height(CONTROLS_CLEARANCE),
                         ]
                         .padding(STAGE_PADDING),
@@ -174,24 +183,31 @@ impl EntmootApp {
             .into()
     }
 
-    /// Height of every participant tile: taller while they show audio information.
-    fn tile_height(&self) -> f32 {
+    /// Height of every participant tile `width` wide: taller while they show audio information.
+    fn tile_height(&self, width: f32) -> f32 {
+        width * TILE_ASPECT + self.tile_stats_height()
+    }
+
+    /// Height added to every participant tile for audio information, while it shows.
+    fn tile_stats_height(&self) -> f32 {
         if self.show_audio_info {
-            TILE_HEIGHT + TILE_STATS_HEIGHT
+            TILE_STATS_HEIGHT
         } else {
-            TILE_HEIGHT
+            0.0
         }
     }
 
-    /// A tile per participant of our voice channel, in rows centered on the stage.
+    /// A tile `tile_width` wide per participant of our voice channel, in rows centered on the
+    /// stage.
     fn view_participant_tiles<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
+        tile_width: f32,
     ) -> Element<'a, Message> {
         Row::with_children(
             conn.voice_participants
                 .iter()
-                .map(|p| self.view_participant_tile(conn, p)),
+                .map(|p| self.view_participant_tile(conn, p, tile_width)),
         )
         .spacing(TILE_SPACING)
         .wrap()
@@ -200,12 +216,14 @@ impl EntmootApp {
         .into()
     }
 
-    /// `p`'s tile: their avatar (ringed green while speaking), name and mute state, a clickable
-    /// `LIVE` badge when they are sharing a stream, and (on hover) how loud we hear them.
+    /// `p`'s tile, `tile_width` wide: their avatar (ringed green while speaking), name and mute
+    /// state, a clickable `LIVE` badge when they are sharing a stream, and (on hover) how loud
+    /// we hear them.
     fn view_participant_tile<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
         p: &'a VoiceParticipant,
+        tile_width: f32,
     ) -> Element<'a, Message> {
         let is_self = p.user_id == conn.self_user.id;
         let speaking = self.is_participant_speaking(p, is_self);
@@ -213,11 +231,11 @@ impl EntmootApp {
         let mut name_row = row![
             container(
                 text(&p.display_name)
-                    .size(15)
+                    .size(16)
                     .color(theme::TEXT_PRIMARY)
                     .wrapping(Wrapping::None),
             )
-            .max_width(TILE_WIDTH - 80.0)
+            .max_width(tile_width - 80.0)
             .clip(true),
         ]
         .spacing(6)
@@ -243,7 +261,12 @@ impl EntmootApp {
         let identity = container(
             column![
                 avatar::with_speaking_ring(
-                    avatar::member_avatar(conn, &p.user_id, &p.display_name, 64.0),
+                    avatar::member_avatar(
+                        conn,
+                        &p.user_id,
+                        &p.display_name,
+                        (tile_width * TILE_AVATAR_RATIO).round(),
+                    ),
                     speaking,
                 ),
                 column![name_row, subtitle]
@@ -361,8 +384,8 @@ impl EntmootApp {
         }
 
         let card = container(layers)
-            .width(TILE_WIDTH)
-            .height(self.tile_height())
+            .width(tile_width)
+            .height(self.tile_height(tile_width))
             .style(theme::participant_card_style(speaking));
 
         if is_self {
@@ -743,6 +766,24 @@ impl EntmootApp {
     }
 }
 
+/// The widest participant tile, in whole pixels from [`MIN_TILE_WIDTH`] to [`MAX_TILE_WIDTH`],
+/// at which `count` tiles (each `extra_height` taller than [`TILE_ASPECT`] makes it) fit in
+/// `area` in rows. At the narrowest they may not fit, and the stage scrolls.
+fn fit_tile_width(area: Size, count: usize, extra_height: f32) -> f32 {
+    let count = count.max(1);
+    (1..=count)
+        .map(|per_row| {
+            let rows = count.div_ceil(per_row) as f32;
+            let per_row = per_row as f32;
+            let by_width = (area.width - (per_row - 1.0) * TILE_SPACING) / per_row;
+            let row_height = (area.height - (rows - 1.0) * TILE_SPACING) / rows;
+            by_width.min((row_height - extra_height) / TILE_ASPECT)
+        })
+        .fold(0.0, f32::max)
+        .clamp(MIN_TILE_WIDTH, MAX_TILE_WIDTH)
+        .floor()
+}
+
 /// `AV1`, `HEVC` or `H.264`.
 pub(super) fn codec_label(codec: VideoCodec) -> &'static str {
     match codec {
@@ -764,8 +805,35 @@ pub(super) fn kind_label(kind: VideoStreamKind) -> &'static str {
 mod tests {
     use entmoot_audio::{JitterStats, TrackActivity};
     use entmoot_client_core::RemoteTrackTelemetry;
+    use iced::Size;
 
+    use super::{MAX_TILE_WIDTH, MIN_TILE_WIDTH, TILE_ASPECT, TILE_SPACING, fit_tile_width};
     use crate::{EntmootApp, Message};
+
+    #[test]
+    fn participant_tiles_grow_to_fill_the_stage() {
+        // A few people on a large stage get the largest tiles.
+        let large = Size::new(2000.0, 1200.0);
+        assert_eq!(fit_tile_width(large, 2, 0.0), MAX_TILE_WIDTH);
+        // A wide, low stage puts three in a row, as wide as fits: (1000 - 2 * 16) / 3.
+        assert_eq!(fit_tile_width(Size::new(1000.0, 400.0), 3, 0.0), 322.0);
+        // A short stage sets it by height, audio information included.
+        let short = Size::new(2000.0, 300.0);
+        assert_eq!(
+            fit_tile_width(short, 2, 44.0),
+            ((300.0 - 44.0) / TILE_ASPECT).floor()
+        );
+        // Too many to fit get the smallest tiles (and scroll).
+        assert_eq!(
+            fit_tile_width(Size::new(800.0, 400.0), 30, 0.0),
+            MIN_TILE_WIDTH
+        );
+        // The width found fits its rows.
+        let width = fit_tile_width(Size::new(1000.0, 700.0), 5, 0.0);
+        let per_row = ((1000.0 + TILE_SPACING) / (width + TILE_SPACING)).floor() as usize;
+        let rows = 5_usize.div_ceil(per_row) as f32;
+        assert!(rows * width * TILE_ASPECT + (rows - 1.0) * TILE_SPACING <= 700.0);
+    }
 
     #[test]
     fn audio_details_show_only_when_turned_on() {
