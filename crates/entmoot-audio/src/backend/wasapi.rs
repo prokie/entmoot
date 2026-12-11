@@ -357,7 +357,8 @@ fn run_capture_loop(
         }
     };
 
-    let block_align = usize::from(cfg.channels) * 4;
+    let channels = usize::from(cfg.channels);
+    let block_align = channels * 4;
     let mut byte_queue: VecDeque<u8> = VecDeque::with_capacity(buf_frames * block_align * 4);
 
     while !stop_flag.load(Ordering::Relaxed) {
@@ -370,8 +371,8 @@ fn run_capture_loop(
 
         let avail_samples = byte_queue.len() / 4;
         if avail_samples > 0 {
-            let free = producer.slots();
-            let to_push = avail_samples.min(free);
+            // Whole frames only: dropping part of one would swap left and right from then on.
+            let to_push = avail_samples.min(producer.slots()) / channels * channels;
             if to_push < avail_samples {
                 telemetry.record_xrun();
             }
@@ -382,10 +383,7 @@ fn run_capture_loop(
                 let b3 = byte_queue.pop_front().unwrap_or(0);
                 let _ = producer.push(f32::from_le_bytes([b0, b1, b2, b3]));
             }
-            // Drop excess overrun samples cleanly in complete 4-byte float units.
-            for _ in to_push..avail_samples {
-                let _ = byte_queue.drain(..4);
-            }
+            byte_queue.drain(..(avail_samples - to_push) * 4);
         }
 
         let _ = h_event.wait_for_event(50);
@@ -449,7 +447,8 @@ fn run_process_loopback_loop(
         }
     };
 
-    let block_align = usize::from(cfg.channels) * 4;
+    let channels = usize::from(cfg.channels);
+    let block_align = channels * 4;
     let mut byte_queue: VecDeque<u8> = VecDeque::with_capacity(960 * 8 * block_align);
 
     while !stop_flag.load(Ordering::Relaxed) {
@@ -462,8 +461,8 @@ fn run_process_loopback_loop(
 
         let avail_samples = byte_queue.len() / 4;
         if avail_samples > 0 {
-            let free = producer.slots();
-            let to_push = avail_samples.min(free);
+            // Whole frames only: dropping part of one would swap left and right from then on.
+            let to_push = avail_samples.min(producer.slots()) / channels * channels;
             if to_push < avail_samples {
                 telemetry.record_xrun();
             }
@@ -474,9 +473,7 @@ fn run_process_loopback_loop(
                 let b3 = byte_queue.pop_front().unwrap_or(0);
                 let _ = producer.push(f32::from_le_bytes([b0, b1, b2, b3]));
             }
-            for _ in to_push..avail_samples {
-                let _ = byte_queue.drain(..4);
-            }
+            byte_queue.drain(..(avail_samples - to_push) * 4);
         }
 
         let _ = h_event.wait_for_event(50);
@@ -585,7 +582,7 @@ fn run_playback_loop(
         }
         let needed_samples = avail_frames * channels;
         let available = consumer.slots();
-        let to_read = needed_samples.min(available);
+        let to_read = needed_samples.min(available) / channels * channels;
         if to_read < needed_samples {
             telemetry.record_xrun();
         }

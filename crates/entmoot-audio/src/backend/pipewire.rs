@@ -6,6 +6,7 @@ use std::mem::size_of;
 use std::rc::Rc;
 use std::sync::{Arc, Once, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use pipewire as pw;
 use pw::properties::properties;
@@ -56,17 +57,90 @@ impl Drop for PipeWireStopHandle {
 /// Enumerates active PipeWire `Audio/Source` (input) and `Audio/Sink` (output) nodes via a
 /// single synchronous registry roundtrip, using stable `node.name` values as device IDs.
 pub fn list_devices() -> Result<Vec<AudioDeviceInfo>, AudioIoError> {
+    run_enumeration("pw-enum-devices", enumerate_pipewire_nodes)
+}
+
+/// Longest wait for a PipeWire enumeration, which normally takes milliseconds. A daemon that
+/// stops answering would otherwise block the caller, and the client actor awaiting it, forever.
+const ENUMERATION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Runs `enumerate` on a short-lived thread (`MainLoopRc` is `!Send`) and waits for it at most
+/// [`ENUMERATION_TIMEOUT`]. A thread that times out is left behind to finish on its own.
+fn run_enumeration<T: Send + 'static>(
+    thread_name: &str,
+    enumerate: fn() -> Result<T, AudioIoError>,
+) -> Result<T, AudioIoError> {
     ensure_pw_init();
 
-    // Run PipeWire registry discovery on a short-lived thread since `MainLoopRc` is `!Send`.
-    let handle = thread::Builder::new()
-        .name("pw-enum-devices".to_string())
-        .spawn(enumerate_pipewire_nodes)
-        .map_err(|e| AudioIoError::Backend(format!("failed to spawn PipeWire enum thread: {e}")))?;
+    let (result_tx, result_rx) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name(thread_name.to_string())
+        .spawn(move || {
+            let _ = result_tx.send(enumerate());
+        })
+        .map_err(|e| {
+            AudioIoError::Backend(format!("failed to spawn PipeWire enumeration thread: {e}"))
+        })?;
 
-    handle
-        .join()
-        .map_err(|_| AudioIoError::Backend("PipeWire device enumeration thread panicked".into()))?
+    match result_rx.recv_timeout(ENUMERATION_TIMEOUT) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            warn!(thread = thread_name, "PipeWire enumeration timed out");
+            Err(AudioIoError::Backend(
+                "PipeWire enumeration timed out".into(),
+            ))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(AudioIoError::Backend(
+            "PipeWire enumeration thread panicked".into(),
+        )),
+    }
+}
+
+/// Runs `mainloop` until the daemon answers a `core.sync`, by which time every registry global
+/// announced before it has been delivered. Fails instead of waiting forever when the connection
+/// is lost (e.g. the daemon restarted).
+fn wait_for_roundtrip(
+    core: &pw::core::CoreRc,
+    mainloop: &pw::main_loop::MainLoopRc,
+) -> Result<(), AudioIoError> {
+    let done = Rc::new(Cell::new(false));
+    let failed = Rc::new(Cell::new(false));
+
+    let pending = core
+        .sync(0)
+        .map_err(|e| AudioIoError::Backend(format!("PipeWire core.sync failed: {e}")))?;
+
+    let (done_flag, done_loop) = (Rc::clone(&done), mainloop.clone());
+    let (failed_flag, failed_loop) = (Rc::clone(&failed), mainloop.clone());
+    let _core_listener = core
+        .add_listener_local()
+        .done(move |id, seq| {
+            if id == pw::core::PW_ID_CORE && seq == pending {
+                done_flag.set(true);
+                done_loop.quit();
+            }
+        })
+        .error(move |id, _seq, res, message| {
+            if id == pw::core::PW_ID_CORE {
+                warn!(
+                    res,
+                    message, "lost the PipeWire connection during enumeration"
+                );
+                failed_flag.set(true);
+                failed_loop.quit();
+            }
+        })
+        .register();
+
+    while !done.get() && !failed.get() {
+        mainloop.run();
+    }
+    if failed.get() {
+        return Err(AudioIoError::Backend(
+            "lost the PipeWire connection during enumeration".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn enumerate_pipewire_nodes() -> Result<Vec<AudioDeviceInfo>, AudioIoError> {
@@ -81,24 +155,7 @@ fn enumerate_pipewire_nodes() -> Result<Vec<AudioDeviceInfo>, AudioIoError> {
         .get_registry()
         .map_err(|e| AudioIoError::Backend(format!("PipeWire get_registry failed: {e}")))?;
 
-    let done = Rc::new(Cell::new(false));
     let devices: Rc<RefCell<Vec<AudioDeviceInfo>>> = Rc::new(RefCell::new(Vec::new()));
-
-    let pending = core
-        .sync(0)
-        .map_err(|e| AudioIoError::Backend(format!("PipeWire core.sync failed: {e}")))?;
-
-    let done_clone = Rc::clone(&done);
-    let loop_clone = mainloop.clone();
-    let _core_listener = core
-        .add_listener_local()
-        .done(move |id, seq| {
-            if id == pw::core::PW_ID_CORE && seq == pending {
-                done_clone.set(true);
-                loop_clone.quit();
-            }
-        })
-        .register();
 
     let devices_clone = Rc::clone(&devices);
     let _reg_listener = registry
@@ -134,9 +191,7 @@ fn enumerate_pipewire_nodes() -> Result<Vec<AudioDeviceInfo>, AudioIoError> {
         })
         .register();
 
-    while !done.get() {
-        mainloop.run();
-    }
+    wait_for_roundtrip(&core, &mainloop)?;
 
     let mut result = devices.borrow().clone();
     result.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
@@ -149,20 +204,7 @@ fn enumerate_pipewire_nodes() -> Result<Vec<AudioDeviceInfo>, AudioIoError> {
 /// No [`SYSTEM_AUDIO_SOURCE_ID`] entry is offered on Linux: a sink monitor would also capture
 /// Entmoot's voice playback and echo the call back to viewers.
 pub fn list_app_audio_sources() -> Result<Vec<AudioAppSource>, AudioIoError> {
-    ensure_pw_init();
-
-    let handle = thread::Builder::new()
-        .name("pw-enum-app-audio".to_string())
-        .spawn(enumerate_pipewire_app_streams)
-        .map_err(|e| {
-            AudioIoError::Backend(format!(
-                "failed to spawn PipeWire app-audio enum thread: {e}"
-            ))
-        })?;
-
-    handle.join().map_err(|_| {
-        AudioIoError::Backend("PipeWire app-audio enumeration thread panicked".into())
-    })?
+    run_enumeration("pw-enum-app-audio", enumerate_pipewire_app_streams)
 }
 
 fn enumerate_pipewire_app_streams() -> Result<Vec<AudioAppSource>, AudioIoError> {
@@ -177,25 +219,8 @@ fn enumerate_pipewire_app_streams() -> Result<Vec<AudioAppSource>, AudioIoError>
         .get_registry()
         .map_err(|e| AudioIoError::Backend(format!("PipeWire get_registry failed: {e}")))?;
 
-    let done = Rc::new(Cell::new(false));
     let sources: Rc<RefCell<Vec<AudioAppSource>>> = Rc::new(RefCell::new(Vec::new()));
     let self_pid = std::process::id();
-
-    let pending = core
-        .sync(0)
-        .map_err(|e| AudioIoError::Backend(format!("PipeWire core.sync failed: {e}")))?;
-
-    let done_clone = Rc::clone(&done);
-    let loop_clone = mainloop.clone();
-    let _core_listener = core
-        .add_listener_local()
-        .done(move |id, seq| {
-            if id == pw::core::PW_ID_CORE && seq == pending {
-                done_clone.set(true);
-                loop_clone.quit();
-            }
-        })
-        .register();
 
     let sources_clone = Rc::clone(&sources);
     let _reg_listener = registry
@@ -244,9 +269,7 @@ fn enumerate_pipewire_app_streams() -> Result<Vec<AudioAppSource>, AudioIoError>
         })
         .register();
 
-    while !done.get() {
-        mainloop.run();
-    }
+    wait_for_roundtrip(&core, &mainloop)?;
 
     let mut result = sources.borrow().clone();
     result.sort_by(|a, b| a.name.cmp(&b.name));
@@ -485,12 +508,14 @@ fn run_capture_loop(
     struct CaptureState {
         producer: rtrb::Producer<f32>,
         telemetry: Arc<StreamTelemetry>,
+        channels: usize,
     }
 
     let listener = match stream
         .add_local_listener_with_user_data(CaptureState {
             producer,
             telemetry,
+            channels: usize::from(cfg.channels),
         })
         .state_changed(quit_on_stream_failure(&mainloop, &cfg.stream_name))
         .process(|stream, state| {
@@ -516,8 +541,9 @@ fn run_capture_loop(
                 return;
             }
 
-            let free = state.producer.slots();
-            let to_write = sample_count.min(free);
+            // Whole frames only: dropping part of one would swap left and right from then on.
+            let to_write =
+                sample_count.min(state.producer.slots()) / state.channels * state.channels;
             if to_write < sample_count {
                 state.telemetry.record_xrun();
             }
@@ -685,7 +711,7 @@ fn run_playback_loop(
                 };
                 let needed_samples = n_frames * state.channels;
                 let available = state.consumer.slots();
-                let to_read = needed_samples.min(available);
+                let to_read = needed_samples.min(available) / state.channels * state.channels;
                 if to_read < needed_samples {
                     state.telemetry.record_xrun();
                 }

@@ -57,7 +57,8 @@ pub enum AudioProfile {
     },
     /// Fullband stereo microphone / studio voice (default 192 kbps, Audio profile, FEC + DTX).
     VoiceStereo {
-        /// Target bitrate in kbps (clamped to `32..=510`).
+        /// Target bitrate in kbps (clamped to `16..=510`, so the lowest voice channel cap
+        /// applies to stereo voice too).
         bitrate_kbps: u32,
     },
     /// Full-spectrum stereo screen/game audio (default 256 kbps, Music signal hint, no DTX).
@@ -111,7 +112,7 @@ impl AudioProfile {
     const fn clamped_bitrate_bps(self) -> c_int {
         let kbps = match self {
             Self::VoiceMono { bitrate_kbps } => clamp_u32(bitrate_kbps, 16, 510),
-            Self::VoiceStereo { bitrate_kbps } => clamp_u32(bitrate_kbps, 32, 510),
+            Self::VoiceStereo { bitrate_kbps } => clamp_u32(bitrate_kbps, 16, 510),
             Self::ScreenAudio { bitrate_kbps } => clamp_u32(bitrate_kbps, 64, 510),
         };
         (kbps * 1000) as c_int
