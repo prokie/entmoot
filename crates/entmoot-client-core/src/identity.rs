@@ -6,7 +6,7 @@ use std::path::Path;
 use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use ed25519_dalek::{Signer, SigningKey};
-use entmoot_proto::auth::build_auth_signing_payload;
+use entmoot_proto::auth::{AUTH_NONCE_LEN, build_auth_signing_payload};
 use entmoot_proto::invite::CertFingerprint;
 use rand::Rng;
 use thiserror::Error;
@@ -77,7 +77,7 @@ impl ClientIdentity {
     /// Signs a server authentication challenge bound to the server's TLS certificate fingerprint.
     pub fn sign_auth_challenge(
         &self,
-        nonce: &[u8],
+        nonce: &[u8; AUTH_NONCE_LEN],
         server_fingerprint: &CertFingerprint,
     ) -> [u8; 64] {
         let payload = build_auth_signing_payload(nonce, server_fingerprint);

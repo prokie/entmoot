@@ -11,6 +11,7 @@ use entmoot_net::framing::{FramingError, read_proto, write_proto};
 use entmoot_net::tls::{TlsTrustMode, peer_leaf_fingerprint};
 use entmoot_net::transport::{build_client_config, create_client_endpoint};
 use entmoot_proto::PROTOCOL_VERSION;
+use entmoot_proto::auth::AUTH_NONCE_LEN;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::media::{AudioPacketHeader, MediaHeaderError, VideoFrameHeader, VideoGopHeader};
 use entmoot_proto::wire::{
@@ -108,6 +109,9 @@ pub enum ClientError {
     /// Server did not present a readable peer certificate.
     #[error("server certificate missing on established QUIC connection")]
     MissingServerCertificate,
+    /// The server's authentication challenge nonce had the wrong length.
+    #[error("server auth nonce is {0} bytes, expected {expected}", expected = AUTH_NONCE_LEN)]
+    InvalidChallengeNonce(usize),
     /// Server rejected the authentication handshake.
     #[error("authentication rejected ({code:?}): {message}")]
     AuthRejected {
@@ -420,7 +424,14 @@ impl ClientSession {
 
         // 2. Receive ServerChallenge and sign (domain || nonce || server_cert_sha256)
         let challenge: ServerChallenge = read_proto(&mut recv).await?;
-        let signature = identity.sign_auth_challenge(&challenge.nonce, &server_fingerprint);
+        let nonce: &[u8; AUTH_NONCE_LEN] = challenge.nonce.as_slice().try_into().map_err(|_| {
+            debug!(
+                len = challenge.nonce.len(),
+                "server sent a malformed auth nonce"
+            );
+            ClientError::InvalidChallengeNonce(challenge.nonce.len())
+        })?;
+        let signature = identity.sign_auth_challenge(nonce, &server_fingerprint);
 
         // 3. Send ClientAuth
         write_proto(

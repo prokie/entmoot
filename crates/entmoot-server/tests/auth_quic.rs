@@ -190,7 +190,8 @@ async fn rejects_corrupted_ed25519_challenge_signature() {
 
     let challenge: ServerChallenge = read_proto(&mut recv).await.unwrap();
     let id = ClientIdentity::generate();
-    let mut bad_sig = id.sign_auth_challenge(&challenge.nonce, &server.fingerprint());
+    let nonce = challenge.nonce.as_slice().try_into().unwrap();
+    let mut bad_sig = id.sign_auth_challenge(nonce, &server.fingerprint());
     bad_sig[0] ^= 0xFF;
 
     write_proto(

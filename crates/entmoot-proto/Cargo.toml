@@ -14,5 +14,8 @@ serde.workspace = true
 thiserror.workspace = true
 url.workspace = true
 
+[dev-dependencies]
+toml.workspace = true
+
 [build-dependencies]
 prost-build.workspace = true

@@ -1614,6 +1614,7 @@ dependencies = [
  "prost-build",
  "serde",
  "thiserror 2.0.21",
+ "toml",
  "url",
 ]
 

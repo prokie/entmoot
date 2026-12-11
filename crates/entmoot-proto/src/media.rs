@@ -83,7 +83,9 @@ impl AudioPacketHeader {
     pub const FLAG_DTX: u8 = 0x04;
     pub const FLAG_SPEECH: u8 = 0x08;
 
+    /// Writes the header. Only the low four bits of `flags` fit on the wire.
     pub fn encode(&self, dst: &mut impl BufMut) {
+        debug_assert_eq!(self.flags & !0x0F, 0, "audio flags use only bits 0-3");
         let ver_flags = (MEDIA_HEADER_VERSION << 4) | (self.flags & 0x0F);
         dst.put_u8(ver_flags);
         dst.put_u8(self.codec as u8);
@@ -92,6 +94,8 @@ impl AudioPacketHeader {
         dst.put_u64(self.timestamp_us);
     }
 
+    /// Reads a header from the front of `src`. On error `src` may be partially consumed;
+    /// drop the datagram.
     pub fn decode(src: &mut impl Buf) -> Result<Self, MediaHeaderError> {
         if src.remaining() < Self::ENCODED_LEN {
             return Err(MediaHeaderError::BufferTooShort {
@@ -139,6 +143,7 @@ impl VideoGopHeader {
     pub const FLAG_SCREEN_SHARE: u8 = 0x02;
     pub const FLAG_WEBCAM: u8 = 0x04;
 
+    /// Writes the header, with the trailing reserved `u16` set to zero.
     pub fn encode(&self, dst: &mut impl BufMut) {
         dst.put_u8(MEDIA_HEADER_VERSION);
         dst.put_u8(self.codec as u8);
@@ -152,6 +157,8 @@ impl VideoGopHeader {
         dst.put_u16(0); // reserved
     }
 
+    /// Reads a header from the front of `src`. On error `src` may be partially consumed;
+    /// drop the stream.
     pub fn decode(src: &mut impl Buf) -> Result<Self, MediaHeaderError> {
         if src.remaining() < Self::ENCODED_LEN {
             return Err(MediaHeaderError::BufferTooShort {
@@ -198,6 +205,7 @@ impl VideoFrameHeader {
     pub const ENCODED_LEN: usize = 18;
     pub const FLAG_KEYFRAME: u16 = 0x0001;
 
+    /// Writes the header, with the trailing reserved `u16` set to zero.
     pub fn encode(&self, dst: &mut impl BufMut) {
         dst.put_u16(self.frame_idx);
         dst.put_u16(self.flags);
@@ -206,6 +214,8 @@ impl VideoFrameHeader {
         dst.put_u16(0); // reserved
     }
 
+    /// Reads a header from the front of `src`. On error `src` has been consumed past the
+    /// header; drop the stream.
     pub fn decode(src: &mut impl Buf) -> Result<Self, MediaHeaderError> {
         if src.remaining() < Self::ENCODED_LEN {
             return Err(MediaHeaderError::BufferTooShort {
@@ -284,5 +294,123 @@ mod tests {
         let decoded_frame = VideoFrameHeader::decode(&mut buf).unwrap();
         assert_eq!(decoded_gop, gop);
         assert_eq!(decoded_frame, frame);
+    }
+
+    fn audio_header() -> AudioPacketHeader {
+        AudioPacketHeader {
+            flags: 0,
+            codec: AudioCodecId::Opus,
+            track_id: 1,
+            seq: 2,
+            timestamp_us: 3,
+        }
+    }
+
+    fn gop_header() -> VideoGopHeader {
+        VideoGopHeader {
+            codec: VideoCodecId::H264,
+            layer_id: 0,
+            flags: 0,
+            track_id: 1,
+            gop_id: 2,
+            width: 640,
+            height: 480,
+            fps_num: 30,
+        }
+    }
+
+    fn frame_header(payload_len: u32) -> VideoFrameHeader {
+        VideoFrameHeader {
+            frame_idx: 0,
+            flags: 0,
+            pts_us: 0,
+            payload_len,
+        }
+    }
+
+    #[test]
+    fn decode_rejects_short_buffers() {
+        let mut buf = BytesMut::new();
+        audio_header().encode(&mut buf);
+        assert_eq!(
+            AudioPacketHeader::decode(&mut &buf[..17]),
+            Err(MediaHeaderError::BufferTooShort {
+                needed: 18,
+                available: 17
+            })
+        );
+
+        let mut buf = BytesMut::new();
+        gop_header().encode(&mut buf);
+        assert_eq!(
+            VideoGopHeader::decode(&mut &buf[..19]),
+            Err(MediaHeaderError::BufferTooShort {
+                needed: 20,
+                available: 19
+            })
+        );
+
+        assert_eq!(
+            VideoFrameHeader::decode(&mut &[][..]),
+            Err(MediaHeaderError::BufferTooShort {
+                needed: 18,
+                available: 0
+            })
+        );
+    }
+
+    #[test]
+    fn decode_rejects_unsupported_version() {
+        let mut buf = BytesMut::new();
+        audio_header().encode(&mut buf);
+        buf[0] = (2 << 4) | (buf[0] & 0x0F);
+        assert_eq!(
+            AudioPacketHeader::decode(&mut buf),
+            Err(MediaHeaderError::UnsupportedVersion(2))
+        );
+
+        let mut buf = BytesMut::new();
+        gop_header().encode(&mut buf);
+        buf[0] = 0;
+        assert_eq!(
+            VideoGopHeader::decode(&mut buf),
+            Err(MediaHeaderError::UnsupportedVersion(0))
+        );
+    }
+
+    #[test]
+    fn decode_rejects_unknown_codec() {
+        let mut buf = BytesMut::new();
+        audio_header().encode(&mut buf);
+        buf[1] = 9;
+        assert_eq!(
+            AudioPacketHeader::decode(&mut buf),
+            Err(MediaHeaderError::UnknownCodec(9))
+        );
+
+        let mut buf = BytesMut::new();
+        gop_header().encode(&mut buf);
+        buf[1] = 3;
+        assert_eq!(
+            VideoGopHeader::decode(&mut buf),
+            Err(MediaHeaderError::UnknownCodec(3))
+        );
+    }
+
+    #[test]
+    fn frame_payload_limit_is_inclusive() {
+        let mut buf = BytesMut::new();
+        frame_header(MAX_VIDEO_FRAME_BYTES).encode(&mut buf);
+        assert_eq!(
+            VideoFrameHeader::decode(&mut buf).unwrap().payload_len,
+            MAX_VIDEO_FRAME_BYTES
+        );
+
+        let mut buf = BytesMut::new();
+        frame_header(MAX_VIDEO_FRAME_BYTES + 1).encode(&mut buf);
+        assert_eq!(
+            VideoFrameHeader::decode(&mut buf),
+            Err(MediaHeaderError::FrameTooLarge(MAX_VIDEO_FRAME_BYTES + 1))
+        );
     }
 }
