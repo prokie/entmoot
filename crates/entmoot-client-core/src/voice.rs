@@ -155,6 +155,8 @@ struct SharedVoiceState {
     playback_telemetry: RwLock<Arc<StreamTelemetry>>,
     local_state: RwLock<(f32, bool, Option<f64>)>,
     remote_tracks: RwLock<HashMap<u32, RemoteTrackTelemetry>>,
+    /// Voice frames sent flagged as speech, so the client can tell when we last spoke.
+    speech_frames: AtomicU64,
 }
 
 impl SharedVoiceState {
@@ -177,6 +179,7 @@ impl SharedVoiceState {
             playback_telemetry: RwLock::new(playback_telemetry),
             local_state: RwLock::new((0.0, false, None)),
             remote_tracks: RwLock::new(HashMap::new()),
+            speech_frames: AtomicU64::new(0),
         }
     }
 }
@@ -245,6 +248,12 @@ impl VoiceControlHandle {
             enabled,
             gain: ducked_gain,
         });
+    }
+
+    /// How many voice frames have gone out flagged as speech since the call started. It stays
+    /// put while we are silent, muted or holding no Push-to-Talk key.
+    pub fn speech_frames(&self) -> u64 {
+        self.shared.speech_frames.load(Ordering::Relaxed)
     }
 
     /// Returns a point-in-time telemetry snapshot for UI speaking rings and diagnostics.
@@ -585,6 +594,7 @@ fn run_tx_loop(mut ctx: TxLoopContext) {
                 // Open Mic transmits continuously, so tell the SFU which frames hold speech.
                 if !info.is_dtx && decision.rms_level >= SPEAKING_RMS_THRESHOLD {
                     info.header.flags |= AudioPacketHeader::FLAG_SPEECH;
+                    ctx.shared.speech_frames.fetch_add(1, Ordering::Relaxed);
                 }
                 match ctx
                     .transport

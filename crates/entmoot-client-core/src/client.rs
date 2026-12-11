@@ -19,9 +19,9 @@ use entmoot_proto::wire::{
     AuthErrorCode, ChannelInfo, ChannelKind, ChatEvent, ChatMessage, ClientAuth,
     ClientCapabilities, ClientEnvelope, ClientHello, CreateChannelRequest, CreateInviteRequest,
     CreateInviteResponse, DeleteChannelRequest, DeleteMessageRequest, EditMessageRequest,
-    JoinVoiceRequest, JoinVoiceResponse, LeaveServerRequest, LeaveVoiceRequest,
-    ListChannelsRequest, ListMessagesRequest, ListUsersRequest, MarkReadRequest, NewAttachment,
-    Ping, ReactionSummary, ReadStateInfo, RequestKeyframe, Role, SendMessageRequest,
+    JoinVoiceRequest, JoinVoiceResponse, KickFromVoiceRequest, LeaveServerRequest,
+    LeaveVoiceRequest, ListChannelsRequest, ListMessagesRequest, ListUsersRequest, MarkReadRequest,
+    NewAttachment, Ping, ReactionSummary, ReadStateInfo, RequestKeyframe, Role, SendMessageRequest,
     ServerAuthResponse, ServerChallenge, ServerEnvelope, SetAvatarRequest, SetVoiceStateRequest,
     StartVideoStreamRequest, StopVideoStreamRequest, SubscribeVideoRequest, ToggleReactionRequest,
     UnsubscribeVideoRequest, UpdateChannelRequest, UserInfo, VideoStreamInfo,
@@ -67,6 +67,9 @@ pub struct ChannelChanges {
     pub bitrate_cap_kbps: Option<u32>,
     /// New index among the channels of the same kind (`0` = first).
     pub position: Option<u32>,
+    /// New AFK timeout in seconds: non-zero makes the channel the server's AFK channel, `0`
+    /// an ordinary one (ignored for text channels).
+    pub afk_timeout_secs: Option<u32>,
 }
 
 /// Errors returned while connecting, authenticating, issuing RPCs, or exchanging media datagrams.
@@ -680,6 +683,7 @@ impl ClientSession {
                     name: changes.name,
                     bitrate_cap_kbps: changes.bitrate_cap_kbps,
                     position: changes.position,
+                    afk_timeout_secs: changes.afk_timeout_secs,
                 },
             ))
             .await?
@@ -815,6 +819,24 @@ impl ClientSession {
             server_envelope::Payload::LeaveVoice(_) => Ok(()),
             other => Err(ClientError::UnexpectedResponse(format!(
                 "expected LeaveVoiceResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Removes `user_id` from the voice channel they are in (requires Admin or Owner role;
+    /// Admins cannot remove Owners).
+    pub async fn kick_from_voice(&mut self, user_id: impl Into<String>) -> Result<(), ClientError> {
+        match self
+            .request(client_envelope::Payload::KickFromVoice(
+                KickFromVoiceRequest {
+                    user_id: user_id.into(),
+                },
+            ))
+            .await?
+        {
+            server_envelope::Payload::KickFromVoice(_) => Ok(()),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected KickFromVoiceResponse, got {other:?}"
             ))),
         }
     }

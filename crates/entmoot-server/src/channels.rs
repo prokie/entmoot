@@ -15,6 +15,8 @@ pub const MAX_CHANNEL_NAME_CHARS: usize = 64;
 pub const VOICE_BITRATE_CAP_RANGE_KBPS: RangeInclusive<u32> = 16..=510;
 /// Bitrate cap of a voice channel created without one.
 pub const DEFAULT_VOICE_BITRATE_CAP_KBPS: u32 = 256;
+/// AFK timeouts the AFK channel may have, in seconds: a minute to a day.
+pub const AFK_TIMEOUT_RANGE_SECS: RangeInclusive<u32> = 60..=86_400;
 
 /// Why a channel change was refused.
 #[derive(Debug)]
@@ -42,6 +44,9 @@ pub struct ChannelUpdate {
     pub bitrate_cap_kbps: Option<u32>,
     /// New index among the channels of the same kind.
     pub position: Option<u32>,
+    /// New AFK timeout in seconds; `0` makes the channel an ordinary one (ignored for text
+    /// channels).
+    pub afk_timeout_secs: Option<u32>,
 }
 
 /// Creates, changes and deletes channels, and publishes the channel list after each change.
@@ -108,6 +113,10 @@ impl ChannelDirectory {
             .bitrate_cap_kbps
             .map(validate_bitrate_cap)
             .transpose()?;
+        let afk_timeout_secs = update
+            .afk_timeout_secs
+            .map(validate_afk_timeout)
+            .transpose()?;
 
         let _change = self.changes.lock().await;
         let current = self
@@ -120,6 +129,8 @@ impl ChannelDirectory {
             bitrate_cap_kbps: bitrate_cap_kbps
                 .filter(|_| current.kind == ChannelKind::ChannelVoice),
             position: update.position,
+            afk_timeout_secs: afk_timeout_secs
+                .filter(|_| current.kind == ChannelKind::ChannelVoice),
         };
         let channel = self
             .db
@@ -186,6 +197,19 @@ pub fn validate_bitrate_cap(kbps: u32) -> Result<u32, ChannelError> {
     }
 }
 
+/// Checks an AFK timeout is `0` (no AFK channel) or within [`AFK_TIMEOUT_RANGE_SECS`].
+pub fn validate_afk_timeout(secs: u32) -> Result<u32, ChannelError> {
+    if secs == 0 || AFK_TIMEOUT_RANGE_SECS.contains(&secs) {
+        Ok(secs)
+    } else {
+        Err(ChannelError::InvalidArgument(format!(
+            "AFK timeout must be 0 or {}..={} seconds",
+            AFK_TIMEOUT_RANGE_SECS.start(),
+            AFK_TIMEOUT_RANGE_SECS.end()
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +233,15 @@ mod tests {
         assert_eq!(validate_bitrate_cap(510).unwrap(), 510);
         assert!(validate_bitrate_cap(0).is_err());
         assert!(validate_bitrate_cap(511).is_err());
+    }
+
+    #[test]
+    fn afk_timeouts_are_off_or_a_minute_to_a_day() {
+        assert_eq!(validate_afk_timeout(0).unwrap(), 0);
+        assert_eq!(validate_afk_timeout(60).unwrap(), 60);
+        assert_eq!(validate_afk_timeout(86_400).unwrap(), 86_400);
+        assert!(validate_afk_timeout(59).is_err());
+        assert!(validate_afk_timeout(86_401).is_err());
     }
 
     #[tokio::test]
@@ -245,11 +278,16 @@ mod tests {
                     name: Some("dank memes".into()),
                     bitrate_cap_kbps: Some(96),
                     position: Some(0),
+                    afk_timeout_secs: Some(600),
                 },
             )
             .await
             .unwrap();
-        assert_eq!((text.bitrate_cap_kbps, text.position), (0, 0));
+        // Nor are they ever the AFK channel.
+        assert_eq!(
+            (text.bitrate_cap_kbps, text.position, text.afk_timeout_secs),
+            (0, 0, 0)
+        );
         let voice = directory
             .update(
                 &voice.id,

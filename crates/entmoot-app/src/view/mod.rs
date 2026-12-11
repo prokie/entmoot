@@ -4,8 +4,10 @@
 mod avatar;
 mod channel_dialog;
 mod chat;
+mod context_menu;
 mod icons;
 mod image_viewer;
+mod profile;
 mod reorder;
 mod settings;
 mod share_dialog;
@@ -27,7 +29,9 @@ use iced::{Alignment, Color, Element, Length, Padding, window};
 
 use crate::channel_dialog::ChannelDialogMsg;
 use crate::share_dialog::ShareDialogMsg;
-use crate::{ActiveStage, ConnectedServerState, EntmootApp, Message, SettingsPage, theme};
+use crate::{
+    ActiveStage, ConnectedServerState, EntmootApp, MenuPlace, Message, SettingsPage, theme,
+};
 use icons::Icon;
 use reorder::reorderable;
 
@@ -77,6 +81,40 @@ fn dropdown<'a>(
     )
     .on_press(on_close);
     stack![base, opaque(backdrop)].into()
+}
+
+/// An item of a dropdown or right-click menu: `icon` and `label`, red if `danger`, muted and
+/// inert without `on_press`.
+fn menu_item<'a>(
+    icon: Icon,
+    label: &'a str,
+    danger: bool,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    let color = match (&on_press, danger) {
+        (None, _) => theme::TEXT_MUTED,
+        (Some(_), true) => theme::DANGER_RED,
+        (Some(_), false) => theme::ICON,
+    };
+    button(
+        row![icons::icon(icon, 16.0, color), text(label).size(13)]
+            .spacing(10)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([7, 10])
+    .style(theme::menu_item_button(danger))
+    .on_press_maybe(on_press)
+    .into()
+}
+
+/// A thin line between groups of a menu's items.
+fn menu_divider<'a>() -> Element<'a, Message> {
+    container(Space::new())
+        .width(Length::Fill)
+        .height(1)
+        .style(theme::menu_divider_style)
+        .into()
 }
 
 /// `content` with `tip` shown next to it, at `position`, while hovered.
@@ -211,6 +249,11 @@ impl EntmootApp {
                 Self::view_leave_server_dialog(conn),
                 Message::ShowLeaveServer(false),
             ),
+            Some(conn) if let Some(user_id) = &conn.profile => modal(
+                shell,
+                self.view_member_profile(conn, user_id),
+                Message::ShowProfile(None),
+            ),
             Some(conn) if let Some(attachment) = &conn.image_viewer => modal(
                 shell,
                 self.view_image_viewer(conn, attachment),
@@ -235,28 +278,6 @@ impl EntmootApp {
     /// then invite, disconnect and leave.
     fn view_server_menu(conn: &ConnectedServerState) -> Element<'_, Message> {
         let reconnecting = conn.reconnect_attempt.is_some();
-        let item = |icon: Icon, label: &'static str, danger: bool, on_press: Option<Message>| {
-            let color = match (&on_press, danger) {
-                (None, _) => theme::TEXT_MUTED,
-                (Some(_), true) => theme::DANGER_RED,
-                (Some(_), false) => theme::ICON,
-            };
-            button(
-                row![icons::icon(icon, 16.0, color), text(label).size(13)]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([7, 10])
-            .style(theme::menu_item_button(danger))
-            .on_press_maybe(on_press)
-        };
-        let divider = || {
-            container(Space::new())
-                .width(Length::Fill)
-                .height(1)
-                .style(theme::menu_divider_style)
-        };
         let status = if reconnecting {
             text("Reconnecting…").color(theme::WARN_AMBER)
         } else {
@@ -279,21 +300,21 @@ impl EntmootApp {
         container(
             column![
                 details,
-                divider(),
-                item(
+                menu_divider(),
+                menu_item(
                     Icon::UserPlus,
                     "Invite People",
                     false,
                     Some(Message::CreateInvitePressed)
                 ),
-                item(
+                menu_item(
                     Icon::Unplug,
                     "Disconnect",
                     false,
                     Some(Message::DisconnectPressed)
                 ),
-                divider(),
-                item(
+                menu_divider(),
+                menu_item(
                     Icon::LogOut,
                     "Leave Server",
                     true,
@@ -619,26 +640,33 @@ impl EntmootApp {
                 .filter(|c| c.kind == ChannelKind::ChannelVoice as i32)
             {
                 let in_this_voice = conn.active_voice_channel.as_deref() == Some(ch.id.as_str());
+                let mut name_row = row![
+                    text(if in_this_voice { "●" } else { "○" })
+                        .size(12)
+                        .color(if in_this_voice {
+                            theme::SPEAKING_GREEN
+                        } else {
+                            theme::TEXT_MUTED
+                        }),
+                    text(&ch.name).size(14),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                if ch.afk_timeout_secs > 0 {
+                    // Next to the name: a hovered row's gear covers its right end.
+                    name_row = name_row.push(
+                        container(text("AFK").size(10).color(theme::TEXT_MUTED))
+                            .padding([1, 5])
+                            .style(theme::afk_tag_style),
+                    );
+                }
                 // A channel is dragged together with the people in it.
                 let mut item = Column::new().spacing(CHANNEL_LIST_SPACING);
                 item = item.push(Self::channel_row(
-                    button(
-                        row![
-                            text(if in_this_voice { "●" } else { "○" }).size(12).color(
-                                if in_this_voice {
-                                    theme::SPEAKING_GREEN
-                                } else {
-                                    theme::TEXT_MUTED
-                                }
-                            ),
-                            text(&ch.name).size(14),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([6, 10])
-                    .style(theme::channel_button(in_this_voice))
-                    .on_press(Message::JoinVoiceChannel(ch.id.clone())),
+                    button(name_row)
+                        .padding([6, 10])
+                        .style(theme::channel_button(in_this_voice))
+                        .on_press(Message::JoinVoiceChannel(ch.id.clone())),
                     &ch.id,
                     in_this_voice,
                     can_manage,
@@ -690,12 +718,18 @@ impl EntmootApp {
                         ));
                     }
                     // The right padding centers the icons under a hovered channel's gear.
-                    item = item.push(container(member_row).width(Length::Fill).padding(Padding {
+                    let member_row = container(member_row).width(Length::Fill).padding(Padding {
                         top: 1.0,
                         right: 9.0,
                         bottom: 1.0,
                         left: 18.0,
-                    }));
+                    });
+                    item = item.push(self.participant_context(
+                        conn,
+                        member_row,
+                        &p.user_id,
+                        MenuPlace::Sidebar,
+                    ));
                 }
                 voice_list = voice_list.push(Self::draggable_channel(
                     conn, item, &ch.id, &voice_ids, can_manage,

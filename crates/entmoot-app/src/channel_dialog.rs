@@ -1,5 +1,6 @@
 //! State of the channel dialog, used to create a channel or to rename, re-cap, move and delete
-//! one (Admins and Owners only; the server enforces it).
+//! one, or to make a voice channel the server's AFK channel (Admins and Owners only; the server
+//! enforces it).
 
 use entmoot_client_core::{ChannelChanges, ClientCommand};
 use entmoot_proto::wire::{ChannelInfo, ChannelKind};
@@ -10,6 +11,8 @@ pub const MAX_CHANNEL_NAME_CHARS: usize = 64;
 pub const BITRATE_CAP_PRESETS_KBPS: [u32; 7] = [64, 96, 128, 192, 256, 320, 510];
 /// Bitrate cap preselected for a new voice channel.
 pub const DEFAULT_BITRATE_CAP_KBPS: u32 = 256;
+/// AFK timeouts offered for a voice channel, in seconds; 0 means it is not the AFK channel.
+pub const AFK_TIMEOUT_PRESETS_SECS: [u32; 5] = [0, 5 * 60, 15 * 60, 30 * 60, 60 * 60];
 
 /// Whether the dialog creates a channel or edits an existing one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +35,9 @@ pub enum ChannelDialogMsg {
     Name(String),
     /// A bitrate cap preset was picked.
     BitrateCap(u32),
-    /// Create, or save the changed name and bitrate cap.
+    /// An AFK timeout preset was picked, in seconds (0 = not the AFK channel).
+    AfkTimeout(u32),
+    /// Create, or save the changed name, bitrate cap and AFK timeout.
     Submit,
     /// Close without saving.
     Close,
@@ -66,10 +71,20 @@ pub struct ChannelDialog {
     pub name: String,
     /// Voice bitrate cap picked, in kbps.
     pub bitrate_cap_kbps: u32,
+    /// Idle seconds before members are moved here, or 0 if this is not the AFK channel.
+    pub afk_timeout_secs: u32,
     /// Whether the delete button was pressed once and now asks for confirmation.
     pub confirm_delete: bool,
-    /// Name and bitrate cap the edited channel had when the dialog opened.
-    saved: Option<(String, u32)>,
+    /// The edited channel as it was when the dialog opened.
+    saved: Option<Saved>,
+}
+
+/// The editable fields of a channel as the server has them.
+#[derive(Debug, Clone)]
+struct Saved {
+    name: String,
+    bitrate_cap_kbps: u32,
+    afk_timeout_secs: u32,
 }
 
 impl ChannelDialog {
@@ -80,6 +95,7 @@ impl ChannelDialog {
             kind,
             name: String::new(),
             bitrate_cap_kbps: DEFAULT_BITRATE_CAP_KBPS,
+            afk_timeout_secs: 0,
             confirm_delete: false,
             saved: None,
         }
@@ -94,8 +110,13 @@ impl ChannelDialog {
             kind: channel.kind(),
             name: channel.name.clone(),
             bitrate_cap_kbps: channel.bitrate_cap_kbps,
+            afk_timeout_secs: channel.afk_timeout_secs,
             confirm_delete: false,
-            saved: Some((channel.name.clone(), channel.bitrate_cap_kbps)),
+            saved: Some(Saved {
+                name: channel.name.clone(),
+                bitrate_cap_kbps: channel.bitrate_cap_kbps,
+                afk_timeout_secs: channel.afk_timeout_secs,
+            }),
         }
     }
 
@@ -131,16 +152,18 @@ impl ChannelDialog {
 
     /// The fields that differ from the edited channel's saved ones.
     fn changes(&self) -> ChannelChanges {
-        let Some((name, bitrate_cap_kbps)) = &self.saved else {
+        let Some(saved) = &self.saved else {
             return ChannelChanges::default();
         };
         let new_name = self.name.trim();
+        let is_voice = self.kind == ChannelKind::ChannelVoice;
         ChannelChanges {
-            name: (new_name != name).then(|| new_name.to_string()),
-            bitrate_cap_kbps: (self.kind == ChannelKind::ChannelVoice
-                && self.bitrate_cap_kbps != *bitrate_cap_kbps)
+            name: (new_name != saved.name).then(|| new_name.to_string()),
+            bitrate_cap_kbps: (is_voice && self.bitrate_cap_kbps != saved.bitrate_cap_kbps)
                 .then_some(self.bitrate_cap_kbps),
             position: None,
+            afk_timeout_secs: (is_voice && self.afk_timeout_secs != saved.afk_timeout_secs)
+                .then_some(self.afk_timeout_secs),
         }
     }
 
@@ -154,6 +177,7 @@ impl ChannelDialog {
             }
             ChannelDialogMsg::Name(name) => self.name = name,
             ChannelDialogMsg::BitrateCap(kbps) => self.bitrate_cap_kbps = kbps,
+            ChannelDialogMsg::AfkTimeout(secs) => self.afk_timeout_secs = secs,
             ChannelDialogMsg::Submit => {
                 if !self.can_submit() {
                     return DialogOutcome::Keep;
@@ -212,6 +236,7 @@ mod tests {
             kind: ChannelKind::ChannelVoice as i32,
             position: 1,
             bitrate_cap_kbps: 256,
+            afk_timeout_secs: 0,
         }
     }
 
@@ -271,6 +296,42 @@ mod tests {
                         ..ChannelChanges::default()
                     }
                 );
+            }
+            other => panic!("expected UpdateChannel, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_afk_timeout_is_saved_with_the_other_changes() {
+        let mut dialog = ChannelDialog::edit(&voice_channel());
+        dialog.update(ChannelDialogMsg::AfkTimeout(AFK_TIMEOUT_PRESETS_SECS[2]));
+        assert!(dialog.can_submit());
+        match dialog.update(ChannelDialogMsg::Submit) {
+            DialogOutcome::Close(Some(ClientCommand::UpdateChannel { changes, .. })) => {
+                assert_eq!(
+                    changes,
+                    ChannelChanges {
+                        afk_timeout_secs: Some(15 * 60),
+                        ..ChannelChanges::default()
+                    }
+                );
+            }
+            other => panic!("expected UpdateChannel, got {other:?}"),
+        }
+
+        // Turning it back off is a change too; picking the saved value again is not.
+        let afk = ChannelInfo {
+            afk_timeout_secs: 300,
+            ..voice_channel()
+        };
+        let mut dialog = ChannelDialog::edit(&afk);
+        dialog.update(ChannelDialogMsg::AfkTimeout(0));
+        dialog.update(ChannelDialogMsg::AfkTimeout(300));
+        assert!(!dialog.can_submit());
+        dialog.update(ChannelDialogMsg::AfkTimeout(0));
+        match dialog.update(ChannelDialogMsg::Submit) {
+            DialogOutcome::Close(Some(ClientCommand::UpdateChannel { changes, .. })) => {
+                assert_eq!(changes.afk_timeout_secs, Some(0));
             }
             other => panic!("expected UpdateChannel, got {other:?}"),
         }

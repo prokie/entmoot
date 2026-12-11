@@ -486,6 +486,18 @@ pub fn menu_item_button(danger: bool) -> impl Fn(&Theme, button::Status) -> butt
     }
 }
 
+/// The outlined tag after the AFK channel's name in the sidebar.
+pub fn afk_tag_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 /// A thin line between groups of a dropdown menu's items.
 pub fn menu_divider_style(_theme: &Theme) -> container::Style {
     container::Style {

@@ -5,15 +5,16 @@ use std::sync::Arc;
 
 use entmoot_proto::wire::server_envelope::Payload as Reply;
 use entmoot_proto::wire::{
-    ChannelKind, JoinVoiceRequest, JoinVoiceResponse, LeaveVoiceResponse, RequestKeyframe,
-    SetVoiceStateRequest, SetVoiceStateResponse, StartVideoStreamRequest, StartVideoStreamResponse,
-    StopVideoStreamRequest, StopVideoStreamResponse, SubscribeVideoRequest, SubscribeVideoResponse,
+    ChannelKind, JoinVoiceRequest, JoinVoiceResponse, KickFromVoiceRequest, KickFromVoiceResponse,
+    LeaveVoiceResponse, RequestKeyframe, SetVoiceStateRequest, SetVoiceStateResponse,
+    StartVideoStreamRequest, StartVideoStreamResponse, StopVideoStreamRequest,
+    StopVideoStreamResponse, SubscribeVideoRequest, SubscribeVideoResponse,
     UnsubscribeVideoRequest, UnsubscribeVideoResponse, VideoCodec, VideoStreamKind,
 };
 use entmoot_sfu::{JoinVoicePeer, SfuError, StartVideoStreamParams};
-use tracing::warn;
+use tracing::{info, warn};
 
-use super::{RpcCtx, db_err_payload, error_payload};
+use super::{RpcCtx, db_err_payload, error_payload, is_admin_or_owner};
 
 impl RpcCtx<'_> {
     pub(super) async fn join_voice(&self, req: JoinVoiceRequest) -> Reply {
@@ -72,6 +73,42 @@ impl RpcCtx<'_> {
             .leave_voice(&self.user.id, self.connection_id)
             .await;
         Reply::LeaveVoice(LeaveVoiceResponse {})
+    }
+
+    /// Removes another member from their voice channel. Admins and Owners only, and Admins
+    /// cannot remove Owners.
+    pub(super) async fn kick_from_voice(&self, req: KickFromVoiceRequest) -> Reply {
+        let actor = self.user;
+        if !is_admin_or_owner(actor.role) {
+            warn!(user_id = %actor.id, target_user_id = %req.user_id, "non-admin attempted to kick from voice");
+            return error_payload(
+                "FORBIDDEN",
+                "only admins and owners can remove people from voice",
+            );
+        }
+        if req.user_id == actor.id {
+            return error_payload(
+                "INVALID_ARGUMENT",
+                "leave voice instead of kicking yourself",
+            );
+        }
+        let target = match self.state.db.find_user_by_id(&req.user_id).await {
+            Ok(Some(target)) => target,
+            Ok(None) => return error_payload("NOT_FOUND", "no such member"),
+            Err(e) => return db_err_payload(&actor.id, "kick from voice", e),
+        };
+        // Roles are numbered by rank: Member < Admin < Owner.
+        if (target.role as i32) > (actor.role as i32) {
+            warn!(user_id = %actor.id, target_user_id = %target.id, "admin attempted to kick an owner from voice");
+            return error_payload("FORBIDDEN", "admins cannot remove owners from voice");
+        }
+        match self.state.sfu.kick_from_voice(&target.id, &actor.id).await {
+            Some(channel_id) => {
+                info!(user_id = %actor.id, target_user_id = %target.id, %channel_id, "kicked member from voice");
+                Reply::KickFromVoice(KickFromVoiceResponse {})
+            }
+            None => error_payload("NOT_IN_VOICE", "that member is not in a voice channel"),
+        }
     }
 
     pub(super) async fn set_voice_state(&self, req: SetVoiceStateRequest) -> Reply {

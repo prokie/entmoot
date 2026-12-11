@@ -14,7 +14,8 @@ use bytes::Bytes;
 use entmoot_proto::media::{AudioPacketHeader, VideoGopHeader};
 use entmoot_proto::wire::{
     ActiveSpeakers, ClientCapabilities, StreamViewers, VideoCodec, VideoStreamInfo,
-    VideoStreamKind, VoiceChannelParticipants, VoiceParticipant, VoiceRoomEvent, voice_room_event,
+    VideoStreamKind, VoiceChannelParticipants, VoiceKicked, VoiceParticipant, VoiceRoomEvent,
+    voice_room_event,
 };
 use thiserror::Error;
 use tokio::sync::{RwLock, broadcast, mpsc};
@@ -509,6 +510,31 @@ impl SfuRegistry {
         remove_peer_from_room(&mut inner.rooms, &channel_id, user_id);
         self.publish_voice_channel(&inner.rooms, &channel_id);
         info!(%user_id, %channel_id, connection_id, "peer left voice room");
+        Some(channel_id)
+    }
+
+    /// Removes `user_id` from their voice room on `by_user_id`'s behalf (whatever connection
+    /// they joined from), tells them with [`voice_room_event::Event::Kicked`] and the rest of
+    /// the room as if they left. Returns the room's channel ID, or `None` if they were in none.
+    pub async fn kick_from_voice(&self, user_id: &str, by_user_id: &str) -> Option<String> {
+        let mut inner = self.inner.write().await;
+        let channel_id = inner.user_room.remove(user_id)?;
+        if let Some(peer) = inner
+            .rooms
+            .get(&channel_id)
+            .and_then(|room| room.peers.get(user_id))
+        {
+            let event = VoiceRoomEvent {
+                channel_id: channel_id.clone(),
+                event: Some(voice_room_event::Event::Kicked(VoiceKicked {
+                    by_user_id: by_user_id.to_string(),
+                })),
+            };
+            send_room_event(&peer.events_tx, user_id, event);
+        }
+        remove_peer_from_room(&mut inner.rooms, &channel_id, user_id);
+        self.publish_voice_channel(&inner.rooms, &channel_id);
+        info!(%user_id, %by_user_id, %channel_id, "peer kicked from voice room");
         Some(channel_id)
     }
 
@@ -1991,6 +2017,45 @@ mod tests {
         let (alice_peer, _alice_ev, _alice_vrx) = join_peer("alice", 1);
         let joined = sfu.join_voice("lobby", alice_peer).await;
         assert_eq!(joined.participants.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn kicking_removes_a_peer_and_tells_them() {
+        let sfu = SfuRegistry::new();
+        let (alice_peer, mut alice_ev, _alice_vrx) = join_peer("alice", 1);
+        let (bob_peer, mut bob_ev, _bob_vrx) = join_peer("bob", 2);
+        sfu.join_voice("lounge", alice_peer).await;
+        sfu.join_voice("lounge", bob_peer).await;
+        while alice_ev.try_recv().is_ok() {}
+        while bob_ev.try_recv().is_ok() {}
+        let (mut rx, _) = sfu.subscribe_voice_channels().await;
+
+        assert_eq!(
+            sfu.kick_from_voice("bob", "alice").await.as_deref(),
+            Some("lounge")
+        );
+        let kicked = bob_ev.try_recv().unwrap();
+        assert_eq!(kicked.channel_id, "lounge");
+        assert!(matches!(
+            kicked.event,
+            Some(voice_room_event::Event::Kicked(VoiceKicked { by_user_id })) if by_user_id == "alice"
+        ));
+        assert!(matches!(
+            alice_ev.try_recv().unwrap().event,
+            Some(voice_room_event::Event::LeftUserId(uid)) if uid == "bob"
+        ));
+        let updates = channel_updates(&mut rx);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].0, "lounge");
+        assert_eq!(updates[0].1.len(), 1);
+
+        // Someone in no room cannot be kicked; the kicked peer can join again.
+        assert_eq!(sfu.kick_from_voice("bob", "alice").await, None);
+        let (bob_peer, _bob_ev, _bob_vrx) = join_peer("bob", 2);
+        assert_eq!(
+            sfu.join_voice("lounge", bob_peer).await.participants.len(),
+            2
+        );
     }
 
     #[tokio::test]

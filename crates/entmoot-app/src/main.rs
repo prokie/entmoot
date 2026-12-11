@@ -166,6 +166,14 @@ enum Message {
     ShowServerMenu(bool),
     /// Opens (`true`) or closes the dialog confirming that we leave the viewed server.
     ShowLeaveServer(bool),
+    /// Opens a voice participant's menu, right-clicked in the sidebar or on the stage.
+    OpenParticipantMenu(ParticipantMenu),
+    /// Closes the voice participant menu.
+    CloseParticipantMenu,
+    /// Opens the profile card of the member with this user ID, or closes it (`None`).
+    ShowProfile(Option<String>),
+    /// Removes the member with this user ID from their voice channel (Admins and Owners).
+    KickFromVoice(String),
     /// Leaves the viewed server, as confirmed in its dialog.
     ConfirmLeaveServer,
     /// Opens the dialog confirming that we remove the saved server at this index, without
@@ -403,6 +411,21 @@ impl SettingsPage {
     ];
 }
 
+/// Where a voice participant's menu was opened: everyone in voice shows in the sidebar, and
+/// the people in our own channel on the stage too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuPlace {
+    Sidebar,
+    Stage,
+}
+
+/// A voice participant's menu (profile, mute, kick), opened by right-clicking them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParticipantMenu {
+    user_id: String,
+    place: MenuPlace,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveStage {
     TextChat,
@@ -494,6 +517,10 @@ struct ConnectedServerState {
     confirm_leave: bool,
     /// Whether the server menu under the sidebar's server name is open.
     server_menu_open: bool,
+    /// The voice participant menu, while open.
+    participant_menu: Option<ParticipantMenu>,
+    /// The member whose profile card is open, by user ID.
+    profile: Option<String>,
     /// Files uploading for each channel's next message.
     uploads: PendingUploads,
     /// Decoded thumbnails of the selected channel, the full image in the viewer, and members'
@@ -582,6 +609,45 @@ impl ConnectedServerState {
             Role::try_from(self.self_user.role),
             Ok(Role::Admin | Role::Owner)
         )
+    }
+
+    /// Whether we may remove `user_id` from voice: Admins remove Members and Admins, Owners
+    /// anyone, and nobody themselves. The server checks the same.
+    fn can_kick_from_voice(&self, user_id: &str) -> bool {
+        self.can_manage_channels()
+            && user_id != self.self_user.id
+            && self
+                .users
+                .iter()
+                .find(|u| u.id == user_id)
+                .is_some_and(|u| u.role <= self.self_user.role)
+    }
+
+    /// The voice channel `user_id` is in, if any.
+    fn voice_channel_of(&self, user_id: &str) -> Option<&ChannelInfo> {
+        let ours = self
+            .active_voice_channel
+            .as_deref()
+            .filter(|_| self.voice_participants.iter().any(|p| p.user_id == user_id));
+        let channel_id = ours.or_else(|| {
+            self.voice_channel_participants
+                .iter()
+                .find(|(_, people)| people.iter().any(|p| p.user_id == user_id))
+                .map(|(id, _)| id.as_str())
+        })?;
+        self.channels.iter().find(|c| c.id == channel_id)
+    }
+
+    /// The voice track of `user_id` while they are in our voice channel with us, which mutes
+    /// them for us and sets how loud we hear them.
+    fn voice_track_of(&self, user_id: &str) -> Option<u32> {
+        if user_id == self.self_user.id {
+            return None;
+        }
+        self.voice_participants
+            .iter()
+            .find(|p| p.user_id == user_id)
+            .map(|p| p.voice_track_id)
     }
 
     /// Whether we are the server's only owner, who may not leave it.
@@ -786,6 +852,7 @@ impl ConnectedServerState {
         self.share_dialog = None;
         self.confirm_leave = false;
         self.server_menu_open = false;
+        self.participant_menu = None;
     }
 
     /// Drops what only the viewed server keeps, as this one goes to the background: the core
@@ -800,6 +867,8 @@ impl ConnectedServerState {
         self.share_dialog = None;
         self.confirm_leave = false;
         self.server_menu_open = false;
+        self.participant_menu = None;
+        self.profile = None;
         self.files_hovering = false;
     }
 }
@@ -1033,6 +1102,8 @@ impl EntmootApp {
                 || c.share_dialog.is_some()
                 || c.confirm_leave
                 || c.server_menu_open
+                || c.participant_menu.is_some()
+                || c.profile.is_some()
         });
         if self.input_mode == SavedInputMode::PushToTalk
             || self.fullscreen.is_some()
@@ -1366,7 +1437,9 @@ impl EntmootApp {
                         if closed_share {
                             self.capture_thumbnails.clear();
                         }
-                        conn.channel_dialog.take().is_some()
+                        conn.participant_menu.take().is_some()
+                            || conn.profile.take().is_some()
+                            || conn.channel_dialog.take().is_some()
                             || conn.channel_drag.take().is_some()
                             || closed_share
                             || std::mem::take(&mut conn.confirm_leave)
@@ -1509,6 +1582,31 @@ impl EntmootApp {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.server_menu_open = false;
                     conn.confirm_leave = open;
+                }
+            }
+            Message::OpenParticipantMenu(menu) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.participant_menu = Some(menu);
+                }
+            }
+            Message::CloseParticipantMenu => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.participant_menu = None;
+                }
+            }
+            Message::ShowProfile(user_id) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.participant_menu = None;
+                    conn.profile = user_id;
+                }
+            }
+            Message::KickFromVoice(user_id) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.participant_menu = None;
+                    conn.profile = None;
+                    if conn.can_kick_from_voice(&user_id) {
+                        self.send_cmd(ClientCommand::KickFromVoice { user_id });
+                    }
                 }
             }
             Message::ConfirmLeaveServer => {
@@ -2630,6 +2728,8 @@ impl EntmootApp {
                     share_dialog: None,
                     confirm_leave: false,
                     server_menu_open: false,
+                    participant_menu: None,
+                    profile: None,
                     uploads: PendingUploads::default(),
                     images: ImageCache::default(),
                     saves: HashMap::new(),
@@ -2845,6 +2945,36 @@ impl EntmootApp {
                 if let Some(conn) = self.voice_server_mut() {
                     conn.active_speakers = speakers;
                 }
+            }
+            ClientUpdate::KickedFromVoice {
+                channel_id,
+                by_user_id,
+            } => {
+                if let Some(conn) = self.voice_server() {
+                    let channel = conn
+                        .channels
+                        .iter()
+                        .find(|c| c.id == channel_id)
+                        .map_or("voice", |c| c.name.as_str());
+                    let by = conn
+                        .users
+                        .iter()
+                        .find(|u| u.id == by_user_id)
+                        .map_or("an admin", |u| u.display_name.as_str());
+                    let text = format!("{by} removed you from {channel}.");
+                    self.show_toast(text);
+                }
+            }
+            ClientUpdate::MovedToAfk { channel_name, idle } => {
+                let minutes = idle.as_secs() / 60;
+                let idle = if minutes == 1 {
+                    "a minute".to_string()
+                } else {
+                    format!("{minutes} minutes")
+                };
+                self.show_toast(format!(
+                    "Moved to {channel_name} after {idle} without speaking."
+                ));
             }
             ClientUpdate::VoiceLeft => {
                 let mut mark_read = None;
@@ -3606,6 +3736,7 @@ mod tests {
             kind: ChannelKind::ChannelVoice as i32,
             position: 0,
             bitrate_cap_kbps: 96,
+            afk_timeout_secs: 0,
         };
         let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![lounge])));
         app.bitrate_kbps = 192;
@@ -3911,6 +4042,166 @@ mod tests {
         let _ = app.update(Message::ShowLeaveServer(true));
         assert!(!menu_open(&app));
         assert!(app.connected.as_ref().unwrap().confirm_leave);
+    }
+
+    /// A voice channel `lounge` holding us and `others`, with each of them a member of `role`.
+    fn in_voice_with(app: &mut EntmootApp, self_role: Role, others: &[(&str, Role)]) {
+        let conn = app.connected.as_mut().unwrap();
+        conn.self_user = UserInfo {
+            id: "me".into(),
+            display_name: "Me".into(),
+            role: self_role as i32,
+            online: true,
+            ..UserInfo::default()
+        };
+        conn.users = std::iter::once(conn.self_user.clone())
+            .chain(others.iter().map(|(id, role)| UserInfo {
+                id: (*id).into(),
+                display_name: id.to_uppercase(),
+                role: *role as i32,
+                online: true,
+                public_key: (0..32).collect(),
+                ..UserInfo::default()
+            }))
+            .collect();
+        conn.channels = vec![ChannelInfo {
+            id: "lounge".into(),
+            name: "Lounge".into(),
+            kind: ChannelKind::ChannelVoice as i32,
+            ..ChannelInfo::default()
+        }];
+        conn.active_voice_channel = Some("lounge".into());
+        conn.voice_participants = conn
+            .users
+            .iter()
+            .zip(1..)
+            .map(|(u, track)| VoiceParticipant {
+                user_id: u.id.clone(),
+                display_name: u.display_name.clone(),
+                voice_track_id: track,
+                ..VoiceParticipant::default()
+            })
+            .collect();
+    }
+
+    #[test]
+    fn only_admins_and_owners_kick_and_never_above_their_rank() {
+        let mut app = connected_app();
+        let others = [
+            ("member", Role::Member),
+            ("admin", Role::Admin),
+            ("owner", Role::Owner),
+        ];
+        let can_kick = |app: &EntmootApp| -> Vec<&'static str> {
+            let conn = app.connected.as_ref().unwrap();
+            ["me", "member", "admin", "owner", "stranger"]
+                .into_iter()
+                .filter(|id| conn.can_kick_from_voice(id))
+                .collect()
+        };
+        in_voice_with(&mut app, Role::Member, &others);
+        assert!(can_kick(&app).is_empty());
+        in_voice_with(&mut app, Role::Admin, &others);
+        assert_eq!(can_kick(&app), ["member", "admin"]);
+        in_voice_with(&mut app, Role::Owner, &others);
+        assert_eq!(can_kick(&app), ["member", "admin", "owner"]);
+    }
+
+    #[test]
+    fn the_participant_menu_opens_profiles_mutes_and_kicks() {
+        let mut app = connected_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        in_voice_with(
+            &mut app,
+            Role::Admin,
+            &[("ann", Role::Member), ("olive", Role::Owner)],
+        );
+        let conn = |app: &EntmootApp| -> (Option<ParticipantMenu>, Option<String>) {
+            let conn = app.connected.as_ref().unwrap();
+            (conn.participant_menu.clone(), conn.profile.clone())
+        };
+        let menu = |user_id: &str, place| ParticipantMenu {
+            user_id: user_id.into(),
+            place,
+        };
+
+        // Right-clicking someone on the stage opens their menu there; the view draws it.
+        let _ = app.update(Message::OpenParticipantMenu(menu("ann", MenuPlace::Stage)));
+        let _ = app.view(app.main_window);
+        assert_eq!(conn(&app).0, Some(menu("ann", MenuPlace::Stage)));
+        let conn_state = app.connected.as_ref().unwrap();
+        assert_eq!(conn_state.voice_track_of("ann"), Some(2));
+        assert_eq!(
+            conn_state.voice_track_of("me"),
+            None,
+            "we cannot mute ourselves"
+        );
+        assert_eq!(
+            conn_state.voice_channel_of("ann").map(|c| c.name.as_str()),
+            Some("Lounge")
+        );
+
+        // Mute for Me keeps the menu open, as it shows the new state.
+        let _ = app.update(Message::ToggleTrackMute(2));
+        assert_eq!(app.track_mutes.get(&2), Some(&true));
+        assert!(conn(&app).0.is_some());
+
+        // View Profile swaps the menu for the profile card, which Esc closes.
+        let _ = app.update(Message::ShowProfile(Some("ann".into())));
+        let _ = app.view(app.main_window);
+        assert_eq!(conn(&app), (None, Some("ann".into())));
+        let escape = Key::Named(keyboard::key::Named::Escape);
+        let _ = app.update(Message::KeyboardEvent(keyboard::Event::KeyPressed {
+            key: escape.clone(),
+            modified_key: escape,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }));
+        assert_eq!(conn(&app), (None, None));
+        sent_commands(&mut rx);
+
+        // Kicking closes the menu; only those of our rank or below are sent to the server.
+        let _ = app.update(Message::OpenParticipantMenu(menu(
+            "olive",
+            MenuPlace::Sidebar,
+        )));
+        let _ = app.view(app.main_window);
+        let _ = app.update(Message::KickFromVoice("olive".into()));
+        assert_eq!(conn(&app), (None, None));
+        assert!(sent_commands(&mut rx).is_empty());
+        let _ = app.update(Message::KickFromVoice("ann".into()));
+        assert!(matches!(
+            sent_commands(&mut rx).as_slice(),
+            [ClientCommand::KickFromVoice { user_id }] if user_id == "ann"
+        ));
+    }
+
+    #[test]
+    fn being_kicked_or_moved_to_afk_says_so() {
+        let mut app = connected_app();
+        in_voice_with(&mut app, Role::Member, &[("ada", Role::Admin)]);
+        let toast = |app: &EntmootApp| app.status_toast.as_ref().map(|t| t.text.clone());
+
+        let _ = app.update(core_update(ClientUpdate::KickedFromVoice {
+            channel_id: "lounge".into(),
+            by_user_id: "ada".into(),
+        }));
+        let _ = app.update(core_update(ClientUpdate::VoiceLeft));
+        assert_eq!(toast(&app).as_deref(), Some("ADA removed you from Lounge."));
+        assert_eq!(app.connected.as_ref().unwrap().active_voice_channel, None);
+
+        let _ = app.update(core_update(ClientUpdate::MovedToAfk {
+            channel_name: "Sleeping".into(),
+            idle: Duration::from_secs(15 * 60 + 20),
+        }));
+        assert_eq!(
+            toast(&app).as_deref(),
+            Some("Moved to Sleeping after 15 minutes without speaking.")
+        );
     }
 
     #[test]

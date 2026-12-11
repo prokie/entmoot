@@ -127,6 +127,8 @@ pub struct ChannelRow {
     pub kind: ChannelKind,
     pub position: i32,
     pub bitrate_cap_kbps: u32,
+    /// Non-zero on the AFK channel: seconds without speaking before members are moved there.
+    pub afk_timeout_secs: u32,
 }
 
 impl ChannelRow {
@@ -137,6 +139,7 @@ impl ChannelRow {
             kind: self.kind as i32,
             position: self.position,
             bitrate_cap_kbps: self.bitrate_cap_kbps,
+            afk_timeout_secs: self.afk_timeout_secs,
         }
     }
 }
@@ -150,6 +153,9 @@ pub struct ChannelChanges {
     pub bitrate_cap_kbps: Option<u32>,
     /// New index among the channels of the same kind (`0` = first); past the end moves it last.
     pub position: Option<u32>,
+    /// New, already validated AFK timeout: non-zero makes the channel the AFK channel, taking
+    /// that role from any other; `0` makes it an ordinary channel.
+    pub afk_timeout_secs: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -254,6 +260,19 @@ impl Database {
         Ok(row.map(|r| row_to_user(&r)))
     }
 
+    /// Finds the member with this ID. People who left the server are not members.
+    pub async fn find_user_by_id(&self, user_id: &str) -> anyhow::Result<Option<UserRow>> {
+        let row = sqlx::query(
+            "SELECT id, public_key, display_name, role, created_at_ms, avatar_blob_hash \
+             FROM users WHERE id = ?1 AND left_at_ms IS NULL",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.map(|r| row_to_user(&r)))
+    }
+
     pub async fn update_display_name(
         &self,
         user_id: &str,
@@ -306,7 +325,7 @@ impl Database {
 
     pub async fn list_channels(&self) -> anyhow::Result<Vec<ChannelRow>> {
         let rows = sqlx::query(
-            "SELECT id, name, kind, position, bitrate_cap_kbps \
+            "SELECT id, name, kind, position, bitrate_cap_kbps, afk_timeout_secs \
              FROM channels ORDER BY kind ASC, position ASC, name ASC, id ASC",
         )
         .fetch_all(&self.pool)
@@ -316,7 +335,7 @@ impl Database {
 
     pub async fn find_channel_by_id(&self, channel_id: &str) -> anyhow::Result<Option<ChannelRow>> {
         let row = sqlx::query(
-            "SELECT id, name, kind, position, bitrate_cap_kbps \
+            "SELECT id, name, kind, position, bitrate_cap_kbps, afk_timeout_secs \
              FROM channels WHERE id = ?1",
         )
         .bind(channel_id)
@@ -359,6 +378,7 @@ impl Database {
             kind,
             position: next_pos,
             bitrate_cap_kbps,
+            afk_timeout_secs: 0,
         })
     }
 
@@ -373,7 +393,8 @@ impl Database {
         let mut tx = self.pool.begin().await?;
 
         let Some(row) = sqlx::query(
-            "SELECT id, name, kind, position, bitrate_cap_kbps FROM channels WHERE id = ?1",
+            "SELECT id, name, kind, position, bitrate_cap_kbps, afk_timeout_secs \
+             FROM channels WHERE id = ?1",
         )
         .bind(channel_id)
         .fetch_optional(&mut *tx)
@@ -399,6 +420,22 @@ impl Database {
                 .execute(&mut *tx)
                 .await?;
             channel.bitrate_cap_kbps = kbps;
+        }
+
+        if let Some(secs) = changes.afk_timeout_secs {
+            // A server has at most one AFK channel.
+            if secs > 0 {
+                sqlx::query("UPDATE channels SET afk_timeout_secs = 0 WHERE id != ?1")
+                    .bind(channel_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query("UPDATE channels SET afk_timeout_secs = ?1 WHERE id = ?2")
+                .bind(i64::from(secs))
+                .bind(channel_id)
+                .execute(&mut *tx)
+                .await?;
+            channel.afk_timeout_secs = secs;
         }
 
         if let Some(position) = changes.position {
@@ -430,7 +467,7 @@ impl Database {
     pub async fn delete_channel(&self, channel_id: &str) -> anyhow::Result<Option<ChannelRow>> {
         let row = sqlx::query(
             "DELETE FROM channels WHERE id = ?1 \
-             RETURNING id, name, kind, position, bitrate_cap_kbps",
+             RETURNING id, name, kind, position, bitrate_cap_kbps, afk_timeout_secs",
         )
         .bind(channel_id)
         .fetch_optional(&self.pool)
@@ -1144,12 +1181,14 @@ fn row_to_user(row: &sqlx::sqlite::SqliteRow) -> UserRow {
 fn row_to_channel(row: &sqlx::sqlite::SqliteRow) -> ChannelRow {
     let kind_i32: i32 = row.get("kind");
     let bitrate: i64 = row.get("bitrate_cap_kbps");
+    let afk_timeout: i64 = row.get("afk_timeout_secs");
     ChannelRow {
         id: row.get("id"),
         name: row.get("name"),
         kind: ChannelKind::try_from(kind_i32).unwrap_or(ChannelKind::ChannelText),
         position: row.get("position"),
         bitrate_cap_kbps: bitrate.max(0) as u32,
+        afk_timeout_secs: afk_timeout.clamp(0, i64::from(u32::MAX)) as u32,
     }
 }
 
@@ -1372,6 +1411,37 @@ mod tests {
             names(&channels, ChannelKind::ChannelText),
             ["general", "a", "bee"]
         );
+
+        // A server has one AFK channel: picking another takes the role from the first.
+        let lounge = channels
+            .iter()
+            .find(|c| c.kind == ChannelKind::ChannelVoice)
+            .unwrap()
+            .clone();
+        let afk = db
+            .create_channel("AFK", ChannelKind::ChannelVoice, 64)
+            .await
+            .unwrap();
+        let set_afk = |secs| ChannelChanges {
+            afk_timeout_secs: Some(secs),
+            ..ChannelChanges::default()
+        };
+        db.update_channel(&lounge.id, &set_afk(300)).await.unwrap();
+        let moved = db.update_channel(&afk.id, &set_afk(900)).await.unwrap();
+        assert_eq!(moved.unwrap().afk_timeout_secs, 900);
+        let afk_channels = |channels: &[ChannelRow]| -> Vec<(String, u32)> {
+            channels
+                .iter()
+                .filter(|c| c.afk_timeout_secs > 0)
+                .map(|c| (c.name.clone(), c.afk_timeout_secs))
+                .collect()
+        };
+        assert_eq!(
+            afk_channels(&db.list_channels().await.unwrap()),
+            [("AFK".to_string(), 900)]
+        );
+        db.update_channel(&afk.id, &set_afk(0)).await.unwrap();
+        assert!(afk_channels(&db.list_channels().await.unwrap()).is_empty());
 
         assert!(
             db.update_channel("missing", &ChannelChanges::default())

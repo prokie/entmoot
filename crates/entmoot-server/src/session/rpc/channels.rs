@@ -54,6 +54,7 @@ impl RpcCtx<'_> {
             name: req.name,
             bitrate_cap_kbps: req.bitrate_cap_kbps,
             position: req.position,
+            afk_timeout_secs: req.afk_timeout_secs,
         };
         match self.state.channels.update(&req.channel_id, update).await {
             Ok(ch) => {
@@ -63,6 +64,7 @@ impl RpcCtx<'_> {
                     name = %ch.name,
                     position = ch.position,
                     bitrate_cap_kbps = ch.bitrate_cap_kbps,
+                    afk_timeout_secs = ch.afk_timeout_secs,
                     "channel changed"
                 );
                 Reply::UpdateChannel(UpdateChannelResponse {

@@ -130,6 +130,12 @@ pub enum ClientCommand {
         /// Local mute state.
         muted: bool,
     },
+    /// Remove a member from the viewed server's voice channel they are in (Admin/Owner only;
+    /// Admins cannot remove Owners).
+    KickFromVoice {
+        /// Who to remove.
+        user_id: String,
+    },
     /// Request the server to mint a new invite code (Admin/Owner only).
     CreateInvite {
         /// Role assigned to users redeeming the invite.
@@ -454,6 +460,21 @@ pub enum ClientUpdate {
     },
     /// Left the active voice channel.
     VoiceLeft,
+    /// An admin removed us from our voice channel; [`Self::VoiceLeft`] follows right after.
+    KickedFromVoice {
+        /// The channel we were removed from.
+        channel_id: String,
+        /// The admin or owner who removed us.
+        by_user_id: String,
+    },
+    /// We had not spoken for the server's AFK timeout, so we moved to its AFK channel;
+    /// [`Self::VoiceJoined`] for that channel came just before.
+    MovedToAfk {
+        /// The AFK channel's name.
+        channel_name: String,
+        /// How long we had not spoken.
+        idle: Duration,
+    },
     /// Periodic 20 Hz speaking-level and jitter telemetry while in voice.
     VoiceTelemetry(VoiceTelemetrySnapshot),
     /// Periodic live video publish and watched-stream telemetry while in voice.
@@ -896,6 +917,11 @@ struct ActiveVoice {
     screen_publisher: Option<(VideoStreamInfo, VideoPublishEngine)>,
     webcam_publisher: Option<(VideoStreamInfo, VideoPublishEngine)>,
     video_viewers: VideoViewerManager,
+    /// The engine's speech frame count when we last looked (see
+    /// [`ActorState::move_to_afk_if_idle`]).
+    speech_frames_seen: u64,
+    /// When we last spoke, or joined this channel.
+    last_spoke: Instant,
 }
 
 impl ActiveVoice {
@@ -1280,6 +1306,7 @@ pub async fn run_client_actor(
                 actor.handle_server_event(Slot::Background, maybe_event).await;
             }
             _ = telemetry_tick.tick(), if needs_ticks => {
+                actor.move_to_afk_if_idle().await;
                 if let Some(conn) = actor.servers.voice_server()
                     && let Some(voice) = conn.voice.as_ref()
                 {
@@ -1601,6 +1628,7 @@ impl ActorState {
             let screen_publisher = prev_voice.screen_publisher;
             let webcam_publisher = prev_voice.webcam_publisher;
             let video_viewers = prev_voice.video_viewers;
+            let last_spoke = prev_voice.last_spoke;
             prev_voice.engine.stop();
 
             match VoiceCallEngine::start(
@@ -1632,6 +1660,9 @@ impl ActorState {
                         screen_publisher,
                         webcam_publisher,
                         video_viewers,
+                        // The new engine counts speech frames from zero.
+                        speech_frames_seen: 0,
+                        last_spoke,
                     });
                 }
                 Err(e) => {
@@ -2113,6 +2144,17 @@ impl ActorState {
                 if let Err(e) = conn.session.update_channel(channel_id, changes).await {
                     self.update_tx
                         .emit(ClientUpdate::Error(format!("Change channel failed: {e}")))
+                        .await;
+                }
+            }
+
+            ClientCommand::KickFromVoice { user_id } => {
+                let Some(conn) = self.servers.viewed.as_mut() else {
+                    return;
+                };
+                if let Err(e) = conn.session.kick_from_voice(user_id).await {
+                    self.update_tx
+                        .emit(ClientUpdate::Error(format!("Kick from voice failed: {e}")))
                         .await;
                 }
             }
@@ -3130,6 +3172,48 @@ impl ActorState {
         }
     }
 
+    /// Moves us to the AFK channel of the server we are in voice on, once we have not spoken
+    /// for its AFK timeout. Called on every telemetry tick while in voice.
+    async fn move_to_afk_if_idle(&mut self) {
+        let slot = if self
+            .servers
+            .background
+            .as_ref()
+            .is_some_and(|c| c.voice.is_some())
+        {
+            Slot::Background
+        } else {
+            Slot::Viewed
+        };
+        let Some(conn) = self.servers.get_mut(slot) else {
+            return;
+        };
+        let Some(voice) = conn.voice.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let spoken = voice.engine.control().speech_frames();
+        if spoken != voice.speech_frames_seen {
+            voice.speech_frames_seen = spoken;
+            voice.last_spoke = now;
+            return;
+        }
+        let idle = now.duration_since(voice.last_spoke);
+        let Some(afk) = afk_move_due(&conn.channels, &voice.channel_id, idle) else {
+            return;
+        };
+        let (afk_id, afk_name) = (afk.id.clone(), afk.name.clone());
+        info!(channel_id = %afk_id, idle_secs = idle.as_secs(), "moving to the AFK channel after not speaking");
+        if self.join_voice(slot, afk_id).await {
+            self.update_tx
+                .emit(ClientUpdate::MovedToAfk {
+                    channel_name: afk_name,
+                    idle,
+                })
+                .await;
+        }
+    }
+
     /// Joins `channel_id` on the server in `slot` and starts the call's audio, ending a call we
     /// are in there. Returns whether we joined; if not, the UI has been told why.
     async fn join_voice(&mut self, slot: Slot, channel_id: String) -> bool {
@@ -3199,6 +3283,8 @@ impl ActorState {
             screen_publisher: None,
             webcam_publisher: None,
             video_viewers,
+            speech_frames_seen: 0,
+            last_spoke: Instant::now(),
         });
         self.update_tx
             .emit(ClientUpdate::VoiceJoined {
@@ -3569,6 +3655,22 @@ impl ActorState {
             return;
         };
         let self_user_id = conn.session.self_user().id.clone();
+        if let Some(voice_room_event::Event::Kicked(kicked)) = ev.event {
+            if let Some(voice) = conn.voice.take_if(|v| v.channel_id == ev.channel_id) {
+                voice.shutdown();
+                info!(channel_id = %ev.channel_id, by_user_id = %kicked.by_user_id, "removed from voice by an admin");
+                self.play_sound(SoundEffect::VoiceLeave);
+                // Before `VoiceLeft`, while the UI still knows the server we were in voice on.
+                self.update_tx
+                    .emit(ClientUpdate::KickedFromVoice {
+                        channel_id: ev.channel_id,
+                        by_user_id: kicked.by_user_id,
+                    })
+                    .await;
+                self.update_tx.emit(ClientUpdate::VoiceLeft).await;
+            }
+            return;
+        }
         let Some(voice) = conn.voice.as_mut() else {
             return;
         };
@@ -3702,7 +3804,8 @@ impl ActorState {
                     })
                     .await;
             }
-            None => {}
+            // Handled before the room's state is borrowed.
+            Some(voice_room_event::Event::Kicked(_)) | None => {}
         }
 
         if let Some(effect) = cue {
@@ -3725,6 +3828,21 @@ fn update_local_participant(
         p.self_muted = self_muted;
         p.self_deafened = self_deafened;
     }
+}
+
+/// The AFK channel among `channels` to move to from voice channel `current` after `idle`
+/// without speaking, once that reaches its timeout; `None` if there is none or we are in it.
+fn afk_move_due<'a>(
+    channels: &'a [ChannelInfo],
+    current: &str,
+    idle: Duration,
+) -> Option<&'a ChannelInfo> {
+    channels
+        .iter()
+        .find(|c| c.afk_timeout_secs > 0 && c.kind == ChannelKind::ChannelVoice as i32)
+        .filter(|afk| {
+            afk.id != current && idle >= Duration::from_secs(u64::from(afk.afk_timeout_secs))
+        })
 }
 
 /// Opus bitrate to send voice at: `preferred_kbps`, lowered to a channel's `cap_kbps` (`0` =
@@ -3794,7 +3912,36 @@ mod tests {
     use entmoot_audio::{AudioAppSource, SYSTEM_AUDIO_SOURCE_ID};
     use entmoot_video::{CaptureSourceKind, CaptureTargetInfo};
 
-    use super::{capped_voice_bitrate_kbps, enrich_app_audio_names, invite_address};
+    use super::{afk_move_due, capped_voice_bitrate_kbps, enrich_app_audio_names, invite_address};
+
+    #[test]
+    fn idle_members_move_to_the_afk_channel_once_its_timeout_passes() {
+        use std::time::Duration;
+
+        use entmoot_proto::wire::{ChannelInfo, ChannelKind};
+
+        let voice = |id: &str, afk_timeout_secs| ChannelInfo {
+            id: id.into(),
+            name: id.into(),
+            kind: ChannelKind::ChannelVoice as i32,
+            afk_timeout_secs,
+            ..ChannelInfo::default()
+        };
+        let minutes = |m: u64| Duration::from_secs(m * 60);
+        let channels = [voice("lounge", 0), voice("afk", 300)];
+        let due = |current, idle| afk_move_due(&channels, current, idle).map(|c| c.id.as_str());
+
+        assert_eq!(due("lounge", minutes(4)), None);
+        assert_eq!(due("lounge", minutes(5)), Some("afk"));
+        assert_eq!(due("afk", minutes(60)), None, "already there");
+        // No AFK channel, or only a text channel claiming it: nowhere to go.
+        assert_eq!(afk_move_due(&channels[..1], "lounge", minutes(60)), None);
+        let text = ChannelInfo {
+            kind: ChannelKind::ChannelText as i32,
+            ..voice("chat", 60)
+        };
+        assert_eq!(afk_move_due(&[text], "lounge", minutes(60)), None);
+    }
 
     #[test]
     fn app_audio_fallback_names_use_matching_window_titles() {

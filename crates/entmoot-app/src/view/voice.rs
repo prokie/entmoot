@@ -12,7 +12,7 @@ use iced::{Alignment, Color, Element, Length, Padding, Size};
 
 use super::avatar;
 use super::icons::{self, Icon};
-use crate::{ConnectedServerState, EntmootApp, LocalVideoState, Message, theme};
+use crate::{ConnectedServerState, EntmootApp, LocalVideoState, MenuPlace, Message, theme};
 
 /// Narrowest a participant tile gets; participants who don't fit at this width scroll.
 const MIN_TILE_WIDTH: f32 = 240.0;
@@ -389,7 +389,7 @@ impl EntmootApp {
             .height(self.tile_height(tile_width))
             .style(theme::participant_card_style(speaking));
 
-        if is_self {
+        let card: Element<'a, Message> = if is_self {
             card.into()
         } else {
             let track_id = p.voice_track_id;
@@ -397,7 +397,8 @@ impl EntmootApp {
                 .on_enter(Message::ParticipantCardEntered(track_id))
                 .on_exit(Message::ParticipantCardExited(track_id))
                 .into()
-        }
+        };
+        self.participant_context(conn, card, &p.user_id, MenuPlace::Stage)
     }
 
     /// Tooltip and click action for a streaming participant's `LIVE` badge, or `None` if `p` is
@@ -748,15 +749,15 @@ impl EntmootApp {
                     tooltip::Position::Top,
                 ));
             }
-            container(chip)
+            let chip = container(chip)
                 .padding(Padding {
                     top: 3.0,
                     right: 12.0,
                     bottom: 3.0,
                     left: 3.0,
                 })
-                .style(theme::participant_chip_style(speaking))
-                .into()
+                .style(theme::participant_chip_style(speaking));
+            self.participant_context(conn, chip, &p.user_id, MenuPlace::Stage)
         });
         Row::with_children(chips)
             .spacing(8)

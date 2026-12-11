@@ -80,6 +80,9 @@ message ChannelInfo {
   ChannelKind kind = 3;
   int32 position = 4;
   uint32 bitrate_cap_kbps = 5;
+  // Voice channels only: non-zero on the server's AFK channel (at most one). Members in another
+  // voice channel who have not spoken for this many seconds are moved here by their own client.
+  uint32 afk_timeout_secs = 6;
 }
 
 message ReadStateInfo {
@@ -144,6 +147,9 @@ message UpdateChannelRequest {
   optional uint32 bitrate_cap_kbps = 3;
   // New index among the channels of the same kind (0 = first); past the end moves it last.
   optional uint32 position = 4;
+  // Voice channels only: non-zero makes this the AFK channel with this timeout (60..=86400
+  // seconds), taking that role from any other channel; 0 makes it an ordinary channel.
+  optional uint32 afk_timeout_secs = 5;
 }
 
 message UpdateChannelResponse {
@@ -270,6 +276,19 @@ message SetVoiceStateRequest {
 
 message SetVoiceStateResponse {}
 
+// Removes a member from the voice channel they are in (Admin/Owner only). Admins cannot remove
+// Owners. The member gets `VoiceRoomEvent.kicked`; they may join again.
+message KickFromVoiceRequest {
+  string user_id = 1;
+}
+
+message KickFromVoiceResponse {}
+
+// You were removed from the voice channel by `by_user_id`, and are no longer in it.
+message VoiceKicked {
+  string by_user_id = 1;
+}
+
 enum VideoStreamKind {
   VIDEO_STREAM_SCREEN = 0;
   VIDEO_STREAM_WEBCAM = 1;
@@ -349,6 +368,8 @@ message VoiceRoomEvent {
     uint32 keyframe_requested_track_id = 7;
     ActiveSpeakers active_speakers = 8;
     StreamViewers stream_viewers = 9;
+    // Sent only to the member removed with `KickFromVoiceRequest`.
+    VoiceKicked kicked = 10;
   }
 }
 
@@ -548,6 +569,7 @@ message ClientEnvelope {
     DeleteChannelRequest delete_channel = 22;
     LeaveServerRequest leave_server = 23;
     SetAvatarRequest set_avatar = 24;
+    KickFromVoiceRequest kick_from_voice = 25;
   }
 }
 
@@ -587,5 +609,6 @@ message ServerEnvelope {
     LeaveServerResponse leave_server = 28;
     MemberLeft member_left = 29;
     SetAvatarResponse set_avatar = 30;
+    KickFromVoiceResponse kick_from_voice = 31;
   }
 }
