@@ -31,6 +31,11 @@ impl RpcCtx<'_> {
             }
             Err(e) => return db_err_payload(&user.id, "join voice", e),
         };
+        // They may have renamed themselves since they authenticated.
+        let display_name = match state.db.find_user_by_id(&user.id).await {
+            Ok(Some(current)) => current.display_name,
+            _ => user.display_name.clone(),
+        };
         let outcome = state
             .sfu
             .join_voice(
@@ -38,7 +43,7 @@ impl RpcCtx<'_> {
                 JoinVoicePeer {
                     connection_id: self.connection_id,
                     user_id: user.id.clone(),
-                    display_name: user.display_name.clone(),
+                    display_name,
                     self_muted: req.self_muted,
                     self_deafened: req.self_deafened,
                     capabilities: self.capabilities.cloned(),

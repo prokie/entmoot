@@ -8,10 +8,11 @@
 
 use entmoot_audio::{AudioDeviceKind, NoiseSuppressionMode, SoundEffect};
 use entmoot_client_core::{PttKey, PttStatus, SavedInputMode, StreamQuality};
+use entmoot_proto::MAX_DISPLAY_NAME_CHARS;
 use entmoot_proto::wire::VideoStreamKind;
 use iced::widget::{
     Column, Row, Space, button, column, container, pick_list, progress_bar, row, slider, stack,
-    text, toggler,
+    text, text_input, toggler,
 };
 use iced::{Alignment, Color, Element, Length};
 
@@ -463,7 +464,7 @@ impl EntmootApp {
         .align_y(Alignment::Start);
 
         let cards = match page {
-            SettingsPage::Profile => vec![self.view_profile_card()],
+            SettingsPage::Profile => vec![self.view_display_name_card(), self.view_avatar_card()],
             SettingsPage::Audio => vec![
                 self.view_audio_devices_card(),
                 self.view_mic_test_card(),
@@ -499,7 +500,39 @@ impl EntmootApp {
             .into()
     }
 
-    fn view_profile_card(&self) -> Element<'_, Message> {
+    /// Our display name, with Save enabled once the typed name is valid and new.
+    fn view_display_name_card(&self) -> Element<'_, Message> {
+        let input = text_input("Your display name", &self.display_name_input)
+            .on_input(Message::DisplayNameChanged)
+            .on_submit(Message::SaveDisplayName)
+            .size(BODY_SIZE)
+            .padding([6, 10])
+            .width(Length::Fill);
+        let save = if self.display_name_savable() {
+            button(text("Save").size(12))
+                .padding([5, 14])
+                .style(theme::primary_button(false))
+                .on_press(Message::SaveDisplayName)
+        } else {
+            button(text("Save").size(12))
+                .padding([5, 14])
+                .style(theme::toggle_button(false, false))
+        };
+        card(
+            "Display Name",
+            column![
+                row![input, save].spacing(8).align_y(Alignment::Center),
+                text(format!(
+                    "1 to {MAX_DISPLAY_NAME_CHARS} characters. Saving renames you on the servers \
+                     you are connected to, and on the others when you next connect."
+                ))
+                .size(NOTE_SIZE)
+                .color(theme::TEXT_MUTED),
+            ],
+        )
+    }
+
+    fn view_avatar_card(&self) -> Element<'_, Message> {
         // The page's description already says where the avatar is shown.
         card(
             "Avatar",

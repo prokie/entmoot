@@ -260,6 +260,11 @@ pub enum ClientCommand {
         /// Where to save it; a file already there is replaced.
         dest: PathBuf,
     },
+    /// Rename us to `display_name` (trimmed; 1 to 32 characters) on every server: it is saved
+    /// with the profile, set on the servers we are connected to, and sent when connecting to
+    /// others. Answered with [`ClientUpdate::DisplayNameChanged`], or [`ClientUpdate::Error`]
+    /// for a name of another length.
+    SetDisplayName(String),
     /// Use the middle square of the image at `path` as our avatar on every server, or remove
     /// our avatar with `None`. It is saved with the profile, and set on each server we connect
     /// to from then on. Answered with [`ClientUpdate::AvatarChanged`].
@@ -683,6 +688,9 @@ pub enum ClientUpdate {
         /// Why.
         error: String,
     },
+    /// Our saved display name changed, after [`ClientCommand::SetDisplayName`] or connecting
+    /// with another name.
+    DisplayNameChanged(String),
     /// Our avatar: at startup if we have one, and after [`ClientCommand::SetAvatar`]. Servers
     /// show it as [`UserInfo::avatar_hash`].
     AvatarChanged(Option<DecodedImage>),

@@ -1697,6 +1697,39 @@ fn member_avatars_load_and_stay_until_removed() {
 }
 
 #[test]
+fn settings_rename_us_once_the_typed_name_is_valid_and_new() {
+    let mut app = connected_app();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+    let _ = app.update(core_update(ClientUpdate::DisplayNameChanged(
+        "Alice".into(),
+    )));
+    app.settings_page = Some(SettingsPage::Profile);
+
+    // The saved name, a blank one and one too long are not sent.
+    for typed in [" Alice ", "  ", &"a".repeat(33)] {
+        let _ = app.update(Message::DisplayNameChanged(typed.to_string()));
+        let _ = app.update(Message::SaveDisplayName);
+    }
+    assert!(sent_commands(&mut rx).is_empty());
+
+    let _ = app.update(Message::DisplayNameChanged(" Alicia ".into()));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::SaveDisplayName);
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::SetDisplayName(name)] if name == "Alicia"
+    ));
+    let _ = app.update(core_update(ClientUpdate::DisplayNameChanged(
+        "Alicia".into(),
+    )));
+    assert_eq!(
+        (app.display_name.as_str(), app.display_name_input.as_str()),
+        ("Alicia", "Alicia")
+    );
+}
+
+#[test]
 fn server_avatar_loads_caches_and_clears_on_removal() {
     let mut app = connected_app();
     let (tx, mut rx) = mpsc::unbounded_channel();

@@ -391,6 +391,56 @@ async fn voice_channel_participants_are_published_to_subscribers() {
 }
 
 #[tokio::test]
+async fn renames_reach_the_room_and_later_joiners() {
+    let sfu = SfuRegistry::new();
+    let (alice, mut alice_ev, _alice_vrx) = join_peer("alice", 1);
+    let (bob, mut bob_ev, _bob_vrx) = join_peer("bob", 2);
+    sfu.join_voice("lounge", alice).await;
+    sfu.join_voice("lounge", bob).await;
+    sfu.start_video_stream("alice", 1, screen_params())
+        .await
+        .unwrap();
+    while alice_ev.try_recv().is_ok() {}
+    while bob_ev.try_recv().is_ok() {}
+    let (mut channels_rx, _) = sfu.subscribe_voice_channels().await;
+
+    sfu.rename_peer("alice", "Alicia").await;
+    for rx in [&mut alice_ev, &mut bob_ev] {
+        let Some(voice_room_event::Event::StateUpdated(p)) = rx.try_recv().unwrap().event else {
+            panic!("expected a state update");
+        };
+        assert_eq!(
+            (p.user_id.as_str(), p.display_name.as_str()),
+            ("alice", "Alicia")
+        );
+    }
+    let published = channels_rx.try_recv().unwrap();
+    assert!(
+        published
+            .participants
+            .iter()
+            .any(|p| p.display_name == "Alicia")
+    );
+
+    // The same name again, or a rename of someone not in voice, changes nothing.
+    sfu.rename_peer("alice", "Alicia").await;
+    sfu.rename_peer("carol", "Caroline").await;
+    assert!(alice_ev.try_recv().is_err());
+    assert!(channels_rx.try_recv().is_err());
+
+    // Later joiners get the new name on the participant and on their stream.
+    let (carol, _carol_ev, _carol_vrx) = join_peer("carol", 3);
+    let joined = sfu.join_voice("lounge", carol).await;
+    assert!(
+        joined
+            .participants
+            .iter()
+            .any(|p| p.display_name == "Alicia")
+    );
+    assert_eq!(joined.active_streams[0].owner_display_name, "Alicia");
+}
+
+#[tokio::test]
 async fn closing_a_voice_room_removes_everyone_in_it() {
     let sfu = SfuRegistry::new();
     let (alice_peer, _alice_ev, _alice_vrx) = join_peer("alice", 1);

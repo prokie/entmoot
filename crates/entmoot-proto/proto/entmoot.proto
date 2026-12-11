@@ -293,6 +293,18 @@ message SetAvatarResponse {
   optional string avatar_hash = 1;
 }
 
+// Renames the caller. The name is trimmed and must then be 1 to 32 characters, or the request
+// is answered with INVALID_ARGUMENT. The server pushes the caller's `user_updated` to every
+// connected client, and their voice channel shows the new name at once.
+message SetDisplayNameRequest {
+  string display_name = 1;
+}
+
+message SetDisplayNameResponse {
+  // The name as stored.
+  string display_name = 1;
+}
+
 // Sets the server's avatar from an uploaded PNG, JPEG, GIF or WebP image (Admin/Owner only).
 // The server crops it to a square, stores it as a WebP at most 256 pixels wide, and pushes
 // `server_avatar_updated` to every connected client. Answered with NOT_FOUND if the image was
@@ -705,6 +717,7 @@ message ClientEnvelope {
     ListBansRequest list_bans = 31;
     UnbanRequest unban = 32;
     SetServerAvatarRequest set_server_avatar = 33;
+    SetDisplayNameRequest set_display_name = 34;
   }
 }
 
@@ -754,5 +767,6 @@ message ServerEnvelope {
     UnbanResponse unban = 38;
     SetServerAvatarResponse set_server_avatar = 39;
     ServerAvatarUpdated server_avatar_updated = 40;
+    SetDisplayNameResponse set_display_name = 41;
   }
 }

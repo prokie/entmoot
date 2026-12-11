@@ -5,12 +5,12 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use entmoot_net::framing::{
     FramingError, MAX_HANDSHAKE_FRAME_BYTES, read_proto_with_limit, write_proto,
 };
-use entmoot_proto::PROTOCOL_VERSION;
 use entmoot_proto::auth::{AUTH_NONCE_LEN, build_auth_signing_payload};
 use entmoot_proto::wire::{
     AuthError, AuthErrorCode, AuthSuccess, ChannelInfo, ClientAuth, ClientCapabilities,
     ClientHello, ServerAuthResponse, ServerChallenge, VideoCodec, server_auth_response,
 };
+use entmoot_proto::{PROTOCOL_VERSION, is_valid_display_name};
 use rand::Rng;
 use tokio::sync::watch;
 use tracing::warn;
@@ -301,11 +301,6 @@ fn sanitize_capabilities(caps: Option<ClientCapabilities>) -> Option<ClientCapab
         supported_video_encoders: dedup_codecs(caps.supported_video_encoders),
         max_audio_bitrate_kbps: caps.max_audio_bitrate_kbps,
     })
-}
-
-fn is_valid_display_name(name: &str) -> bool {
-    let len = name.chars().count();
-    (1..=32).contains(&len)
 }
 
 fn auth_error_message(code: AuthErrorCode) -> &'static str {

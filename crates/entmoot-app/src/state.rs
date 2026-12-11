@@ -610,6 +610,9 @@ pub(crate) struct EntmootApp {
     /// Cached Entmoot app icon handle for in-app branding headers.
     pub(crate) brand_icon: Option<iced::widget::image::Handle>,
     pub(crate) cmd_tx: Option<mpsc::UnboundedSender<ClientCommand>>,
+    /// Our display name, as saved with the profile.
+    pub(crate) display_name: String,
+    /// The display name being typed, in the join view or Settings → Profile.
     pub(crate) display_name_input: String,
     /// Our avatar, as set on every server.
     pub(crate) own_avatar: Option<iced::widget::image::Handle>,
@@ -710,6 +713,7 @@ impl EntmootApp {
                 popout_on_top: false,
                 brand_icon: icon::brand_handle(),
                 cmd_tx: None,
+                display_name: String::new(),
                 display_name_input: String::new(),
                 own_avatar: None,
                 server_avatars: HashMap::new(),
@@ -811,6 +815,12 @@ impl EntmootApp {
             (Some(ch), _) => format!("Entmoot Video — {ch}"),
             (None, _) => "Entmoot — Video".to_string(),
         }
+    }
+
+    /// Whether the typed display name is valid and differs from the saved one.
+    pub(crate) fn display_name_savable(&self) -> bool {
+        let typed = self.display_name_input.trim();
+        entmoot_proto::is_valid_display_name(typed) && typed != self.display_name
     }
 
     /// Shows `text` under the header until it fades out.

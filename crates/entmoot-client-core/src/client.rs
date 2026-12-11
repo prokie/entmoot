@@ -24,7 +24,7 @@ use entmoot_proto::wire::{
     ListInvitesResponse, ListMessagesRequest, ListUsersRequest, MarkReadRequest,
     MoveVoiceUserRequest, NewAttachment, Ping, ReactionSummary, ReadStateInfo, RemoveMemberRequest,
     RequestKeyframe, RevokeInviteRequest, Role, SendMessageRequest, ServerAuthResponse,
-    ServerChallenge, ServerEnvelope, SetAvatarRequest, SetMemberRoleRequest,
+    ServerChallenge, ServerEnvelope, SetAvatarRequest, SetDisplayNameRequest, SetMemberRoleRequest,
     SetServerAvatarRequest, SetVoiceStateRequest, StartVideoStreamRequest, StopVideoStreamRequest,
     SubscribeVideoRequest, ToggleReactionRequest, UnbanRequest, UnsubscribeVideoRequest,
     UpdateChannelRequest, UserInfo, VideoStreamInfo, VoiceChannelParticipants, VoiceRoomEvent,
@@ -754,6 +754,24 @@ impl ClientSession {
             server_envelope::Payload::LeaveServer(_) => Ok(()),
             other => Err(ClientError::UnexpectedResponse(format!(
                 "expected LeaveServerResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Renames us to `display_name` (trimmed by the server, then 1 to 32 characters) and returns
+    /// the name as stored. Rejected with `INVALID_ARGUMENT` for other lengths.
+    pub async fn set_display_name(&mut self, display_name: &str) -> Result<String, ClientError> {
+        match self
+            .request(client_envelope::Payload::SetDisplayName(
+                SetDisplayNameRequest {
+                    display_name: display_name.to_string(),
+                },
+            ))
+            .await?
+        {
+            server_envelope::Payload::SetDisplayName(resp) => Ok(resp.display_name),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected SetDisplayNameResponse, got {other:?}"
             ))),
         }
     }

@@ -100,6 +100,7 @@ impl RpcCtx<'_> {
             Request::DeleteChannel(req) => self.delete_channel(req).await,
 
             Request::ListUsers(_) => self.list_users().await,
+            Request::SetDisplayName(req) => self.set_display_name(req).await,
             Request::SetAvatar(req) => self.set_avatar(req).await,
             Request::SetServerAvatar(req) => self.set_server_avatar(req).await,
             Request::CreateInvite(req) => self.create_invite(req).await,

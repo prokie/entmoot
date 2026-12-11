@@ -129,6 +129,8 @@ pub(crate) enum Message {
     /// Closes the settings (Done, or Esc).
     CloseSettings,
     DisplayNameChanged(String),
+    /// Renames us to the typed display name on every server (Settings → Profile).
+    SaveDisplayName,
     InviteUriChanged(String),
     ConnectSubmitted,
     ConnectSavedServer(usize),

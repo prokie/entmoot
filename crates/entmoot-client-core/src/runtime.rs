@@ -14,12 +14,14 @@
 //! - `video` — screen share and webcam publishing, remote stream viewing, PLI recovery, and
 //!   source enumeration.
 //! - `avatar` — local image/avatar cache initialization and avatar blob sync across servers.
+//! - `profile` — our display name, saved and set across servers.
 
 mod avatar;
 mod chat;
 mod connection;
 mod messages;
 mod moderation;
+mod profile;
 mod video;
 mod voice;
 
@@ -420,7 +422,8 @@ impl ActorState {
                 last_read_message_id,
             } => self.mark_read(channel_id, last_read_message_id).await,
 
-            // Avatar cache & server sync
+            // Display name, avatar cache & server sync
+            ClientCommand::SetDisplayName(name) => self.set_display_name(name).await,
             ClientCommand::SetAvatar { path } => self.set_avatar(path).await,
             ClientCommand::SetServerAvatar { path } => self.set_server_avatar(path).await,
 

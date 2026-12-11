@@ -46,8 +46,8 @@ pub enum NoiseSuppressionMode {
 
 /// Live-configurable sender voice DSP settings.
 ///
-/// The default only runs the high-pass filter: noise suppression, echo cancellation and gain
-/// control change how a voice sounds, so each user opts in to them.
+/// The default runs the high-pass filter, echo cancellation and gain control. Noise suppression
+/// changes how a voice sounds the most, so each user opts in to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceDspConfig {
@@ -65,9 +65,9 @@ impl Default for VoiceDspConfig {
     fn default() -> Self {
         Self {
             high_pass_filter: true,
-            echo_cancellation: false,
+            echo_cancellation: true,
             noise_suppression: NoiseSuppressionMode::Off,
-            auto_gain_control: false,
+            auto_gain_control: true,
         }
     }
 }
@@ -518,12 +518,14 @@ mod tests {
     }
 
     #[test]
-    fn defaults_only_run_the_high_pass_filter() {
+    fn defaults_run_the_filters_without_noise_suppression() {
         assert_eq!(
             VoiceDspConfig::default(),
             VoiceDspConfig {
                 high_pass_filter: true,
-                ..VoiceDspConfig::BYPASS
+                echo_cancellation: true,
+                noise_suppression: NoiseSuppressionMode::Off,
+                auto_gain_control: true,
             }
         );
         assert_eq!(NoiseSuppressionMode::default(), NoiseSuppressionMode::Off);

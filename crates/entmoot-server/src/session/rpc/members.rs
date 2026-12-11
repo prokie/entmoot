@@ -1,9 +1,11 @@
-//! Member requests: the member list, avatars, invites, and leaving the server.
+//! Member requests: the member list, names and avatars, invites, and leaving the server.
 
+use entmoot_proto::is_valid_display_name;
 use entmoot_proto::wire::server_envelope::Payload as Reply;
 use entmoot_proto::wire::{
     CreateInviteRequest, CreateInviteResponse, LeaveServerResponse, ListUsersResponse, Role,
-    SetAvatarRequest, SetAvatarResponse, SetServerAvatarRequest, SetServerAvatarResponse,
+    SetAvatarRequest, SetAvatarResponse, SetDisplayNameRequest, SetDisplayNameResponse,
+    SetServerAvatarRequest, SetServerAvatarResponse,
 };
 use tracing::{debug, info, warn};
 
@@ -18,6 +20,25 @@ impl RpcCtx<'_> {
             Ok(users) => Reply::ListUsers(ListUsersResponse { users }),
             Err(e) => db_err_payload(&self.user.id, "list users", e),
         }
+    }
+
+    /// Renames the caller, then tells every client and the caller's voice room.
+    pub(super) async fn set_display_name(&self, req: SetDisplayNameRequest) -> Reply {
+        let (state, user) = (self.state, self.user);
+        let name = req.display_name.trim();
+        if !is_valid_display_name(name) {
+            debug!(user_id = %user.id, "rejected invalid display name");
+            return error_payload("INVALID_ARGUMENT", "display name must be 1..=32 characters");
+        }
+        if let Err(e) = state.db.update_display_name(&user.id, name).await {
+            return db_err_payload(&user.id, "set display name", e);
+        }
+        info!(user_id = %user.id, display_name = %name, "display name changed");
+        state.roster.set_display_name(&user.id, name).await;
+        state.sfu.rename_peer(&user.id, name).await;
+        Reply::SetDisplayName(SetDisplayNameResponse {
+            display_name: name.to_string(),
+        })
     }
 
     pub(super) async fn set_avatar(&self, req: SetAvatarRequest) -> Reply {

@@ -329,8 +329,11 @@ impl ActorState {
                 let server_name = session.server_name().to_string();
                 let server_fingerprint = session.server_fingerprint();
 
-                if !name.is_empty() {
-                    self.config.display_name = name;
+                if !name.is_empty() && name != self.config.display_name {
+                    self.config.display_name.clone_from(&name);
+                    self.update_tx
+                        .emit(ClientUpdate::DisplayNameChanged(name))
+                        .await;
                 }
                 // Preserve WebPKI trust (`None`) for CA-signed domains so certificate
                 // renewals do not break reconnect; pin SHA-256 only for TOFU URIs.

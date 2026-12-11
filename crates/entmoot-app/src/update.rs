@@ -93,6 +93,13 @@ impl EntmootApp {
             Message::DisplayNameChanged(v) => {
                 self.display_name_input = v;
             }
+            Message::SaveDisplayName => {
+                if self.display_name_savable() {
+                    self.send_cmd(ClientCommand::SetDisplayName(
+                        self.display_name_input.trim().to_string(),
+                    ));
+                }
+            }
             Message::PickAvatar => {
                 return Task::perform(
                     rfd::AsyncFileDialog::new()

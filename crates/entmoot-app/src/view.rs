@@ -1022,7 +1022,7 @@ impl EntmootApp {
             .connected
             .as_ref()
             .map(|c| c.self_user.display_name.as_str())
-            .unwrap_or(self.display_name_input.as_str());
+            .unwrap_or(self.display_name.as_str());
         let name_label = if name.is_empty() { "Ent" } else { name };
 
         let (mic_icon, mic_tip) = if self.self_muted {

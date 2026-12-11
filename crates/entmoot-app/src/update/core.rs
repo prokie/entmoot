@@ -33,6 +33,7 @@ impl EntmootApp {
                 config,
                 public_key_short,
             } => {
+                self.display_name.clone_from(&config.display_name);
                 self.display_name_input = config.display_name;
                 self.bitrate_kbps = config.audio_bitrate_kbps;
                 self.input_mode = config.input_mode;
@@ -351,6 +352,13 @@ impl EntmootApp {
                         }
                     }
                     let renamed = conn.chat.set_members(std::slice::from_ref(&user));
+                    for stream in conn
+                        .video_streams
+                        .iter_mut()
+                        .filter(|s| s.owner_user_id == user.id)
+                    {
+                        stream.owner_display_name.clone_from(&user.display_name);
+                    }
                     match conn.users.iter_mut().find(|u| u.id == user.id) {
                         Some(existing) => *existing = user,
                         None => conn.users.push(user),
@@ -810,6 +818,10 @@ impl EntmootApp {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.saves.insert(attachment_id, SaveState::Failed(error));
                 }
+            }
+            ClientUpdate::DisplayNameChanged(name) => {
+                self.display_name_input.clone_from(&name);
+                self.display_name = name;
             }
             ClientUpdate::AvatarChanged(image) => {
                 self.own_avatar = image.and_then(|image| {

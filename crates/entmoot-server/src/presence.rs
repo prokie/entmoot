@@ -133,6 +133,19 @@ impl OnlineRoster {
         }
     }
 
+    /// Records that online member `user_id` renamed themselves to `display_name`, and
+    /// broadcasts their profile if it changed.
+    pub async fn set_display_name(&self, user_id: &str, display_name: &str) {
+        let mut map = self.online.write().await;
+        let Some(entry) = map.get_mut(user_id) else {
+            return;
+        };
+        if entry.info.display_name != display_name {
+            entry.info.display_name = display_name.to_string();
+            let _ = self.updates.send(MemberUpdate::Updated(entry.info.clone()));
+        }
+    }
+
     /// Broadcasts that `user_id` left the server, or was removed from it with `removal`. Their
     /// connections, which the sessions then close, no longer count: closing them announces
     /// nothing more.
@@ -247,6 +260,28 @@ mod tests {
                 ..member("bob", "Bob")
             })
             .await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn renames_are_broadcast_and_kept_for_later_connections() {
+        let roster = OnlineRoster::default();
+        roster.mark_online(member("bob", "Bob")).await;
+        let mut rx = roster.subscribe();
+
+        roster.set_display_name("bob", "Robert").await;
+        let update = updated(&mut rx);
+        assert_eq!(
+            (update.display_name.as_str(), update.online),
+            ("Robert", true)
+        );
+        // The same name again, or a name for someone offline, changes nothing.
+        roster.set_display_name("bob", "Robert").await;
+        roster.set_display_name("carol", "Caroline").await;
+        assert!(rx.try_recv().is_err());
+
+        // A new connection reads the name from the database, which matches.
+        roster.mark_online(member("bob", "Robert")).await;
         assert!(rx.try_recv().is_err());
     }
 

@@ -285,6 +285,42 @@ impl SfuRegistry {
         Some(updated)
     }
 
+    /// Renames `user_id` in their voice room, if they are in one, and on the streams they
+    /// publish there. Everyone in the room, them included, gets the participant as a state
+    /// update, and the channel's participants are published again.
+    pub async fn rename_peer(&self, user_id: &str, display_name: &str) {
+        let mut inner = self.inner.write().await;
+        let Some(channel_id) = inner.user_room.get(user_id).cloned() else {
+            return;
+        };
+        let Some(room) = inner.rooms.get_mut(&channel_id) else {
+            return;
+        };
+        let Some(peer) = room.peers.get_mut(user_id) else {
+            return;
+        };
+        if peer.display_name == display_name {
+            return;
+        }
+        peer.display_name = display_name.to_string();
+        let updated = peer.to_wire();
+        for stream in room.streams.values_mut() {
+            if stream.info.owner_user_id == user_id {
+                stream.info.owner_display_name = display_name.to_string();
+            }
+        }
+
+        let event = VoiceRoomEvent {
+            channel_id: channel_id.clone(),
+            event: Some(voice_room_event::Event::StateUpdated(updated)),
+        };
+        for peer in room.peers.values() {
+            send_room_event(&peer.events_tx, &peer.user_id, event.clone());
+        }
+        self.publish_voice_channel(&inner.rooms, &channel_id);
+        info!(%user_id, %channel_id, "renamed voice peer");
+    }
+
     /// Validates an incoming audio datagram's 18-byte [`AudioPacketHeader`] and fans out
     /// the raw [`Bytes`] payload zero-copy:
     /// - Voice track: delivered to all non-deafened peers in the room (when sender is unmuted).
