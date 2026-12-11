@@ -5,18 +5,22 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use entmoot_client_core::ListedInvite;
 use entmoot_proto::wire::BanInfo;
-use iced::widget::{Column, Row, Space, button, column, container, row, scrollable, text};
+use iced::widget::{Column, Row, Space, button, column, container, row, scrollable, text, tooltip};
 use iced::{Alignment, Element, Font, Length};
 
-use super::avatar;
+use super::icons::{self, Icon};
 use super::profile::{role_label, short_key};
+use super::{avatar, modal_close_button, with_tooltip};
 use crate::chat::format_timestamp_ms;
 use crate::{
     AdminDialog, AdminTab, ConfirmRemoval, ConnectedServerState, EntmootApp, Message, theme,
 };
 
-/// Tallest the Invites & Bans dialog's list grows before it scrolls.
-const ADMIN_LIST_MAX_HEIGHT: f32 = 360.0;
+/// Height of the Invites & Bans dialog's list, whichever tab is shown and however long the
+/// list: it scrolls past this, so switching tabs never resizes the dialog.
+const ADMIN_LIST_HEIGHT: f32 = 340.0;
+/// Width of the icon over an empty list.
+const EMPTY_ICON_SIZE: f32 = 32.0;
 /// Width of a banned person's avatar in the ban list.
 const BAN_AVATAR_SIZE: f32 = 32.0;
 
@@ -101,48 +105,79 @@ impl EntmootApp {
             );
         }
 
+        let mut tab_row = row![
+            container(bar).padding(2).style(theme::segmented_bar_style),
+            Space::new().width(Length::Fill),
+        ]
+        .align_y(Alignment::Center);
+        if dialog.tab == AdminTab::Invites {
+            let new_invite = button(
+                row![
+                    icons::icon(Icon::Plus, 14.0, theme::ICON),
+                    text("New Invite").size(12),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 10])
+            .style(theme::subtle_action_button)
+            .on_press(Message::CreateInvitePressed);
+            tab_row = tab_row.push(with_tooltip(
+                new_invite,
+                "A Member invite for 5 uses within 24 hours",
+                tooltip::Position::Top,
+            ));
+        }
+
         let list = match dialog.tab {
             AdminTab::Invites => invite_list(conn, dialog.invites.as_deref()),
             AdminTab::Bans => ban_list(conn, dialog.bans.as_deref()),
         };
+        let header = row![
+            column![
+                text("Invites & Bans").size(20).color(theme::TEXT_PRIMARY),
+                text(format!(
+                    "Who can still join {} with an invite, and who never can.",
+                    conn.server_name
+                ))
+                .size(13)
+                .color(theme::TEXT_MUTED),
+            ]
+            .spacing(4),
+            Space::new().width(Length::Fill),
+            modal_close_button(Message::ShowAdminDialog(false)),
+        ];
         let body = column![
-            text("Invites & Bans").size(20).color(theme::TEXT_PRIMARY),
-            text(format!(
-                "Who can still join {} with an invite, and who never can.",
-                conn.server_name
-            ))
-            .size(13)
-            .color(theme::TEXT_MUTED),
-            container(bar).padding(2).style(theme::segmented_bar_style),
-            container(scrollable(list).height(Length::Shrink)).max_height(ADMIN_LIST_MAX_HEIGHT),
-            row![
-                Space::new().width(Length::Fill),
-                button(text("Close").size(13))
-                    .padding([7, 16])
-                    .style(theme::toggle_button(false, false))
-                    .on_press(Message::ShowAdminDialog(false)),
-            ],
+            header,
+            tab_row,
+            container(list)
+                .width(Length::Fill)
+                .height(ADMIN_LIST_HEIGHT),
         ]
-        .spacing(12);
+        .spacing(14);
         container(body)
             .padding(22)
             .width(Length::Fill)
             .max_width(560)
-            .style(theme::card_style)
+            .style(theme::elevated_card_style)
             .into()
     }
 }
 
-/// The usable invites, each with buttons copying and revoking it; `None` while loading.
+/// The usable invites, newest first, each with buttons copying and revoking it; `None` while
+/// loading.
 fn invite_list<'a>(
     conn: &'a ConnectedServerState,
     invites: Option<&'a [ListedInvite]>,
 ) -> Element<'a, Message> {
     let Some(invites) = invites else {
-        return placeholder("Loading invites…");
+        return empty_state(None, "Loading invites…");
     };
     if invites.is_empty() {
-        return placeholder("No invite can be used right now. Invite People creates one.");
+        return empty_state(
+            Some(Icon::UserPlus),
+            "No invite can be used right now. New Invite makes one.",
+        );
     }
     let now = now_ms();
     let mut list = Column::new().spacing(8);
@@ -185,14 +220,14 @@ fn invite_list<'a>(
                     .on_press(Message::CopyListedInvite(invite.uri.to_string())),
                 button(text("Revoke").size(12))
                     .padding([5, 10])
-                    .style(theme::ghost_danger_button)
+                    .style(theme::soft_danger_button)
                     .on_press(Message::RevokeInvite(info.code.clone())),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
         ));
     }
-    list.into()
+    scrollable(list).height(Length::Fill).into()
 }
 
 /// The people banned, each with a button lifting the ban; `None` while loading.
@@ -201,10 +236,10 @@ fn ban_list<'a>(
     bans: Option<&'a [BanInfo]>,
 ) -> Element<'a, Message> {
     let Some(bans) = bans else {
-        return placeholder("Loading bans…");
+        return empty_state(None, "Loading bans…");
     };
     if bans.is_empty() {
-        return placeholder("Nobody is banned.");
+        return empty_state(Some(Icon::Shield), "Nobody is banned.");
     }
     let mut list = Column::new().spacing(8);
     for ban in bans {
@@ -243,7 +278,7 @@ fn ban_list<'a>(
             .align_y(Alignment::Center),
         ));
     }
-    list.into()
+    scrollable(list).height(Length::Fill).into()
 }
 
 /// One invite or ban in the Invites & Bans dialog.
@@ -255,10 +290,15 @@ fn list_row<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message
         .into()
 }
 
-/// What an empty or loading list shows.
-fn placeholder<'a>(note: &'a str) -> Element<'a, Message> {
-    container(text(note).size(13).color(theme::TEXT_MUTED))
-        .padding([10, 2])
+/// What an empty or loading list shows in its place: `note`, under a faint `icon` if any,
+/// centred.
+fn empty_state<'a>(icon: Option<Icon>, note: &'a str) -> Element<'a, Message> {
+    let mut content = Column::new().spacing(10).align_x(Alignment::Center);
+    if let Some(icon) = icon {
+        content = content.push(icons::icon(icon, EMPTY_ICON_SIZE, theme::TEXT_HINT));
+    }
+    container(content.push(text(note).size(13).color(theme::TEXT_MUTED)))
+        .center(Length::Fill)
         .into()
 }
 

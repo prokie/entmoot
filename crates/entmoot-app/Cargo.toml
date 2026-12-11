@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+chrono.workspace = true
 entmoot-audio.workspace = true
 entmoot-client-core.workspace = true
 entmoot-proto.workspace = true

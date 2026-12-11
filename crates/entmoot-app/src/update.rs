@@ -198,6 +198,18 @@ impl EntmootApp {
                     conn.profile = user_id;
                 }
             }
+            Message::CopyMemberKey(key) => {
+                self.show_toast("Key copied to clipboard");
+                return clipboard::write(key);
+            }
+            Message::CopyServerFingerprint => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.server_menu_open = false;
+                    let fingerprint = conn.fingerprint.to_colon_hex();
+                    self.show_toast("Fingerprint copied to clipboard");
+                    return clipboard::write(fingerprint);
+                }
+            }
             Message::KickFromVoice(user_id) => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.participant_menu = None;
@@ -782,6 +794,8 @@ impl EntmootApp {
                         self.capture_thumbnails.clear();
                     }
                     conn.participant_menu.take().is_some()
+                        || conn.confirm_removal.take().is_some()
+                        || conn.admin_dialog.take().is_some()
                         || conn.profile.take().is_some()
                         || conn.channel_dialog.take().is_some()
                         || conn.channel_drag.take().is_some()

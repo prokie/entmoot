@@ -2,8 +2,8 @@
 //! own.
 
 use entmoot_proto::blob::BlobHash;
-use iced::Element;
 use iced::widget::{Space, container, image, stack, text};
+use iced::{Color, Element};
 
 use crate::attachments::ImageSlot;
 use crate::{ConnectedServerState, Message, theme};
@@ -16,6 +16,17 @@ pub(super) fn member_avatar<'a>(
     name: &str,
     size: f32,
 ) -> Element<'a, Message> {
+    faded_member_avatar(conn, user_id, name, size, 1.0)
+}
+
+/// [`member_avatar`] drawn at `opacity`, such as for a member who is offline.
+pub(super) fn faded_member_avatar<'a>(
+    conn: &ConnectedServerState,
+    user_id: &str,
+    name: &str,
+    size: f32,
+    opacity: f32,
+) -> Element<'a, Message> {
     let picture = conn
         .users
         .iter()
@@ -26,7 +37,7 @@ pub(super) fn member_avatar<'a>(
             Some(ImageSlot::Ready(image)) => Some(image.first()),
             _ => None,
         });
-    avatar(picture, user_id, name, size)
+    faded_avatar(picture, user_id, name, size, opacity)
 }
 
 /// A round avatar `size` pixels wide: `picture`, or else the initial of `name` on a colour
@@ -37,21 +48,40 @@ pub(super) fn avatar<'a>(
     name: &str,
     size: f32,
 ) -> Element<'a, Message> {
+    faded_avatar(picture, seed, name, size, 1.0)
+}
+
+/// [`avatar`] drawn at `opacity`.
+fn faded_avatar<'a>(
+    picture: Option<&image::Handle>,
+    seed: &str,
+    name: &str,
+    size: f32,
+    opacity: f32,
+) -> Element<'a, Message> {
     if let Some(handle) = picture {
         return image(handle.clone())
             .width(size)
             .height(size)
             .border_radius(size / 2.0)
+            .opacity(opacity)
             .into();
     }
     let initial: String = name
         .chars()
         .find(|c| c.is_alphanumeric())
         .map_or_else(|| "?".to_string(), |c| c.to_uppercase().collect());
-    container(text(initial).size(size * 0.45).color(theme::TEXT_PRIMARY))
-        .center(size)
-        .style(theme::avatar_placeholder_style(theme::avatar_color(seed)))
-        .into()
+    let color = theme::avatar_color(seed);
+    container(text(initial).size(size * 0.45).color(Color {
+        a: opacity,
+        ..theme::TEXT_PRIMARY
+    }))
+    .center(size)
+    .style(theme::avatar_placeholder_style(Color {
+        a: color.a * opacity,
+        ..color
+    }))
+    .into()
 }
 
 /// `avatar` in a ring that turns green while its owner speaks.
@@ -65,14 +95,32 @@ pub(super) fn with_speaking_ring(
         .into()
 }
 
-/// `avatar`, `size` pixels wide, with a dot in its corner saying whether its owner is online.
+/// `avatar`, `size` pixels wide, with a dot in its corner saying whether its owner is online,
+/// for an avatar on the sidebar's background.
 pub(super) fn with_presence_dot(
     avatar: Element<'_, Message>,
     size: f32,
     online: bool,
 ) -> Element<'_, Message> {
-    let dot_size = (size * 0.38).round();
+    with_presence_dot_on(
+        avatar,
+        size,
+        online,
+        (size * 0.38).round(),
+        theme::BG_SIDEBAR,
+    )
+}
+
+/// `avatar`, `size` pixels wide, with a dot `dot_size` pixels wide in its corner saying whether
+/// its owner is online, ringed in `background`, the colour the avatar is shown on.
+pub(super) fn with_presence_dot_on(
+    avatar: Element<'_, Message>,
+    size: f32,
+    online: bool,
+    dot_size: f32,
+    background: Color,
+) -> Element<'_, Message> {
     let dot = container(Space::new().width(dot_size).height(dot_size))
-        .style(theme::presence_dot_style(online));
+        .style(theme::presence_dot_style(online, background));
     stack![avatar, container(dot).align_right(size).align_bottom(size),].into()
 }

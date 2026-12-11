@@ -637,7 +637,15 @@ impl EntmootApp {
                 self.rates.forget(Counter::WatchFrames(track_id));
             }
             ClientUpdate::InviteCreated { uri } => {
-                if let Some(conn) = self.connected.as_mut() {
+                if self
+                    .connected
+                    .as_ref()
+                    .is_some_and(|conn| conn.admin_dialog.is_some())
+                {
+                    // Made in Invites & Bans, whose list shows it first once listed again.
+                    self.send_cmd(ClientCommand::ListInvites);
+                    self.show_toast("Invite created");
+                } else if let Some(conn) = self.connected.as_mut() {
                     conn.latest_invite = Some(uri.to_string());
                 }
             }

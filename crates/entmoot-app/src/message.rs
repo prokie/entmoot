@@ -145,6 +145,10 @@ pub(crate) enum Message {
     CloseParticipantMenu,
     /// Opens the profile card of the member with this user ID, or closes it (`None`).
     ShowProfile(Option<String>),
+    /// Copies a member's public key, as hex, from their profile card.
+    CopyMemberKey(String),
+    /// Copies the TLS certificate fingerprint of the server we view, from its menu.
+    CopyServerFingerprint,
     /// Removes the member with this user ID from their voice channel (Admins and Owners).
     KickFromVoice(String),
     /// Gives a member another role (Admins and Owners).

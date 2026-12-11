@@ -3,21 +3,27 @@
 use std::sync::Arc;
 
 use entmoot_proto::blob::BlobHash;
-use entmoot_proto::wire::{AttachmentInfo, Role, UserInfo};
+use entmoot_proto::wire::{AttachmentInfo, ChatMessage, Role, UserInfo};
 use iced::advanced::text::Highlight;
 use iced::widget::text::Span;
 use iced::widget::{
-    Column, Row, Space, button, column, container, image, markdown, mouse_area, rich_text, row,
-    scrollable, stack, text, text_input,
+    Column, Row, Space, button, column, container, hover, image, markdown, mouse_area, rich_text,
+    row, scrollable, stack, text, text_input, tooltip,
 };
-use iced::{Alignment, Border, ContentFit, Element, Length, Padding, Theme, mouse};
+use iced::{
+    Alignment, Border, Color, ContentFit, Element, Font, Length, Padding, Theme, font, mouse,
+};
 
-use super::avatar;
+use super::icons::{self, Icon};
+use super::{avatar, with_tooltip};
 use crate::attachments::{
     ImageSlot, PendingUpload, SaveState, UploadState, fit_within, format_size, inline_image,
     percent,
 };
-use crate::chat::{QUICK_REACTIONS, format_timestamp_ms};
+use crate::chat::{
+    QUICK_REACTIONS, continues_group, format_full_timestamp_ms, format_time_of_day_ms,
+    format_timestamp_ms,
+};
 use crate::{
     CHAT_TIMELINE_ID, COMPOSER_INPUT_ID, ConnectedServerState, EntmootApp, Message, mentions, theme,
 };
@@ -28,6 +34,35 @@ const INLINE_IMAGE_MAX: (f32, f32) = (400.0, 300.0);
 const FILE_CARD_MAX_WIDTH: f32 = 420.0;
 /// Size of the avatars in the mention suggestions.
 const SUGGESTION_AVATAR: f32 = 22.0;
+/// A channel's name over the start of its history.
+const BOLD: Font = Font {
+    weight: font::Weight::Bold,
+    ..Font::DEFAULT
+};
+/// Authors' names, a little heavier than their messages so they stand out when scanning.
+const SEMIBOLD: Font = Font {
+    weight: font::Weight::Semibold,
+    ..Font::DEFAULT
+};
+/// How opaque an offline member's row in the members drawer is.
+const OFFLINE_OPACITY: f32 = 0.5;
+/// Space either side of a chat message's row.
+const ROW_PADDING_X: f32 = 18.0;
+/// Width of a chat message's avatar, and of the empty gutter of one grouped under it.
+const MESSAGE_AVATAR: f32 = 36.0;
+/// Space between a chat message's avatar (or gutter) and its content.
+const MESSAGE_GUTTER_SPACING: f32 = 12.0;
+/// Width of the icons in a hovered message's actions.
+const ACTION_ICON_SIZE: f32 = 14.0;
+/// Height of a hovered message's actions: an icon, its button's padding and the pill's.
+const ACTION_PILL_HEIGHT: f32 = ACTION_ICON_SIZE + 2.0 * 3.0 + 2.0 * 2.0;
+/// Space above a chat message's row that starts a group, and above one grouped under it.
+const GROUP_TOP_PADDING: f32 = 10.0;
+const GROUPED_TOP_PADDING: f32 = 1.0;
+/// Space below every chat message's row.
+const ROW_BOTTOM_PADDING: f32 = 2.0;
+/// Shortest a grouped message's content is, so its row fits the actions.
+const GROUPED_ROW_MIN_HEIGHT: f32 = ACTION_PILL_HEIGHT - GROUPED_TOP_PADDING - ROW_BOTTOM_PADDING;
 
 /// Draws message Markdown, with mentions as pills rather than links.
 struct ChatMarkdown;
@@ -112,28 +147,67 @@ impl EntmootApp {
 
         if conn.active_voice_channel.is_some() {
             header_row = header_row.push(
-                button(text("Voice Stage").size(12))
-                    .padding([5, 10])
-                    .style(theme::toggle_button(false, true))
-                    .on_press(Message::ShowVoiceStage),
+                button(
+                    row![
+                        icons::icon(Icon::AudioLines, 14.0, theme::SPEAKING_GREEN),
+                        text("Voice Stage").size(12),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 10])
+                .style(theme::soft_green_button)
+                .on_press(Message::ShowVoiceStage),
             );
         }
 
-        header_row = header_row.push(
-            button(text(format!("Members ({online_count}/{})", conn.users.len())).size(12))
-                .padding([5, 10])
-                .style(theme::toggle_button(false, conn.show_members))
-                .on_press(Message::ToggleMembersDrawer),
-        );
+        let members = button(
+            row![
+                icons::icon(
+                    Icon::Users,
+                    16.0,
+                    if conn.show_members {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::ICON
+                    },
+                ),
+                text(format!("{online_count}/{}", conn.users.len())).size(12),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([5, 8])
+        .style(theme::ghost_toggle_button(conn.show_members))
+        .on_press(Message::ToggleMembersDrawer);
+        let members_tip = if conn.show_members {
+            "Hide members"
+        } else {
+            "Show members (online/all)"
+        };
+        header_row = header_row.push(with_tooltip(
+            members,
+            members_tip,
+            tooltip::Position::Bottom,
+        ));
 
         let header = super::header_bar(header_row);
 
-        // Message history timeline
+        // Message history timeline: rows across the whole width, at the bottom (just above the
+        // composer, where we look) until they fill the stage. Once the channel's first message
+        // is loaded, the channel's intro goes above it.
         let ch_state = conn.chat.channel(ch_id);
-        let mut timeline = Column::new().spacing(10).padding(18).width(Length::Fill);
+        let mut timeline = Column::new().padding([12, 0]).width(Length::Fill);
 
         if let Some(state) = ch_state {
-            if state.has_more {
+            if state.messages.is_empty() && state.loading {
+                timeline = timeline.push(
+                    container(text("Loading messages…").size(13).color(theme::TEXT_MUTED))
+                        .padding([0.0, ROW_PADDING_X]),
+                );
+            } else if !state.has_more {
+                timeline = timeline.push(channel_intro(ch_name, state.messages.is_empty()));
+            } else {
                 let load_label = if state.loading {
                     "Loading older messages…"
                 } else {
@@ -147,54 +221,54 @@ impl EntmootApp {
                 }
                 timeline = timeline.push(
                     container(load_btn)
-                        .width(Length::Fill)
+                        .padding(Padding {
+                            bottom: 8.0,
+                            ..Padding::ZERO
+                        })
                         .center_x(Length::Fill),
                 );
             }
 
-            if state.messages.is_empty() {
-                let empty_copy = if state.loading {
-                    "Loading messages…".to_string()
-                } else {
-                    format!(
-                        "Welcome to #{ch_name}! Send a message below — Markdown (**bold**, *italic*, `code`, lists, and quotes) is rendered live."
-                    )
-                };
-                timeline = timeline.push(
-                    container(text(empty_copy).size(13).color(theme::TEXT_MUTED))
-                        .padding(16)
-                        .width(Length::Fill)
-                        .style(theme::card_style),
-                );
-            } else {
-                let md_settings = markdown::Settings::with_text_size(14, Theme::Dark);
-                for rendered in &state.messages {
-                    timeline = timeline.push(self.view_chat_message(
-                        conn,
-                        ch_id,
-                        rendered,
-                        can_moderate,
-                        md_settings,
-                    ));
-                }
+            let md_settings = markdown::Settings::with_text_size(14, Theme::Dark);
+            let mut previous: Option<&ChatMessage> = None;
+            for rendered in &state.messages {
+                let grouped = previous.is_some_and(|p| continues_group(p, &rendered.msg));
+                timeline = timeline.push(self.view_chat_message(
+                    conn,
+                    ch_id,
+                    rendered,
+                    grouped,
+                    can_moderate,
+                    md_settings,
+                ));
+                previous = Some(&rendered.msg);
             }
         } else {
             timeline = timeline.push(
                 container(
-                    text("Select a text channel in the sidebar to view chat history.")
-                        .size(13)
-                        .color(theme::TEXT_MUTED),
+                    container(
+                        text("Select a text channel in the sidebar to view chat history.")
+                            .size(13)
+                            .color(theme::TEXT_MUTED),
+                    )
+                    .padding(16)
+                    .width(Length::Fill)
+                    .style(theme::card_style),
                 )
-                .padding(16)
-                .width(Length::Fill)
-                .style(theme::card_style),
+                .padding([0.0, ROW_PADDING_X]),
             );
         }
 
-        let timeline_scroll = scrollable(timeline)
-            .id(CHAT_TIMELINE_ID)
-            .width(Length::Fill)
-            .height(Length::Fill);
+        // As tall as its rows until they fill the stage, then scrolling; held at the bottom.
+        let timeline_scroll = container(
+            scrollable(timeline)
+                .id(CHAT_TIMELINE_ID)
+                .width(Length::Fill)
+                .height(Length::Shrink),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_bottom(Length::Fill);
 
         // Pinned message composer at the bottom. The reply banner, mention suggestions and files
         // go above the input in a column of their own that is always there: the input must keep
@@ -281,17 +355,35 @@ impl EntmootApp {
             && conn.reconnect_attempt.is_none()
             && (!draft.trim().is_empty() || has_files);
         let mut send_btn = button(text(if queued { "Sending…" } else { "Send" }).size(13))
-            .padding([9, 16])
-            .style(theme::toggle_button(false, can_send));
+            .padding([6, 14])
+            .style(theme::send_button(can_send));
         if can_send {
             send_btn = send_btn.on_press(Message::SendChat);
         }
-        let mut attach_btn = button(text("+").size(16))
-            .padding([6, 12])
-            .style(theme::toggle_button(false, false));
+        let mut attach_btn = button(icons::icon(Icon::Plus, 18.0, theme::ICON))
+            .padding(6)
+            .style(theme::icon_button(false));
         if !ch_id.is_empty() {
             attach_btn = attach_btn.on_press(Message::PickFiles);
         }
+        // The cheat sheet hides once we start typing, but keeps its line so the composer does
+        // not change height; the mention picker's keys show while it is open.
+        let (hint, hint_color) = if suggestions.is_some() {
+            (
+                "↑ ↓ to choose  •  Tab or Enter to mention  •  Esc to close",
+                theme::TEXT_HINT,
+            )
+        } else {
+            (
+                "Enter to send  •  @ to mention  •  **bold**  *italic*  `code`  > quote  •  \
+                 Drop or paste files to attach",
+                if draft.is_empty() {
+                    theme::TEXT_HINT
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+        };
 
         let has_above = reply.is_some() || suggestions.is_some() || !uploads.is_empty();
         let composer_col = column![
@@ -300,29 +392,28 @@ impl EntmootApp {
                 ..Padding::ZERO
             }),
             column![
-                row![
-                    attach_btn,
-                    text_input(&format!("Message #{ch_name} (Markdown supported)…"), draft)
-                        .id(COMPOSER_INPUT_ID)
-                        .on_input(Message::ChatDraftChanged)
-                        .on_paste(Message::ChatDraftPasted)
-                        .on_submit(Message::SendChat)
-                        .padding(10)
-                        .width(Length::Fill),
-                    send_btn,
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                text(if suggestions.is_some() {
-                    "↑ ↓ to choose  •  Tab or Enter to mention  •  Esc to close"
-                } else {
-                    "Enter to send  •  @ to mention  •  **bold**  *italic*  `code`  > quote  •  \
-                     Drop or paste files to attach"
-                })
-                .size(11)
-                .color(theme::TEXT_MUTED),
+                container(
+                    row![
+                        with_tooltip(attach_btn, "Attach files", tooltip::Position::Top),
+                        text_input(&format!("Message #{ch_name} (Markdown supported)…"), draft)
+                            .id(COMPOSER_INPUT_ID)
+                            .on_input(Message::ChatDraftChanged)
+                            .on_paste(Message::ChatDraftPasted)
+                            .on_submit(Message::SendChat)
+                            .padding([8, 4])
+                            .style(theme::bare_input_style)
+                            .width(Length::Fill),
+                        send_btn,
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 6])
+                .width(Length::Fill)
+                .style(theme::composer_style),
+                container(text(hint).size(11).color(hint_color)).padding([0, 6]),
             ]
-            .spacing(8),
+            .spacing(6),
         ]
         .padding([12, 18])
         .width(Length::Fill);
@@ -370,11 +461,15 @@ impl EntmootApp {
             .into()
     }
 
+    /// A chat message's row: its avatar, author and time, unless `grouped` under the message
+    /// before it; then its body, attachments and reactions. Hovering it lights the row and shows
+    /// its actions (and, when grouped, its time).
     fn view_chat_message<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
         channel_id: &'a str,
         rendered: &'a crate::chat::RenderedMessage,
+        grouped: bool,
         can_moderate: bool,
         md_settings: markdown::Settings,
     ) -> Element<'a, Message> {
@@ -387,86 +482,49 @@ impl EntmootApp {
             .is_some_and(|e| e.message_id == msg.id);
         let picker_open = conn.chat.reaction_picker_for.as_deref() == Some(msg.id.as_str());
 
-        let mut card = Column::new().spacing(6).width(Length::Fill);
-
-        // Optional reply reference line
-        if let Some(parent_id) = &msg.reply_to_id {
-            let reply_label = match conn.chat.find_message(channel_id, parent_id) {
-                Some(parent) => {
-                    format!(
-                        "↳ {}: {}",
-                        parent.author_name,
-                        conn.chat.snippet(parent, 80)
-                    )
-                }
-                None => "↳ Replying to an earlier or deleted message".to_string(),
-            };
-            card = card.push(text(reply_label).size(11).color(theme::TEXT_MUTED));
-        }
-
-        // Author + timestamp + action strip
-        let ts = format_timestamp_ms(msg.created_at_ms);
-        let mut meta_row = row![
-            text(&msg.author_name).size(14).color(if is_author {
-                theme::ACCENT
-            } else {
-                theme::TEXT_PRIMARY
-            }),
-            text(ts).size(11).color(theme::TEXT_MUTED),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        if msg.edited_at_ms.is_some() {
-            meta_row = meta_row.push(text("(edited)").size(11).color(theme::TEXT_MUTED));
-        }
-
-        meta_row = meta_row
-            .push(Space::new().width(Length::Fill))
-            .push(
-                button(text("Reply").size(11))
-                    .padding([2, 6])
-                    .style(theme::subtle_action_button)
-                    .on_press(Message::StartReply {
-                        channel_id: channel_id.to_string(),
-                        message_id: msg.id.clone(),
-                        author_name: msg.author_name.clone(),
-                        snippet: conn.chat.snippet(msg, 80),
+        let mut content = Column::new().spacing(4).width(Length::Fill);
+        if !grouped {
+            if let Some(parent_id) = &msg.reply_to_id {
+                let reply_label = match conn.chat.find_message(channel_id, parent_id) {
+                    Some(parent) => {
+                        format!(
+                            "↳ {}: {}",
+                            parent.author_name,
+                            conn.chat.snippet(parent, 80)
+                        )
+                    }
+                    None => "↳ Replying to an earlier or deleted message".to_string(),
+                };
+                content = content.push(text(reply_label).size(11).color(theme::TEXT_MUTED));
+            }
+            let mut meta_row = row![
+                text(&msg.author_name)
+                    .size(14)
+                    .font(SEMIBOLD)
+                    .color(if is_author {
+                        theme::ACCENT
+                    } else {
+                        theme::TEXT_PRIMARY
                     }),
-            )
-            .push(
-                button(text("+ React").size(11))
-                    .padding([2, 6])
-                    .style(theme::subtle_action_button)
-                    .on_press(Message::ToggleReactionPicker(msg.id.clone())),
-            );
-
-        if is_author && !is_editing {
-            meta_row = meta_row.push(
-                button(text("Edit").size(11))
-                    .padding([2, 6])
-                    .style(theme::subtle_action_button)
-                    .on_press(Message::StartEdit {
-                        message_id: msg.id.clone(),
-                        content: msg.content.clone(),
-                    }),
-            );
+                with_tooltip(
+                    text(format_timestamp_ms(msg.created_at_ms))
+                        .size(11)
+                        .color(theme::TEXT_MUTED),
+                    format_full_timestamp_ms(msg.created_at_ms),
+                    tooltip::Position::Top,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if msg.edited_at_ms.is_some() {
+                meta_row = meta_row.push(text("(edited)").size(11).color(theme::TEXT_MUTED));
+            }
+            content = content.push(meta_row);
         }
-
-        if is_author || can_moderate {
-            meta_row = meta_row.push(
-                button(text("Delete").size(11))
-                    .padding([2, 6])
-                    .style(theme::subtle_action_button)
-                    .on_press(Message::DeleteChat(msg.id.clone())),
-            );
-        }
-
-        card = card.push(meta_row);
 
         // Message body: inline edit box OR cached Iced Markdown widget
         if is_editing && let Some(edit) = &conn.chat.editing {
-            card = card.push(
+            content = content.push(
                 row![
                     text_input("Edit message…", &edit.draft)
                         .on_input(Message::EditDraftChanged)
@@ -486,7 +544,7 @@ impl EntmootApp {
                 .align_y(Alignment::Center),
             );
         } else if !msg.content.trim().is_empty() {
-            card = card.push(match &rendered.markdown {
+            content = content.push(match &rendered.markdown {
                 Some(items) => markdown::view_with(items, md_settings, &ChatMarkdown),
                 // Shown for the moment its code blocks are highlighted off the UI thread.
                 None => text(conn.chat.display_text(&msg.content).into_owned())
@@ -513,10 +571,10 @@ impl EntmootApp {
                 }
             }
             if has_images {
-                card = card.push(images.wrap().vertical_spacing(8));
+                content = content.push(images.wrap().vertical_spacing(8));
             }
             if has_files {
-                card = card.push(files);
+                content = content.push(files);
             }
         }
 
@@ -536,7 +594,7 @@ impl EntmootApp {
                         }),
                 );
             }
-            card = card.push(pills);
+            content = content.push(pills);
         }
 
         // Expandable quick-reaction emoji palette
@@ -553,20 +611,80 @@ impl EntmootApp {
                         }),
                 );
             }
-            card = card.push(picker);
+            content = content.push(picker);
         }
 
-        let face = avatar::member_avatar(conn, &msg.author_id, &msg.author_name, 36.0);
-        let card_style: fn(&Theme) -> container::Style = if rendered.mentions(&conn.self_user.id) {
-            theme::mentioned_message_card_style
+        if grouped && msg.edited_at_ms.is_some() {
+            content = content.push(text("(edited)").size(10).color(theme::TEXT_MUTED));
+        }
+
+        // A grouped message has an empty gutter where its avatar would be, at least as tall as
+        // the actions so they fit its row.
+        let gutter: Element<'a, Message> = if grouped {
+            Space::new()
+                .width(MESSAGE_AVATAR)
+                .height(GROUPED_ROW_MIN_HEIGHT)
+                .into()
         } else {
-            theme::message_card_style
+            avatar::member_avatar(conn, &msg.author_id, &msg.author_name, MESSAGE_AVATAR)
         };
-        container(row![face, card].spacing(12))
-            .padding([10, 14])
-            .width(Length::Fill)
-            .style(card_style)
-            .into()
+        let mut row_box = container(row![gutter, content].spacing(MESSAGE_GUTTER_SPACING))
+            .padding(Padding {
+                top: if grouped {
+                    GROUPED_TOP_PADDING
+                } else {
+                    GROUP_TOP_PADDING
+                },
+                bottom: ROW_BOTTOM_PADDING,
+                left: ROW_PADDING_X,
+                right: ROW_PADDING_X,
+            })
+            .width(Length::Fill);
+        if rendered.mentions(&conn.self_user.id) {
+            row_box = row_box.style(theme::mentioned_row_style);
+        }
+
+        let mut on_hover = stack![
+            container(Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::message_hover_style)
+        ];
+        if grouped {
+            on_hover = on_hover.push(
+                container(
+                    container(with_tooltip(
+                        text(format_time_of_day_ms(msg.created_at_ms))
+                            .size(10)
+                            .color(theme::TEXT_MUTED),
+                        format_full_timestamp_ms(msg.created_at_ms),
+                        tooltip::Position::Top,
+                    ))
+                    .center_x(MESSAGE_AVATAR),
+                )
+                .padding(Padding {
+                    top: 5.0,
+                    left: ROW_PADDING_X,
+                    ..Padding::ZERO
+                }),
+            );
+        }
+        on_hover = on_hover.push(
+            container(message_actions(
+                conn,
+                channel_id,
+                msg,
+                is_author && !is_editing,
+                is_author || can_moderate,
+            ))
+            .padding(Padding {
+                top: if grouped { 0.0 } else { 4.0 },
+                right: 12.0,
+                ..Padding::ZERO
+            })
+            .align_right(Length::Fill),
+        );
+        hover(row_box, on_hover)
     }
 
     fn view_members_drawer<'a>(&'a self, conn: &'a ConnectedServerState) -> Element<'a, Message> {
@@ -590,8 +708,10 @@ impl EntmootApp {
                 Role::Admin => "Admin",
                 Role::Member => "Member",
             };
+            // Offline members fade, so who is around stands out at a glance.
+            let opacity = if u.online { 1.0 } else { OFFLINE_OPACITY };
             let face = avatar::with_presence_dot(
-                avatar::member_avatar(conn, &u.id, &u.display_name, 28.0),
+                avatar::faded_member_avatar(conn, &u.id, &u.display_name, 28.0, opacity),
                 28.0,
                 u.online,
             );
@@ -599,13 +719,15 @@ impl EntmootApp {
                 button(
                     row![
                         face,
-                        text(&u.display_name).size(13).color(if u.online {
-                            theme::TEXT_PRIMARY
-                        } else {
-                            theme::TEXT_MUTED
+                        text(&u.display_name).size(13).color(Color {
+                            a: opacity,
+                            ..theme::TEXT_PRIMARY
                         }),
                         Space::new().width(Length::Fill),
-                        text(role_tag).size(11).color(theme::TEXT_MUTED),
+                        text(role_tag).size(11).color(Color {
+                            a: opacity,
+                            ..theme::TEXT_MUTED
+                        }),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -617,26 +739,118 @@ impl EntmootApp {
             );
         }
 
-        let fp_hex = conn.fingerprint.to_colon_hex();
-        let fp_short = &fp_hex[..fp_hex.len().min(17)];
-        let footer = container(
-            text(format!("TLS {fp_short}…"))
-                .size(10)
-                .color(theme::TEXT_MUTED),
-        )
-        .padding([10, 14])
-        .width(Length::Fill);
-
-        container(
-            column![scrollable(roster).height(Length::Fill), footer]
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(220)
-        .height(Length::Fill)
-        .style(theme::sidebar_style)
-        .into()
+        container(scrollable(roster).height(Length::Fill))
+            .width(220)
+            .height(Length::Fill)
+            .style(theme::sidebar_style)
+            .into()
     }
+}
+
+/// The start of channel `name`'s history, above its first message: its name, large, and a
+/// welcome, which invites the first message while the channel is `empty`.
+fn channel_intro<'a>(name: &str, empty: bool) -> Element<'a, Message> {
+    let welcome = if empty {
+        format!("Welcome to #{name}! This is the start of the channel: say hello below.")
+    } else {
+        format!("Welcome to #{name}! This is the start of the channel.")
+    };
+    container(
+        column![
+            text(format!("# {name}"))
+                .size(24)
+                .font(BOLD)
+                .color(theme::TEXT_PRIMARY),
+            text(welcome).size(13).color(theme::TEXT_MUTED),
+        ]
+        .spacing(6),
+    )
+    .padding(Padding {
+        top: 8.0,
+        bottom: 8.0,
+        left: ROW_PADDING_X,
+        right: ROW_PADDING_X,
+    })
+    .into()
+}
+
+/// The pill of a hovered message's actions: reply, react, and edit or delete where we may.
+fn message_actions<'a>(
+    conn: &ConnectedServerState,
+    channel_id: &str,
+    msg: &ChatMessage,
+    can_edit: bool,
+    can_delete: bool,
+) -> Element<'a, Message> {
+    let mut actions = row![
+        message_action(
+            Icon::Reply,
+            "Reply",
+            Message::StartReply {
+                channel_id: channel_id.to_string(),
+                message_id: msg.id.clone(),
+                author_name: msg.author_name.clone(),
+                snippet: conn.chat.snippet(msg, 80),
+            },
+            false,
+        ),
+        message_action(
+            Icon::SmilePlus,
+            "Add Reaction",
+            Message::ToggleReactionPicker(msg.id.clone()),
+            false,
+        ),
+    ]
+    .spacing(2);
+    if can_edit {
+        actions = actions.push(message_action(
+            Icon::Pencil,
+            "Edit",
+            Message::StartEdit {
+                message_id: msg.id.clone(),
+                content: msg.content.clone(),
+            },
+            false,
+        ));
+    }
+    if can_delete {
+        actions = actions.push(message_action(
+            Icon::Trash2,
+            "Delete",
+            Message::DeleteChat(msg.id.clone()),
+            true,
+        ));
+    }
+    container(actions)
+        .padding(2)
+        .style(theme::action_pill_style)
+        .into()
+}
+
+/// One of a message's actions: `icon` with `tip`, sending `on_press`; red while hovered when it
+/// is `destructive`.
+fn message_action<'a>(
+    icon: Icon,
+    tip: &'a str,
+    on_press: Message,
+    destructive: bool,
+) -> Element<'a, Message> {
+    let action = if destructive {
+        button(icons::icon_with_hover(
+            icon,
+            ACTION_ICON_SIZE,
+            theme::ICON,
+            theme::DANGER_RED,
+        ))
+        .style(theme::pill_danger_button)
+    } else {
+        button(icons::icon(icon, ACTION_ICON_SIZE, theme::ICON)).style(theme::icon_button(false))
+    };
+    with_tooltip(
+        action.padding(3).on_press(on_press),
+        tip,
+        tooltip::Position::Top,
+    )
 }
 
 /// A file uploading in the composer: its name, progress or size, and a button removing it.

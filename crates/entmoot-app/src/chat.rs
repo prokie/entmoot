@@ -1,9 +1,9 @@
 //! Reactive text-chat view state, cached Markdown parsing, unread and mention tracking, and
 //! timestamp formatting for `entmoot-app`.
 
+use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use entmoot_proto::mention;
 use entmoot_proto::wire::{ChatEvent, ChatMessage, ReadStateInfo, UserInfo, chat_event};
@@ -572,44 +572,62 @@ pub fn single_line_snippet(content: &str, max_chars: usize) -> String {
     }
 }
 
-/// Formats a UTC millisecond timestamp as `HH:MM UTC` for today or `YYYY-MM-DD HH:MM UTC` for
-/// earlier dates without pulling external date/time crates.
-pub fn format_timestamp_ms(ms: i64) -> String {
-    let now_days = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| (d.as_secs() / 86_400) as i64)
-        .unwrap_or(0);
-    format_timestamp_ms_relative(ms, now_days)
+/// How long after a message its author's next one still joins it, shown without their name.
+const GROUP_WINDOW_MS: i64 = 7 * 60_000;
+
+/// Whether `msg` follows `previous` closely enough to be shown as part of it: the same author,
+/// soon after, and not a reply (whose quote would separate them).
+pub fn continues_group(previous: &ChatMessage, msg: &ChatMessage) -> bool {
+    previous.author_id == msg.author_id
+        && msg.reply_to_id.is_none()
+        && (0..GROUP_WINDOW_MS).contains(&(msg.created_at_ms - previous.created_at_ms))
 }
 
-fn format_timestamp_ms_relative(ms: i64, today_utc_days: i64) -> String {
-    let secs = ms.div_euclid(1_000);
-    let days = secs.div_euclid(86_400);
-    let secs_of_day = secs.rem_euclid(86_400);
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
+/// When a message sent at Unix millisecond `ms` was, in local time: `Today at 17:22`,
+/// `Yesterday at 17:22` or `2026-12-03 17:22`.
+pub fn format_timestamp_ms(ms: i64) -> String {
+    local_time(ms).map_or_else(String::new, |at| {
+        format_day_and_time(&at, Local::now().date_naive())
+    })
+}
 
-    if days == today_utc_days {
-        format!("{hour:02}:{minute:02} UTC")
-    } else {
-        let (year, month, day) = civil_from_days(days);
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+/// The local time of day at Unix millisecond `ms`, such as `17:22`.
+pub fn format_time_of_day_ms(ms: i64) -> String {
+    local_time(ms).map_or_else(String::new, |at| at.format("%H:%M").to_string())
+}
+
+/// Unix millisecond `ms` in full, in local time and then in UTC, such as `Friday, 11 December
+/// 2026 at 17:22:05` and `2026-12-11 16:22:05 UTC` on two lines.
+pub fn format_full_timestamp_ms(ms: i64) -> String {
+    match (local_time(ms), Utc.timestamp_millis_opt(ms).single()) {
+        (Some(local), Some(utc)) => format!(
+            "{}\n{}",
+            local.format("%A, %-d %B %Y at %H:%M:%S"),
+            utc.format("%Y-%m-%d %H:%M:%S UTC")
+        ),
+        _ => String::new(),
     }
 }
 
-/// Howard Hinnant's Gregorian calendar conversion from Unix epoch day count to `(year, month, day)`.
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32)
+/// Unix millisecond `ms` in the local time zone.
+fn local_time(ms: i64) -> Option<DateTime<Local>> {
+    Local.timestamp_millis_opt(ms).single()
+}
+
+/// `at` as its time of day, after `Today`, `Yesterday` or its date, as seen on `today`.
+fn format_day_and_time<Tz: TimeZone>(at: &DateTime<Tz>, today: NaiveDate) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let time = at.format("%H:%M");
+    let date = at.date_naive();
+    if date == today {
+        format!("Today at {time}")
+    } else if today.pred_opt() == Some(date) {
+        format!("Yesterday at {time}")
+    } else {
+        format!("{} {time}", at.format("%Y-%m-%d"))
+    }
 }
 
 #[cfg(test)]
@@ -631,6 +649,23 @@ mod tests {
             attachments: Vec::new(),
             reactions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn messages_group_under_their_author_while_they_follow_soon() {
+        let first = sample_msg("m1", "ch", "ann", "hi");
+        let at = |minutes: i64, author: &str| ChatMessage {
+            created_at_ms: first.created_at_ms + minutes * 60_000,
+            ..sample_msg("m2", "ch", author, "again")
+        };
+        assert!(continues_group(&first, &at(6, "ann")));
+        assert!(!continues_group(&first, &at(7, "ann")), "too late");
+        assert!(!continues_group(&first, &at(1, "bob")), "someone else");
+        let reply = ChatMessage {
+            reply_to_id: Some("m1".into()),
+            ..at(1, "ann")
+        };
+        assert!(!continues_group(&first, &reply), "a reply shows its quote");
     }
 
     #[test]
@@ -971,15 +1006,16 @@ mod tests {
 
     #[test]
     fn formats_timestamps_and_snippets_cleanly() {
-        // 2023-11-14 22:13:20 UTC = 1_700_000_000_000 ms (day 19675)
-        assert_eq!(
-            format_timestamp_ms_relative(1_700_000_000_000, 19_675),
-            "22:13 UTC"
-        );
-        assert_eq!(
-            format_timestamp_ms_relative(1_700_000_000_000, 19_676),
-            "2023-11-14 22:13 UTC"
-        );
+        // 2023-11-14 22:13:20 UTC = 1_700_000_000_000 ms, 23:13 an hour east of UTC: the time
+        // and day are the local ones.
+        let at = chrono::FixedOffset::east_opt(3_600)
+            .unwrap()
+            .timestamp_millis_opt(1_700_000_000_000)
+            .unwrap();
+        let day = |d| NaiveDate::from_ymd_opt(2023, 11, d).unwrap();
+        assert_eq!(format_day_and_time(&at, day(14)), "Today at 23:13");
+        assert_eq!(format_day_and_time(&at, day(15)), "Yesterday at 23:13");
+        assert_eq!(format_day_and_time(&at, day(20)), "2023-11-14 23:13");
         assert_eq!(single_line_snippet("hello\n\n   world", 20), "hello world");
         assert_eq!(single_line_snippet("abcdefghij", 5), "abcde…");
     }

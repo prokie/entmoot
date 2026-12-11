@@ -1,20 +1,30 @@
 //! A voice participant's right-click menu, and the profile card it and the member list open.
 
 use entmoot_proto::wire::{Role, VoiceParticipant};
-use iced::widget::{Column, Row, Space, button, column, container, row, slider, text};
-use iced::{Alignment, Element, Font, Length};
+use iced::widget::{Column, Row, Space, button, column, container, row, slider, text, tooltip};
+use iced::{Alignment, Element, Font, Length, Theme};
 
 use super::context_menu::context_area;
 use super::icons::{self, Icon};
-use super::{avatar, menu_divider, menu_item};
+use super::{avatar, menu_divider, menu_item, modal_close_button, with_tooltip};
 use crate::{ConnectedServerState, EntmootApp, MenuPlace, Message, ParticipantMenu, theme};
 
 /// Width of a voice participant's menu.
 const MENU_WIDTH: f32 = 220.0;
 /// Width of the avatar on a profile card.
 const PROFILE_AVATAR_SIZE: f32 = 80.0;
+/// Width of the online dot on a profile card's avatar.
+const PROFILE_DOT_SIZE: f32 = 20.0;
+/// Space around a profile card's content.
+const CARD_PADDING: f32 = 20.0;
+/// Space between a profile card's sections (header, details, volume, moderation) and the faint
+/// lines between them.
+const SECTION_SPACING: f32 = 14.0;
 /// Width of the labels in front of a profile card's details.
-const DETAIL_LABEL_WIDTH: f32 = 96.0;
+const DETAIL_LABEL_WIDTH: f32 = 72.0;
+/// Height of each row of a profile card's details, so they line up as a grid whether they hold
+/// text or a control.
+const DETAIL_ROW_HEIGHT: f32 = 28.0;
 
 /// What a member with `role` is called.
 pub(super) fn role_label(role: i32) -> &'static str {
@@ -109,11 +119,22 @@ impl EntmootApp {
             .into()
     }
 
-    /// A slider setting how loud we hear voice track `track_id`, with the level it is at.
+    /// A labelled slider setting how loud we hear voice track `track_id`, with the level it is
+    /// at.
     fn view_track_volume(&self, track_id: u32) -> Element<'_, Message> {
-        let volume = self.track_volumes.get(&track_id).copied().unwrap_or(1.0);
         row![
             text("Volume").size(12).color(theme::TEXT_MUTED),
+            self.track_volume_slider(track_id),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    /// A slider setting how loud we hear voice track `track_id`, then the level it is at.
+    fn track_volume_slider(&self, track_id: u32) -> Row<'_, Message> {
+        let volume = self.track_volumes.get(&track_id).copied().unwrap_or(1.0);
+        row![
             slider(0.0..=2.0, volume, move |volume| {
                 Message::TrackVolumeChanged { track_id, volume }
             })
@@ -126,32 +147,30 @@ impl EntmootApp {
                 .width(34),
         ]
         .spacing(8)
+        .width(Length::Fill)
         .align_y(Alignment::Center)
-        .into()
     }
 
     /// The profile card of member `user_id`: their avatar, name, role and whether they are
-    /// online, the voice channel they are in and their key, with muting and removing them
-    /// from voice, and changing their role and removing or banning them from the server, where
-    /// we may.
+    /// online; the voice channel they are in, their key and the role we may give them; how loud
+    /// we hear them while they are in our voice channel; and, at the bottom, removing them from
+    /// voice or the server where we may.
     pub(super) fn view_member_profile<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
         user_id: &'a str,
     ) -> Element<'a, Message> {
-        let close = button(text("Close").size(13))
-            .padding([7, 16])
-            .style(theme::toggle_button(false, false))
-            .on_press(Message::ShowProfile(None));
+        let close = modal_close_button(Message::ShowProfile(None));
         let Some(user) = conn.users.iter().find(|u| u.id == user_id) else {
             return profile_card(
-                column![
+                row![
                     text("This member left the server.")
                         .size(14)
                         .color(theme::TEXT_MUTED),
-                    row![Space::new().width(Length::Fill), close],
+                    Space::new().width(Length::Fill),
+                    close,
                 ]
-                .spacing(14),
+                .align_y(Alignment::Center),
             );
         };
 
@@ -163,11 +182,13 @@ impl EntmootApp {
         if user.id == conn.self_user.id {
             standing.push_str(" · You");
         }
-        let header = row![
-            avatar::with_presence_dot(
+        let identity = row![
+            avatar::with_presence_dot_on(
                 avatar::member_avatar(conn, &user.id, &user.display_name, PROFILE_AVATAR_SIZE),
                 PROFILE_AVATAR_SIZE,
                 user.online,
+                PROFILE_DOT_SIZE,
+                theme::BG_CARD,
             ),
             column![
                 text(&user.display_name).size(20).color(theme::TEXT_PRIMARY),
@@ -177,8 +198,7 @@ impl EntmootApp {
         ]
         .spacing(16)
         .align_y(Alignment::Center);
-
-        let mut body = Column::new().spacing(12).push(header).push(menu_divider());
+        let header = row![identity, Space::new().width(Length::Fill), close];
 
         let voice_channel = conn.voice_channel_of(&user.id);
         let voice: Element<'a, Message> = match voice_channel {
@@ -205,76 +225,70 @@ impl EntmootApp {
                 .color(theme::TEXT_MUTED)
                 .into(),
         };
-        body = body.push(detail_row("VOICE", voice));
+        let mut details = Column::new().spacing(4).push(detail_row("VOICE", voice));
         if let Some(key) = short_key(&user.public_key) {
-            body = body.push(detail_row(
-                "KEY",
-                text(key)
-                    .size(12)
-                    .font(Font::MONOSPACE)
-                    .color(theme::TEXT_MUTED)
-                    .into(),
-            ));
+            details = details.push(detail_row("KEY", copyable_key(key, &user.public_key)));
         }
-
         let roles = conn.assignable_roles(&user.id);
         if !roles.is_empty() {
-            body = body.push(detail_row("ROLE", role_picker(&user.id, user.role, roles)));
+            details = details.push(detail_row("ROLE", role_picker(&user.id, user.role, roles)));
         }
+
+        let mut body = Column::new()
+            .spacing(SECTION_SPACING)
+            .push(header)
+            .push(section_divider())
+            .push(details);
 
         if let Some(track_id) = conn.voice_track_of(&user.id) {
             let muted = self.track_mutes.get(&track_id).copied().unwrap_or(false);
-            let (icon, color, label) = if muted {
+            let (icon, color, tip) = if muted {
                 (Icon::VolumeX, theme::DANGER_RED, "Unmute for Me")
             } else {
                 (Icon::Volume2, theme::ICON, "Mute for Me")
             };
-            body = body.push(
+            let toggle = button(icons::icon(icon, 16.0, color))
+                .padding(6)
+                .style(theme::icon_button(muted))
+                .on_press(Message::ToggleTrackMute(track_id));
+            body = body.push(section_divider()).push(detail_row(
+                "VOLUME",
                 row![
-                    button(
-                        row![icons::icon(icon, 14.0, color), text(label).size(12)]
-                            .spacing(6)
-                            .align_y(Alignment::Center),
-                    )
-                    .padding([5, 10])
-                    .style(theme::toggle_button(false, false))
-                    .on_press(Message::ToggleTrackMute(track_id)),
-                    self.view_track_volume(track_id),
+                    with_tooltip(toggle, tip, tooltip::Position::Top),
+                    self.track_volume_slider(track_id),
                 ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            );
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into(),
+            ));
         }
 
+        let mut moderation = Row::new().spacing(8).align_y(Alignment::Center);
+        let mut moderates = false;
+        if voice_channel.is_some() && conn.can_kick_from_voice(&user.id) {
+            moderation = moderation.push(moderation_button(
+                "Kick from Voice",
+                theme::ghost_warn_button,
+                Message::KickFromVoice(user.id.clone()),
+            ));
+            moderates = true;
+        }
         if conn.can_manage_member(&user.id) {
-            let remove = |label, ban| {
-                button(text(label).size(13))
-                    .padding([7, 12])
-                    .style(theme::ghost_danger_button)
-                    .on_press(Message::AskRemoveMember {
+            for (label, ban) in [("Remove from Server", false), ("Ban", true)] {
+                moderation = moderation.push(moderation_button(
+                    label,
+                    theme::ghost_danger_button,
+                    Message::AskRemoveMember {
                         user_id: user.id.clone(),
                         ban,
-                    })
-            };
-            body = body.push(menu_divider()).push(
-                row![remove("Remove from Server", false), remove("Ban", true)]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-            );
+                    },
+                ));
+            }
+            moderates = true;
         }
-
-        let mut actions = row![].spacing(8).align_y(Alignment::Center);
-        if voice_channel.is_some() && conn.can_kick_from_voice(&user.id) {
-            actions = actions.push(
-                button(text("Kick from Voice").size(13))
-                    .padding([7, 12])
-                    .style(theme::ghost_danger_button)
-                    .on_press(Message::KickFromVoice(user.id.clone())),
-            );
+        if moderates {
+            body = body.push(section_divider()).push(moderation);
         }
-        body = body
-            .push(Space::new().height(2))
-            .push(actions.push(Space::new().width(Length::Fill)).push(close));
         profile_card(body)
     }
 }
@@ -301,17 +315,27 @@ fn role_picker<'a>(user_id: &'a str, current: i32, roles: &[Role]) -> Element<'a
         .into()
 }
 
-/// The card a profile is shown on.
+/// The card a profile is shown on, raised over the dimmed window.
 fn profile_card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     container(content)
-        .padding(22)
+        .padding(CARD_PADDING)
         .width(Length::Fill)
         .max_width(380)
-        .style(theme::card_style)
+        .style(theme::elevated_card_style)
         .into()
 }
 
-/// A profile detail: `label` in a column of its own, then `value`.
+/// A faint line between a profile card's sections.
+fn section_divider<'a>() -> Element<'a, Message> {
+    container(Space::new())
+        .width(Length::Fill)
+        .height(1)
+        .style(theme::divider_style)
+        .into()
+}
+
+/// A profile detail: `label` in a column of its own, then `value`, in a row as tall as the
+/// others so the details line up as a grid.
 fn detail_row<'a>(label: &'a str, value: Element<'a, Message>) -> Element<'a, Message> {
     row![
         text(label)
@@ -320,8 +344,39 @@ fn detail_row<'a>(label: &'a str, value: Element<'a, Message>) -> Element<'a, Me
             .width(DETAIL_LABEL_WIDTH),
         value,
     ]
+    .height(DETAIL_ROW_HEIGHT)
     .align_y(Alignment::Center)
     .into()
+}
+
+/// A member's shortened key `short`, copying their whole `public_key` as hex when clicked.
+fn copyable_key<'a>(short: String, public_key: &[u8]) -> Element<'a, Message> {
+    let full: String = public_key.iter().map(|b| format!("{b:02x}")).collect();
+    let key = button(
+        row![
+            text(short).size(12).font(Font::MONOSPACE),
+            icons::icon(Icon::Copy, 12.0, theme::TEXT_MUTED),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(theme::copyable_text_button)
+    .on_press(Message::CopyMemberKey(full));
+    with_tooltip(key, "Copy full key", tooltip::Position::Top)
+}
+
+/// A compact ghost button for a moderation action, tinted by `style` while hovered.
+fn moderation_button<'a>(
+    label: &'a str,
+    style: fn(&Theme, button::Status) -> button::Style,
+    on_press: Message,
+) -> Element<'a, Message> {
+    button(text(label).size(12))
+        .padding([6, 10])
+        .style(style)
+        .on_press(on_press)
+        .into()
 }
 
 /// `user_id` as a participant of the voice channel they are in, for their mute and deafen

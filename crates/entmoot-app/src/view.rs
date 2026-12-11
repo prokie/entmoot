@@ -26,7 +26,7 @@ use iced::widget::{
     Column, Row, Space, button, center, column, container, hover, image, mouse_area, opaque,
     progress_bar, row, scrollable, stack, text, text_input, tooltip,
 };
-use iced::{Alignment, Color, Element, Length, Padding, window};
+use iced::{Alignment, Color, Element, Font, Length, Padding, window};
 
 use crate::channel_dialog::ChannelDialogMsg;
 use crate::share_dialog::ShareDialogMsg;
@@ -121,7 +121,7 @@ fn menu_divider<'a>() -> Element<'a, Message> {
 /// `content` with `tip` shown next to it, at `position`, while hovered.
 fn with_tooltip<'a>(
     content: impl Into<Element<'a, Message>>,
-    tip: &'a str,
+    tip: impl text::IntoFragment<'a>,
     position: tooltip::Position,
 ) -> Element<'a, Message> {
     tooltip(
@@ -133,6 +133,15 @@ fn with_tooltip<'a>(
     )
     .gap(6)
     .into()
+}
+
+/// The × in a dialog's top right corner, sending `on_press` to close it.
+fn modal_close_button<'a>(on_press: Message) -> Element<'a, Message> {
+    button(icons::icon(Icon::X, 16.0, theme::ICON))
+        .padding(4)
+        .style(theme::subtle_action_button)
+        .on_press(on_press)
+        .into()
 }
 
 /// A bar across the top of the stage holding `content` (a channel's name and actions), level
@@ -285,8 +294,9 @@ impl EntmootApp {
         }
     }
 
-    /// The menu under the sidebar's server name: the server's address and connection state,
-    /// then invite, the Invites & Bans dialog for Admins and Owners, disconnect and leave.
+    /// The menu under the sidebar's server name: the server's address, connection state and
+    /// TLS fingerprint (copied when clicked), then invite, the Invites & Bans dialog for Admins
+    /// and Owners, disconnect and leave.
     fn view_server_menu(conn: &ConnectedServerState) -> Element<'_, Message> {
         let reconnecting = conn.reconnect_attempt.is_some();
         let status = if reconnecting {
@@ -294,6 +304,21 @@ impl EntmootApp {
         } else {
             text("Connected").color(theme::SPEAKING_GREEN)
         };
+        let fingerprint = conn.fingerprint.to_colon_hex();
+        let fingerprint = button(
+            row![
+                icons::icon(Icon::Lock, 11.0, theme::TEXT_MUTED),
+                text(format!("{}…", &fingerprint[..fingerprint.len().min(17)]))
+                    .size(11)
+                    .font(Font::MONOSPACE),
+                icons::icon(Icon::Copy, 11.0, theme::TEXT_MUTED),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding(0)
+        .style(theme::copyable_text_button)
+        .on_press(Message::CopyServerFingerprint);
         let details = row![
             icons::icon(Icon::Server, 16.0, theme::TEXT_MUTED),
             column![
@@ -301,6 +326,12 @@ impl EntmootApp {
                     .size(12)
                     .color(theme::TEXT_PRIMARY),
                 status.size(11),
+                Space::new().height(2),
+                with_tooltip(
+                    fingerprint,
+                    "TLS fingerprint: click to copy",
+                    tooltip::Position::Bottom
+                ),
             ]
             .spacing(1),
         ]
@@ -684,13 +715,15 @@ impl EntmootApp {
             {
                 let in_this_voice = conn.active_voice_channel.as_deref() == Some(ch.id.as_str());
                 let mut name_row = row![
-                    text(if in_this_voice { "●" } else { "○" })
-                        .size(12)
-                        .color(if in_this_voice {
+                    icons::icon(
+                        Icon::Volume2,
+                        15.0,
+                        if in_this_voice {
                             theme::SPEAKING_GREEN
                         } else {
                             theme::TEXT_MUTED
-                        }),
+                        },
+                    ),
                     text(&ch.name).size(14),
                 ]
                 .spacing(8)

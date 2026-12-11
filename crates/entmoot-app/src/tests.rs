@@ -1035,6 +1035,33 @@ fn the_invites_and_bans_dialog_lists_both_and_closes_when_we_are_demoted() {
 }
 
 #[test]
+fn an_invite_made_in_invites_and_bans_joins_its_list() {
+    let (mut app, _) = EntmootApp::boot();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+    let _ = app.update(connected_to("10.0.0.1"));
+    app.connected.as_mut().unwrap().self_user.role = Role::Owner as i32;
+    let _ = app.update(Message::ShowAdminDialog(true));
+    sent_commands(&mut rx);
+
+    let _ = app.update(Message::CreateInvitePressed);
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::CreateInvite { .. }]
+    ));
+    let _ = app.update(core_update(ClientUpdate::InviteCreated {
+        uri: InviteUri::new("10.0.0.1", 4433, None, Some("inv_abc".into())),
+    }));
+    // The list is fetched again instead of the invite card showing behind the dialog.
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::ListInvites]
+    ));
+    assert_eq!(app.connected.as_ref().unwrap().latest_invite, None);
+    let _ = app.view(app.main_window);
+}
+
+#[test]
 fn being_removed_or_banned_is_explained() {
     let (mut app, _) = EntmootApp::boot();
     let _ = app.update(core_update(ClientUpdate::LeftServer {

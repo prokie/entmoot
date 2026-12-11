@@ -1,6 +1,6 @@
 //! Dark-slate visual palette and widget styling helpers for the Entmoot desktop client.
 
-use iced::widget::{button, container, progress_bar, slider, toggler};
+use iced::widget::{button, container, progress_bar, slider, text_input, toggler};
 use iced::{Background, Border, Color, Shadow, Theme, Vector};
 
 pub const BG_RAIL: Color = Color::from_rgb(0.08, 0.09, 0.11);
@@ -20,6 +20,8 @@ pub const WARN_AMBER: Color = Color::from_rgb(0.95, 0.72, 0.25);
 
 pub const TEXT_PRIMARY: Color = Color::from_rgb(0.93, 0.95, 0.98);
 pub const TEXT_MUTED: Color = Color::from_rgb(0.60, 0.64, 0.72);
+/// Hints that should not compete with what they explain, such as the composer's shortcuts.
+pub const TEXT_HINT: Color = Color::from_rgba(0.60, 0.64, 0.72, 0.55);
 /// Idle icons: between [`TEXT_MUTED`] and [`TEXT_PRIMARY`], so thin strokes stay legible.
 pub const ICON: Color = Color::from_rgb(0.74, 0.77, 0.84);
 
@@ -83,6 +85,25 @@ pub fn card_style(_theme: &Theme) -> container::Style {
             color: BORDER_SUBTLE,
             width: 1.0,
             radius: 10.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// A card raised over a dimmed window, such as a member's profile: a crisp, faint edge and a
+/// soft drop shadow.
+pub fn elevated_card_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_CARD)),
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+            width: 1.0,
+            radius: 12.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+            offset: Vector::new(0.0, 12.0),
+            blur_radius: 32.0,
         },
         ..container::Style::default()
     }
@@ -229,16 +250,61 @@ pub fn message_card_style(_theme: &Theme) -> container::Style {
     }
 }
 
-/// A message card that mentions us: tinted amber, with an amber edge.
-pub fn mentioned_message_card_style(_theme: &Theme) -> container::Style {
+/// A chat message that mentions us: a faint wash of amber across its row.
+pub fn mentioned_row_style(_theme: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(Color::from_rgb(0.21, 0.19, 0.16))),
+        background: Some(Background::Color(Color {
+            a: 0.08,
+            ..WARN_AMBER
+        })),
+        ..container::Style::default()
+    }
+}
+
+/// The faint light laid over a chat message's row while the cursor is on it.
+pub fn message_hover_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.03))),
+        ..container::Style::default()
+    }
+}
+
+/// The small floating bar of a hovered chat message's actions (reply, react, edit, delete).
+pub fn action_pill_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.17, 0.19, 0.24))),
         border: Border {
-            color: Color::from_rgba(0.95, 0.72, 0.25, 0.55),
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
             width: 1.0,
-            radius: 8.0.into(),
+            radius: 7.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.3),
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 6.0,
         },
         ..container::Style::default()
+    }
+}
+
+/// An icon button in [`action_pill_style`] that deletes something: on a wash of red while
+/// hovered.
+pub fn pill_danger_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(Background::Color(if hovered {
+            Color {
+                a: 0.18,
+                ..DANGER_RED
+            }
+        } else {
+            Color::TRANSPARENT
+        })),
+        border: Border {
+            radius: 5.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
     }
 }
 
@@ -740,21 +806,165 @@ pub fn done_button(_theme: &Theme, status: button::Status) -> button::Style {
 /// A quiet text button for an action that deletes something (Remove): muted until hovered, then
 /// red.
 pub fn ghost_danger_button(_theme: &Theme, status: button::Status) -> button::Style {
+    ghost_tinted(DANGER_RED, status)
+}
+
+/// A quiet text button for an action that interrupts someone but removes nothing (Kick from
+/// Voice): muted until hovered, then amber.
+pub fn ghost_warn_button(_theme: &Theme, status: button::Status) -> button::Style {
+    ghost_tinted(WARN_AMBER, status)
+}
+
+/// A button for an action that deletes something, beside bordered buttons (Revoke beside Copy):
+/// muted red with a faint red edge, on a wash of red while hovered.
+pub fn soft_danger_button(_theme: &Theme, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
         background: Some(Background::Color(if hovered {
             Color {
-                a: 0.14,
+                a: 0.16,
                 ..DANGER_RED
             }
         } else {
             Color::TRANSPARENT
         })),
-        text_color: if hovered { DANGER_RED } else { TEXT_MUTED },
+        text_color: if hovered {
+            DANGER_RED
+        } else {
+            Color::from_rgb(0.84, 0.48, 0.49)
+        },
+        border: Border {
+            color: Color {
+                a: if hovered { 0.55 } else { 0.3 },
+                ..DANGER_RED
+            },
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// A borderless text button, muted until hovered, then in `tint` on a faint wash of it.
+fn ghost_tinted(tint: Color, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(Background::Color(if hovered {
+            Color { a: 0.14, ..tint }
+        } else {
+            Color::TRANSPARENT
+        })),
+        text_color: if hovered { tint } else { TEXT_MUTED },
         border: Border {
             radius: 6.0.into(),
             ..Border::default()
         },
+        ..button::Style::default()
+    }
+}
+
+/// A way back to a voice call that is going on (Voice Stage): a translucent wash and faint edge
+/// of green, so it stays noticeable without outshining the chat.
+pub fn soft_green_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(Background::Color(Color {
+            a: if hovered { 0.22 } else { 0.12 },
+            ..SPEAKING_GREEN
+        })),
+        text_color: Color::from_rgb(0.62, 0.92, 0.74),
+        border: Border {
+            color: Color {
+                a: 0.35,
+                ..SPEAKING_GREEN
+            },
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
+/// A borderless switch for a panel (the members drawer): muted until hovered, and lit while
+/// `active` (the panel is shown).
+pub fn ghost_toggle_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = match (active, hovered) {
+            (true, _) => CHANNEL_ACTIVE,
+            (false, true) => Color::from_rgb(0.20, 0.22, 0.28),
+            (false, false) => Color::TRANSPARENT,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if active || hovered {
+                TEXT_PRIMARY
+            } else {
+                TEXT_MUTED
+            },
+            border: Border {
+                radius: 6.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// The rounded box holding the message composer's attach button, input and Send button as one
+/// piece.
+pub fn composer_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.15, 0.17, 0.21))),
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+            width: 1.0,
+            radius: 10.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// A text input with no box of its own, for one inside [`composer_style`].
+pub fn bare_input_style(_theme: &Theme, _status: text_input::Status) -> text_input::Style {
+    text_input::Style {
+        background: Background::Color(Color::TRANSPARENT),
+        border: Border::default(),
+        icon: ICON,
+        placeholder: Color {
+            a: 0.75,
+            ..TEXT_MUTED
+        },
+        value: TEXT_PRIMARY,
+        selection: Color { a: 0.4, ..ACCENT },
+    }
+}
+
+/// The composer's Send button: solid green once there is something to send, otherwise quiet
+/// muted text.
+pub fn send_button(ready: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme: &Theme, status: button::Status| {
+        if ready {
+            return primary_button(false)(theme, status);
+        }
+        button::Style {
+            background: None,
+            text_color: Color {
+                a: 0.6,
+                ..TEXT_MUTED
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// Muted text that brightens while hovered, for a value that is copied when clicked. It has no
+/// padding or background, so it lines up with plain text around it.
+pub fn copyable_text_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: None,
+        text_color: if hovered { TEXT_PRIMARY } else { TEXT_MUTED },
         ..button::Style::default()
     }
 }
@@ -983,8 +1193,9 @@ pub fn avatar_ring_style(speaking: bool) -> impl Fn(&Theme) -> container::Style 
     }
 }
 
-/// The dot in the corner of a member's avatar: green while they are online.
-pub fn presence_dot_style(online: bool) -> impl Fn(&Theme) -> container::Style {
+/// The dot in the corner of a member's avatar: green while they are online, ringed in `ring`,
+/// the colour behind the avatar, so it looks cut out of it.
+pub fn presence_dot_style(online: bool, ring: Color) -> impl Fn(&Theme) -> container::Style {
     move |_theme: &Theme| container::Style {
         background: Some(Background::Color(if online {
             SPEAKING_GREEN
@@ -992,7 +1203,7 @@ pub fn presence_dot_style(online: bool) -> impl Fn(&Theme) -> container::Style {
             BORDER_SUBTLE
         })),
         border: Border {
-            color: BG_SIDEBAR,
+            color: ring,
             width: 2.0,
             radius: 999.0.into(),
         },
