@@ -57,6 +57,8 @@ pub enum SoundEffect {
     MessageSent,
     /// Another user posted a chat message.
     MessageReceived,
+    /// Another user posted a chat message mentioning the local user.
+    Mention,
     /// A screen share or webcam stream started in the active voice channel.
     StreamStart,
     /// A screen share or webcam stream stopped in the active voice channel.
@@ -65,7 +67,7 @@ pub enum SoundEffect {
 
 impl SoundEffect {
     /// All defined sound effects (useful for diagnostics, previews, and tests).
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::VoiceJoin,
         Self::VoiceLeave,
         Self::PeerJoin,
@@ -76,6 +78,7 @@ impl SoundEffect {
         Self::Undeafen,
         Self::MessageSent,
         Self::MessageReceived,
+        Self::Mention,
         Self::StreamStart,
         Self::StreamStop,
     ];
@@ -113,6 +116,13 @@ impl SoundEffect {
             Self::MessageReceived => render_notes(&[
                 Note::chime(0.0, 0.13, 659.25, 0.22, -0.08),  // E5
                 Note::chime(0.068, 0.19, 880.00, 0.25, 0.08), // A5
+            ]),
+            // A higher rising fourth than the message cue, played twice, so it stands out.
+            Self::Mention => render_notes(&[
+                Note::chime(0.0, 0.11, 880.00, 0.22, -0.10),   // A5
+                Note::chime(0.060, 0.13, 1174.66, 0.24, 0.10), // D6
+                Note::chime(0.150, 0.11, 880.00, 0.20, -0.10), // A5
+                Note::chime(0.210, 0.22, 1174.66, 0.26, 0.10), // D6
             ]),
             Self::StreamStart => render_notes(&[
                 Note::chime(0.0, 0.14, 587.33, 0.20, -0.12),  // D5

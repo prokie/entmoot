@@ -23,6 +23,11 @@ pub const TEXT_MUTED: Color = Color::from_rgb(0.60, 0.64, 0.72);
 /// Idle icons: between [`TEXT_MUTED`] and [`TEXT_PRIMARY`], so thin strokes stay legible.
 pub const ICON: Color = Color::from_rgb(0.74, 0.77, 0.84);
 
+/// Text of a mention pill (`@Name`) in a message.
+pub const MENTION_TEXT: Color = Color::from_rgb(0.78, 0.85, 1.0);
+/// Background of a mention pill in a message.
+pub const MENTION_PILL: Color = Color::from_rgba(0.35, 0.56, 0.96, 0.28);
+
 /// Background of a hovered channel row.
 const CHANNEL_HOVER: Color = Color::from_rgb(0.16, 0.18, 0.23);
 /// Background of the selected channel row.
@@ -219,6 +224,19 @@ pub fn message_card_style(_theme: &Theme) -> container::Style {
     }
 }
 
+/// A message card that mentions us: tinted amber, with an amber edge.
+pub fn mentioned_message_card_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.21, 0.19, 0.16))),
+        border: Border {
+            color: Color::from_rgba(0.95, 0.72, 0.25, 0.55),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 pub fn reply_banner_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(Color::from_rgb(0.15, 0.19, 0.27))),
@@ -234,6 +252,18 @@ pub fn reply_banner_style(_theme: &Theme) -> container::Style {
 pub fn unread_badge_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(ACCENT)),
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// The count of unread messages that mention us, beside a channel.
+pub fn mention_badge_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(DANGER_RED)),
         border: Border {
             radius: 999.0.into(),
             ..Border::default()

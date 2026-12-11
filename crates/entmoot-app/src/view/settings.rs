@@ -548,6 +548,10 @@ impl EntmootApp {
                         .padding([4, 9])
                         .style(theme::toggle_button(false, false))
                         .on_press(Message::PreviewSound(SoundEffect::MessageReceived)),
+                    button(text("Mention").size(12))
+                        .padding([4, 9])
+                        .style(theme::toggle_button(false, false))
+                        .on_press(Message::PreviewSound(SoundEffect::Mention)),
                     button(text("Sent").size(12))
                         .padding([4, 9])
                         .style(theme::toggle_button(false, false))

@@ -2,6 +2,7 @@ pub mod auth;
 pub mod blob;
 pub mod invite;
 pub mod media;
+pub mod mention;
 
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/entmoot.v1.rs"));

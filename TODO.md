@@ -29,6 +29,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [x] Play animated images inline in chat. Animated GIFs and WebPs get an animated lossy WebP thumbnail fitting the 400×300 inline box, at most 32 MiB decoded (longer animations keep every second or fourth frame, each shown for the frames it replaces) and 512 Mpx decoded on the server. Inline animations share 256 MiB in the client, newest messages first; older ones show their first frame. Animations pause while no Entmoot window has focus. GIFs uploaded before this keep their still thumbnails.
 - [x] Pasting files copied in a file manager: Ctrl+V attaches the clipboard's files (`arboard` file lists: `CF_HDROP` on Windows, `text/uri-list` on X11 and Wayland, file URLs on macOS) like dropped ones, ahead of its image, since file managers may add an icon. The paths or names file managers also put on the clipboard as text are taken out of the composer again. Folders fail with "folders can't be attached".
 - [x] User avatars: picked in Settings or the join view, kept with the profile as the image's middle square (a PNG of at most 512×512), and set on every server when connecting (`SetAvatar`), uploading it only if the server lacks it. The server stores a lossy WebP of at most 256×256 as the avatar blob (`users.avatar_blob_hash`), remembers the image it came from so setting it again needs no upload, and pushes the change to every client. Shown in chat, the member list, voice channel lists and the voice stage, with the member's initial on a colour of their own until it loads. Animated images use their first frame.
+- [x] @mentions: messages carry `<@USER_ID>` tokens (`entmoot_proto::mention`; plain text inside code), shown as `@Name` pills that follow renames. Typing `@` in the composer suggests members (↑/↓, Tab or Enter, Esc), and `@Name`s are sent as tokens, also when members share a name. Messages mentioning you are highlighted, channels show a red `@N` badge, a Mention sound plays, and the taskbar flashes while Entmoot is unfocused. Mentions on background servers and those received while offline aren't tracked.
 
 ## Phase 4 — Screen & Game Streaming + Per-App Audio
 - [x] `entmoot-video` crate with `VideoEncoder` / `VideoDecoder` traits over CPU `VideoFrame`s (GPU handles are part of Phase 5's Stage 2).
@@ -84,3 +85,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [x] Remove a saved server without connecting to it (e.g. one that no longer exists): a ✕ beside each saved server in the join view, with a confirm dialog. Refused while connected to it (Leave Server covers that).
 - [ ] Full-text message search (SQLite FTS5).
 - [ ] Granular Discord-style channel permission bitmasks on top of the Owner/Admin/Member roles.
+
+## Future
+- [ ] Music bot
+- [ ] Soundboard

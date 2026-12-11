@@ -1,11 +1,15 @@
-//! Reactive text-chat view state, cached Markdown parsing, unread tracking, and timestamp
-//! formatting for `entmoot-app`.
+//! Reactive text-chat view state, cached Markdown parsing, unread and mention tracking, and
+//! timestamp formatting for `entmoot-app`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use entmoot_proto::wire::{ChatEvent, ChatMessage, ReadStateInfo, chat_event};
+use entmoot_proto::mention;
+use entmoot_proto::wire::{ChatEvent, ChatMessage, ReadStateInfo, UserInfo, chat_event};
 use iced::widget::markdown;
+
+use crate::mentions::{self, MentionPick};
 
 /// Curated quick-reaction emoji palette displayed in the per-message reaction picker.
 pub const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🔥", "🎉", "👀", "🚀", "🙏"];
@@ -13,52 +17,73 @@ pub const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🔥", "🎉",
 /// Default number of messages requested per history page.
 pub const MESSAGE_PAGE_LIMIT: u32 = 50;
 
+/// Members' display names by user ID, for showing mentions.
+type Names = HashMap<String, String>;
+
 /// Single chat message paired with its pre-parsed Iced Markdown items so rendering never re-parses
 /// Markdown on every frame.
 #[derive(Debug)]
 pub struct RenderedMessage {
     /// Wire message metadata, author, timestamp, attachments, and reactions.
     pub msg: ChatMessage,
-    /// Cached Iced Markdown AST items parsed from `msg.content`, or `None` while a message with
-    /// code blocks is parsed by a [`MarkdownJob`].
+    /// Cached Iced Markdown AST items parsed from `msg.content` (with mentions as links), or
+    /// `None` while a message with code blocks is parsed by a [`MarkdownJob`].
     pub markdown: Option<Vec<markdown::Item>>,
+    /// IDs of the members the message mentions.
+    mentions: Vec<String>,
 }
 
 impl RenderedMessage {
     /// Wraps a wire [`ChatMessage`] and parses its Markdown, or adds a job to `jobs` for it.
-    fn new(msg: ChatMessage, jobs: &mut Vec<MarkdownJob>) -> Self {
+    fn new(msg: ChatMessage, names: &Names, jobs: &mut Vec<MarkdownJob>) -> Self {
         let mut rendered = Self {
             msg,
             markdown: None,
+            mentions: Vec::new(),
         };
-        rendered.parse(jobs);
+        rendered.parse(names, jobs);
         rendered
     }
 
     /// Updates the message in place, parsing its Markdown again if the content changed.
-    fn update(&mut self, msg: ChatMessage, jobs: &mut Vec<MarkdownJob>) {
+    fn update(&mut self, msg: ChatMessage, names: &Names, jobs: &mut Vec<MarkdownJob>) {
         let content_changed = msg.content != self.msg.content;
         self.msg = msg;
         if content_changed {
-            self.parse(jobs);
+            self.parse(names, jobs);
         }
+    }
+
+    /// Whether the message mentions the member `user_id`.
+    pub fn mentions(&self, user_id: &str) -> bool {
+        self.mentions.iter().any(|id| id == user_id)
     }
 
     /// Parses the content right away, unless it has code blocks: highlighting them can take
     /// tens of milliseconds, so they go to a [`MarkdownJob`] off the UI thread.
-    fn parse(&mut self, jobs: &mut Vec<MarkdownJob>) {
+    fn parse(&mut self, names: &Names, jobs: &mut Vec<MarkdownJob>) {
         let content = &self.msg.content;
-        if content.contains("```") || content.contains("~~~") {
+        self.mentions = mention::mentioned_user_ids(content)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let source = markdown_source(content, names);
+        if source.contains("```") || source.contains("~~~") {
             self.markdown = None;
             jobs.push(MarkdownJob {
                 channel_id: self.msg.channel_id.clone(),
                 message_id: self.msg.id.clone(),
-                content: content.clone(),
+                content: source.into_owned(),
             });
         } else {
-            self.markdown = Some(markdown::parse(content).collect());
+            self.markdown = Some(markdown::parse(&source).collect());
         }
     }
+}
+
+/// The Markdown shown for `content`: mentions become links reading `@Name`.
+fn markdown_source<'a>(content: &'a str, names: &Names) -> Cow<'a, str> {
+    mentions::to_markdown(content, |id| names.get(id).map(String::as_str))
 }
 
 /// A message's Markdown to parse off the UI thread, with syntax highlighting of its code blocks.
@@ -68,7 +93,8 @@ pub struct MarkdownJob {
     pub channel_id: String,
     /// The message.
     pub message_id: String,
-    /// The content to parse; the result is dropped if the message has changed since.
+    /// The Markdown to parse: the message's content with mentions as links. The result is
+    /// dropped if the message, or a name it mentions, has changed since.
     pub content: String,
 }
 
@@ -131,8 +157,10 @@ pub struct ReplyTarget {
 pub struct EditTarget {
     /// ULID of the message being edited.
     pub message_id: String,
-    /// Live editable text buffer.
+    /// Live editable text buffer, with mentions as `@Name`.
     pub draft: String,
+    /// Whom the `@Name`s in the draft mention.
+    pub mention_picks: Vec<MentionPick>,
 }
 
 /// Side effects requested by [`ChatStore`] mutations (such as persisting `MarkRead` or snapping
@@ -146,16 +174,24 @@ pub struct ChatApplyOutcome {
     /// Messages whose Markdown the caller should parse with [`MarkdownJob::run`] and hand back
     /// to [`ChatStore::apply_parsed_markdown`].
     pub markdown_jobs: Vec<MarkdownJob>,
+    /// True when a new message from someone else mentions us.
+    pub mentioned: bool,
 }
 
 /// Per-server reactive chat store owning channel timelines, drafts, reply/edit state, and unread
-/// counters.
+/// and mention counters.
 #[derive(Debug, Default)]
 pub struct ChatStore {
     channels: HashMap<String, ChannelChatState>,
     read_states: HashMap<String, String>,
     unread_counts: HashMap<String, usize>,
+    /// Unread messages that mention us, by channel.
+    mention_counts: HashMap<String, usize>,
     drafts: HashMap<String, String>,
+    /// Members picked from the mention suggestions for each channel's draft.
+    mention_picks: HashMap<String, Vec<MentionPick>>,
+    /// Display names of the members, and of those who left since we connected.
+    names: Names,
     /// Active reply target shown above the composer.
     pub replying_to: Option<ReplyTarget>,
     /// Active inline edit state, if editing a message.
@@ -184,6 +220,70 @@ impl ChatStore {
     /// Returns the number of unread messages accumulated in `channel_id`.
     pub fn unread_count(&self, channel_id: &str) -> usize {
         self.unread_counts.get(channel_id).copied().unwrap_or(0)
+    }
+
+    /// Returns the number of unread messages in `channel_id` that mention us.
+    pub fn mention_count(&self, channel_id: &str) -> usize {
+        self.mention_counts.get(channel_id).copied().unwrap_or(0)
+    }
+
+    /// Learns the members' display names for showing mentions, and returns jobs for messages
+    /// that mention someone renamed and have code blocks (the others are parsed again now).
+    /// Members who left keep their name.
+    pub fn set_members(&mut self, users: &[UserInfo]) -> Vec<MarkdownJob> {
+        let mut renamed = Vec::new();
+        for user in users {
+            if self.names.get(&user.id) != Some(&user.display_name) {
+                self.names
+                    .insert(user.id.clone(), user.display_name.clone());
+                renamed.push(mention::token(&user.id));
+            }
+        }
+        let mut jobs = Vec::new();
+        if renamed.is_empty() {
+            return jobs;
+        }
+        for state in self.channels.values_mut() {
+            for rendered in &mut state.messages {
+                if renamed
+                    .iter()
+                    .any(|token| rendered.msg.content.contains(token))
+                {
+                    rendered.parse(&self.names, &mut jobs);
+                }
+            }
+        }
+        jobs
+    }
+
+    /// `content` with each mention as `@Name`, for plain text.
+    pub fn display_text<'a>(&self, content: &'a str) -> Cow<'a, str> {
+        mentions::to_plain(content, |id| self.names.get(id).map(String::as_str))
+    }
+
+    /// A one-line preview of `msg` for replies: its text, or else what it attaches.
+    pub fn snippet(&self, msg: &ChatMessage, max_chars: usize) -> String {
+        if !msg.content.trim().is_empty() {
+            return single_line_snippet(&self.display_text(&msg.content), max_chars);
+        }
+        match msg.attachments.as_slice() {
+            [] => String::new(),
+            [only] => single_line_snippet(&format!("[{}]", only.filename), max_chars),
+            many => format!("[{} files]", many.len()),
+        }
+    }
+
+    /// Remembers that `pick` was chosen from the suggestions while writing in `channel_id`.
+    pub fn pick_mention(&mut self, channel_id: &str, pick: MentionPick) {
+        self.mention_picks
+            .entry(channel_id.to_string())
+            .or_default()
+            .push(pick);
+    }
+
+    /// Takes the members picked from the suggestions for `channel_id`'s draft.
+    pub fn take_mention_picks(&mut self, channel_id: &str) -> Vec<MentionPick> {
+        self.mention_picks.remove(channel_id).unwrap_or_default()
     }
 
     /// Returns the current unsent composer draft for `channel_id`.
@@ -225,6 +325,7 @@ impl ChatStore {
     /// the read marker advanced and should be persisted via `ClientCommand::MarkRead`.
     pub fn mark_channel_visible(&mut self, channel_id: &str) -> Option<(String, String)> {
         self.unread_counts.remove(channel_id);
+        self.mention_counts.remove(channel_id);
         let latest_id = self
             .channels
             .get(channel_id)
@@ -250,7 +351,12 @@ impl ChatStore {
 
         let mut outcome = ChatApplyOutcome::default();
         for msg in messages {
-            upsert_sorted_message(&mut state.messages, msg, &mut outcome.markdown_jobs);
+            upsert_sorted_message(
+                &mut state.messages,
+                msg,
+                &self.names,
+                &mut outcome.markdown_jobs,
+            );
         }
 
         if is_initial && visible_channel == Some(channel_id.as_str()) {
@@ -273,24 +379,34 @@ impl ChatStore {
                 let channel_id = msg.channel_id.clone();
                 let msg_id = msg.id.clone();
                 let is_self = msg.author_id == self_user_id;
+                let mentions_us = !is_self && mention::mentions(&msg.content, self_user_id);
 
                 let state = self.channels.entry(channel_id.clone()).or_default();
-                let inserted_new =
-                    upsert_sorted_message(&mut state.messages, msg, &mut outcome.markdown_jobs);
+                let inserted_new = upsert_sorted_message(
+                    &mut state.messages,
+                    msg,
+                    &self.names,
+                    &mut outcome.markdown_jobs,
+                );
+                outcome.mentioned = inserted_new && mentions_us;
 
                 if visible_channel == Some(channel_id.as_str()) {
                     self.unread_counts.remove(&channel_id);
+                    self.mention_counts.remove(&channel_id);
                     outcome.mark_read = self.advance_read_marker(&channel_id, &msg_id);
                     outcome.snap_to_bottom = true;
                 } else if inserted_new && !is_self && self.is_unread(&channel_id, &msg_id) {
-                    *self.unread_counts.entry(channel_id).or_insert(0) += 1;
+                    *self.unread_counts.entry(channel_id.clone()).or_insert(0) += 1;
+                    if mentions_us {
+                        *self.mention_counts.entry(channel_id).or_insert(0) += 1;
+                    }
                 }
             }
             Some(chat_event::Event::MessageEdited(msg)) => {
                 if let Some(state) = self.channels.get_mut(&msg.channel_id)
                     && let Some(existing) = state.messages.iter_mut().find(|r| r.msg.id == msg.id)
                 {
-                    existing.update(msg, &mut outcome.markdown_jobs);
+                    existing.update(msg, &self.names, &mut outcome.markdown_jobs);
                 }
             }
             Some(chat_event::Event::MessageDeleted(del)) => {
@@ -330,8 +446,9 @@ impl ChatStore {
         outcome
     }
 
-    /// Stores Markdown parsed by a [`MarkdownJob`], unless the message was edited or deleted
-    /// since. Returns true if it is the newest message in its channel.
+    /// Stores Markdown parsed by a [`MarkdownJob`], unless the message was edited or deleted,
+    /// or a member it mentions renamed, since. Returns true if it is the newest message in its
+    /// channel.
     pub fn apply_parsed_markdown(&mut self, parsed: ParsedMarkdown) -> bool {
         let ParsedMarkdown { job, items } = parsed;
         let Some(state) = self.channels.get_mut(&job.channel_id) else {
@@ -345,7 +462,7 @@ impl ChatStore {
             return false;
         };
         let rendered = &mut state.messages[index];
-        if rendered.msg.content != job.content {
+        if markdown_source(&rendered.msg.content, &self.names) != job.content {
             return false;
         }
         rendered.markdown = Some(items);
@@ -388,7 +505,9 @@ impl ChatStore {
         self.channels.retain(|id, _| keep(id));
         self.read_states.retain(|id, _| keep(id));
         self.unread_counts.retain(|id, _| keep(id));
+        self.mention_counts.retain(|id, _| keep(id));
         self.drafts.retain(|id, _| keep(id));
+        self.mention_picks.retain(|id, _| keep(id));
     }
 
     /// Looks up a cached message inside `channel_id` (used for rendering reply previews).
@@ -427,29 +546,18 @@ impl ChatStore {
 fn upsert_sorted_message(
     list: &mut Vec<RenderedMessage>,
     msg: ChatMessage,
+    names: &Names,
     jobs: &mut Vec<MarkdownJob>,
 ) -> bool {
     if let Some(existing) = list.iter_mut().find(|r| r.msg.id == msg.id) {
-        existing.update(msg, jobs);
+        existing.update(msg, names, jobs);
         return false;
     }
     let pos = list
         .binary_search_by(|r| r.msg.id.cmp(&msg.id))
         .unwrap_or_else(|idx| idx);
-    list.insert(pos, RenderedMessage::new(msg, jobs));
+    list.insert(pos, RenderedMessage::new(msg, names, jobs));
     true
-}
-
-/// A one-line preview of `msg` for replies: its text, or else what it attaches.
-pub fn message_snippet(msg: &ChatMessage, max_chars: usize) -> String {
-    if !msg.content.trim().is_empty() {
-        return single_line_snippet(&msg.content, max_chars);
-    }
-    match msg.attachments.as_slice() {
-        [] => String::new(),
-        [only] => single_line_snippet(&format!("[{}]", only.filename), max_chars),
-        many => format!("[{} files]", many.len()),
-    }
 }
 
 /// Collapses newlines and truncates text to at most `max_chars` characters for reply previews.
@@ -602,6 +710,7 @@ mod tests {
         store.editing = Some(EditTarget {
             message_id: "01B".into(),
             draft: "wip".into(),
+            mention_picks: Vec::new(),
         });
         store.apply_chat_event(
             ChatEvent {
@@ -641,6 +750,7 @@ mod tests {
         store.editing = Some(EditTarget {
             message_id: "01B".into(),
             draft: "hi!".into(),
+            mention_picks: Vec::new(),
         });
 
         store.retain_channels(|id| id != "gone");
@@ -732,6 +842,101 @@ mod tests {
             None,
         );
         assert!(!store.apply_parsed_markdown(parsed(job)));
+    }
+
+    fn member(id: &str, name: &str) -> UserInfo {
+        UserInfo {
+            id: id.into(),
+            display_name: name.into(),
+            ..UserInfo::default()
+        }
+    }
+
+    /// The text of the message's first paragraph, as shown.
+    fn shown_text(store: &ChatStore, channel_id: &str, message_id: &str) -> String {
+        let rendered = store
+            .channel(channel_id)
+            .unwrap()
+            .messages
+            .iter()
+            .find(|r| r.msg.id == message_id)
+            .unwrap();
+        let style = markdown::Style::from_palette(iced::Theme::Dark.palette());
+        match &rendered.markdown.as_ref().unwrap()[0] {
+            markdown::Item::Paragraph(text) => {
+                text.spans(style).iter().map(|s| s.text.as_ref()).collect()
+            }
+            item => panic!("expected a paragraph, got {item:?}"),
+        }
+    }
+
+    #[test]
+    fn counts_unread_mentions_and_shows_names() {
+        let mut store = ChatStore::default();
+        assert!(
+            store
+                .set_members(&[member("me", "Me"), member("bob", "Bob")])
+                .is_empty()
+        );
+
+        // Mentions of us in a background channel are counted; others' mentions aren't.
+        let out = store.apply_chat_event(
+            created(sample_msg("01A", "ch-2", "bob", "hey <@me>")),
+            "me",
+            Some("ch-1"),
+        );
+        assert!(out.mentioned);
+        store.apply_chat_event(
+            created(sample_msg("01B", "ch-2", "bob", "and <@bob>, `<@me>`")),
+            "me",
+            Some("ch-1"),
+        );
+        assert_eq!(store.unread_count("ch-2"), 2);
+        assert_eq!(store.mention_count("ch-2"), 1);
+        assert_eq!(shown_text(&store, "ch-2", "01A"), "hey @Me");
+        assert!(store.channel("ch-2").unwrap().messages[0].mentions("me"));
+        assert!(!store.channel("ch-2").unwrap().messages[1].mentions("me"));
+
+        // Mentioning ourselves doesn't count.
+        let out = store.apply_chat_event(
+            created(sample_msg("01C", "ch-2", "me", "note to <@me>")),
+            "me",
+            Some("ch-1"),
+        );
+        assert!(!out.mentioned);
+        assert_eq!(store.mention_count("ch-2"), 1);
+
+        // Opening the channel clears the count.
+        store.mark_channel_visible("ch-2");
+        assert_eq!(store.mention_count("ch-2"), 0);
+
+        // Renames show at once; members who leave keep their name.
+        assert!(store.set_members(&[member("me", "Me Too")]).is_empty());
+        assert_eq!(shown_text(&store, "ch-2", "01A"), "hey @Me Too");
+        assert_eq!(shown_text(&store, "ch-2", "01B"), "and @Bob, <@me>");
+        let reply_to = store.find_message("ch-2", "01A").unwrap().clone();
+        assert_eq!(store.snippet(&reply_to, 80), "hey @Me Too");
+    }
+
+    #[test]
+    fn stale_names_drop_parsed_markdown() {
+        let mut store = ChatStore::default();
+        store.set_members(&[member("bob", "Bob")]);
+        let content = format!("<@bob>\n{CODE}");
+        let out =
+            store.apply_chat_event(created(sample_msg("01A", "ch", "me", &content)), "me", None);
+        let stale = out.markdown_jobs.into_iter().next().unwrap();
+        assert!(stale.content.starts_with("[@Bob](entmoot-mention:bob)"));
+
+        let jobs = store.set_members(&[member("bob", "Robert")]);
+        let fresh = jobs.into_iter().next().unwrap();
+        assert!(fresh.content.starts_with("[@Robert](entmoot-mention:bob)"));
+        let parsed = |job: MarkdownJob| ParsedMarkdown {
+            items: markdown::parse(&job.content).collect(),
+            job,
+        };
+        assert!(!store.apply_parsed_markdown(parsed(stale)));
+        assert!(store.apply_parsed_markdown(parsed(fresh)));
     }
 
     #[tokio::test]

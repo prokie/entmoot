@@ -380,6 +380,7 @@ message ChatMessage {
   string channel_id = 2;
   string author_id = 3;
   string author_name = 4;
+  // Markdown. `<@USER_ID>` mentions a member, except inside code; clients show it as `@Name`.
   string content = 5;
   optional string reply_to_id = 6;
   int64 created_at_ms = 7;
@@ -397,7 +398,8 @@ message NewAttachment {
 
 message SendMessageRequest {
   string channel_id = 1;
-  // May be empty when the message has attachments.
+  // May be empty when the message has attachments. Mentions are `<@USER_ID>` tokens, as in
+  // `ChatMessage.content`.
   string content = 2;
   optional string reply_to_id = 3;
   // Up to 10 files, uploaded beforehand on blob streams.

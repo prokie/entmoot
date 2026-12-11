@@ -707,6 +707,7 @@ impl EntmootApp {
                     && self.settings_page.is_none()
                     && !self.show_join_panel;
                 let unread = conn.chat.unread_count(&ch.id);
+                let mentions = conn.chat.mention_count(&ch.id);
                 let mut ch_row = row![
                     text(format!("# {}", ch.name))
                         .size(14)
@@ -718,7 +719,17 @@ impl EntmootApp {
                     Space::new().width(Length::Fill),
                 ]
                 .align_y(Alignment::Center);
-                if unread > 0 {
+                if mentions > 0 {
+                    ch_row = ch_row.push(
+                        container(
+                            text(format!("@{mentions}"))
+                                .size(11)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .padding([1, 6])
+                        .style(theme::mention_badge_style),
+                    );
+                } else if unread > 0 {
                     ch_row = ch_row.push(
                         container(text(unread.to_string()).size(11).color(theme::TEXT_PRIMARY))
                             .padding([1, 6])

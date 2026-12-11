@@ -18,6 +18,7 @@ use entmoot_audio::{
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::media::VideoCodecId;
+use entmoot_proto::mention;
 use entmoot_proto::wire::{
     AuthErrorCode, ChannelInfo, ChannelKind, ChatEvent, ChatMessage, NewAttachment, ReadStateInfo,
     Role, StartVideoStreamRequest, UserInfo, VideoStreamInfo, VideoStreamKind,
@@ -2903,17 +2904,20 @@ impl ActorState {
             // comes back to the background server.
             Some(ServerEvent::Chat(ev)) => {
                 if viewed {
-                    let is_incoming_message = matches!(
-                        &ev.event,
-                        Some(chat_event::Event::MessageCreated(msg))
-                            if self
-                                .servers
-                                .viewed
-                                .as_ref()
-                                .is_some_and(|c| msg.author_id != c.session.self_user().id)
-                    );
-                    if is_incoming_message {
-                        self.play_sound(SoundEffect::MessageReceived);
+                    let self_id = self
+                        .servers
+                        .viewed
+                        .as_ref()
+                        .map(|c| c.session.self_user().id.as_str());
+                    if let Some(chat_event::Event::MessageCreated(msg)) = &ev.event
+                        && let Some(self_id) = self_id
+                        && msg.author_id != self_id
+                    {
+                        self.play_sound(if mention::mentions(&msg.content, self_id) {
+                            SoundEffect::Mention
+                        } else {
+                            SoundEffect::MessageReceived
+                        });
                     }
                     self.update_tx.emit(ClientUpdate::ChatEvent(ev)).await;
                 }

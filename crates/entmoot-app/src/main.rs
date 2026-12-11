@@ -16,6 +16,7 @@ mod channel_drag;
 mod chat;
 mod icon;
 mod logging;
+mod mentions;
 mod share_dialog;
 mod stats;
 mod theme;
@@ -56,12 +57,15 @@ use iced::futures::{SinkExt, Stream};
 use iced::keyboard::{self, Key, Location};
 use iced::widget::{Id, markdown, operation};
 use iced::{Size, Subscription, Task, Theme, clipboard, event, window};
+use mentions::MentionPick;
 use share_dialog::{ShareDialog, ShareDialogMsg};
 use stats::{Counter, RateMeter};
 use tokio::sync::mpsc;
 use video_stage::{VideoLayout, VideoStageState};
 
 const CHAT_TIMELINE_ID: Id = Id::new("chat-timeline");
+/// The message composer, focused again after completing an `@name` in it.
+const COMPOSER_INPUT_ID: Id = Id::new("chat-composer");
 /// Name field of the channel dialog, focused when the dialog opens.
 const CHANNEL_NAME_INPUT_ID: Id = Id::new("channel-name-input");
 
@@ -171,6 +175,12 @@ enum Message {
     /// clipboard's files or image are attached too.
     ChatDraftPasted(String),
     SendChat,
+    /// Completes the `@name` being typed in the composer to the member with this user ID.
+    PickMention(String),
+    /// A key that moves through or accepts the mention suggestions, when they show.
+    MentionKey(MentionKey),
+    /// Esc while connected: closes the image viewer, or else hides the mention suggestions.
+    EscapePressed,
     LoadOlderMessages,
     StartReply {
         channel_id: String,
@@ -372,6 +382,27 @@ enum ActiveStage {
     VoiceStage,
 }
 
+/// Keys for the members suggested while an `@name` is typed in the composer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MentionKey {
+    /// Up: selects the suggestion above, wrapping around.
+    Previous,
+    /// Down: selects the suggestion below, wrapping around.
+    Next,
+    /// Tab (or Enter, through `SendChat`): completes the `@name` to the selected member.
+    Accept,
+}
+
+/// The mention suggestions' state for the `@name` being typed in the composer; reset whenever
+/// the draft changes.
+#[derive(Debug, Clone, Copy, Default)]
+struct MentionPicker {
+    /// Index of the highlighted suggestion.
+    selected: usize,
+    /// Whether Esc hid the suggestions.
+    dismissed: bool,
+}
+
 /// A paste into the composer: the channel's draft before it and after it.
 struct ComposerPaste {
     channel_id: String,
@@ -437,12 +468,69 @@ struct ConnectedServerState {
     /// The latest paste into the composer, undone if the clipboard held files: file managers
     /// also put their paths or names there as text.
     composer_paste: Option<ComposerPaste>,
+    /// The mention suggestions for the `@name` being typed in the composer.
+    mention_picker: MentionPicker,
     /// While the core reconnects after the connection dropped: the attempt under way (`0`
     /// before the first).
     reconnect_attempt: Option<u32>,
 }
 
 impl ConnectedServerState {
+    /// The `@name` typed at the end of the selected channel's draft and the members it could
+    /// mean, unless there are none or Esc hid them.
+    fn mention_suggestions(&self) -> Option<(mentions::Query<'_>, Vec<&UserInfo>)> {
+        if self.mention_picker.dismissed {
+            return None;
+        }
+        let channel_id = self.selected_text_channel.as_deref()?;
+        let query = mentions::active_query(self.chat.draft(channel_id))?;
+        let found = mentions::suggestions(query.text, &self.users, &self.self_user.id);
+        (!found.is_empty()).then_some((query, found))
+    }
+
+    /// Completes the `@name` being typed to the highlighted suggestion. Returns false if no
+    /// suggestions show.
+    fn accept_mention(&mut self) -> bool {
+        let Some((_, found)) = self.mention_suggestions() else {
+            return false;
+        };
+        let user_id = found[self.mention_picker.selected.min(found.len() - 1)]
+            .id
+            .clone();
+        self.pick_mention(&user_id)
+    }
+
+    /// Completes the `@name` being typed to the member `user_id`, remembering whom it means.
+    /// Returns false if no `@name` is being typed or `user_id` is no member.
+    fn pick_mention(&mut self, user_id: &str) -> bool {
+        let Some(channel_id) = self.selected_text_channel.clone() else {
+            return false;
+        };
+        let Some(name) = self
+            .users
+            .iter()
+            .find(|u| u.id == user_id)
+            .map(|u| u.display_name.clone())
+        else {
+            return false;
+        };
+        let draft = self.chat.draft(&channel_id);
+        let Some(query) = mentions::active_query(draft) else {
+            return false;
+        };
+        let completed = mentions::complete(draft, query, &name);
+        self.chat.set_draft(&channel_id, completed);
+        self.chat.pick_mention(
+            &channel_id,
+            MentionPick {
+                name,
+                user_id: user_id.to_string(),
+            },
+        );
+        self.mention_picker = MentionPicker::default();
+        true
+    }
+
     /// Whether we may create, change and delete channels.
     fn can_manage_channels(&self) -> bool {
         matches!(
@@ -1363,6 +1451,7 @@ impl EntmootApp {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.selected_text_channel = Some(id.clone());
                     conn.active_stage = ActiveStage::TextChat;
+                    conn.mention_picker = MentionPicker::default();
                     if conn
                         .chat
                         .replying_to
@@ -1427,12 +1516,14 @@ impl EntmootApp {
                     && let Some(ch_id) = conn.selected_text_channel.clone()
                 {
                     conn.chat.set_draft(&ch_id, value);
+                    conn.mention_picker = MentionPicker::default();
                 }
             }
             Message::ChatDraftPasted(value) => {
                 if let Some(conn) = self.connected.as_mut()
                     && let Some(channel_id) = conn.selected_text_channel.clone()
                 {
+                    conn.mention_picker = MentionPicker::default();
                     conn.composer_paste = Some(ComposerPaste {
                         channel_id: channel_id.clone(),
                         before: conn.chat.draft(&channel_id).to_string(),
@@ -1443,6 +1534,14 @@ impl EntmootApp {
                 }
             }
             Message::SendChat => {
+                // Enter picks the highlighted mention suggestion while they show.
+                if self
+                    .connected
+                    .as_mut()
+                    .is_some_and(ConnectedServerState::accept_mention)
+                {
+                    return operation::focus(COMPOSER_INPUT_ID);
+                }
                 let pending = self.connected.as_mut().and_then(|conn| {
                     // The core drops requests while it reconnects; the draft waits.
                     if conn.reconnect_attempt.is_some() {
@@ -1458,7 +1557,10 @@ impl EntmootApp {
                     if content.is_empty() && attachments.is_empty() {
                         return None;
                     }
+                    let picks = conn.chat.take_mention_picks(&ch_id);
+                    let content = mentions::encode(&content, &conn.users, &picks);
                     conn.chat.set_draft(&ch_id, String::new());
+                    conn.mention_picker = MentionPicker::default();
                     conn.uploads.clear(&ch_id);
                     let reply_to_id = conn
                         .chat
@@ -1475,6 +1577,44 @@ impl EntmootApp {
                         reply_to_id,
                         attachments,
                     });
+                }
+            }
+            Message::PickMention(user_id) => {
+                if self
+                    .connected
+                    .as_mut()
+                    .is_some_and(|conn| conn.pick_mention(&user_id))
+                {
+                    return operation::focus(COMPOSER_INPUT_ID);
+                }
+            }
+            Message::MentionKey(key) => {
+                let Some(conn) = self.connected.as_mut() else {
+                    return Task::none();
+                };
+                let Some(count) = conn.mention_suggestions().map(|(_, found)| found.len()) else {
+                    return Task::none();
+                };
+                let selected = conn.mention_picker.selected.min(count - 1);
+                match key {
+                    MentionKey::Previous => {
+                        conn.mention_picker.selected = (selected + count - 1) % count;
+                    }
+                    MentionKey::Next => conn.mention_picker.selected = (selected + 1) % count,
+                    MentionKey::Accept => {
+                        if conn.accept_mention() {
+                            return operation::focus(COMPOSER_INPUT_ID);
+                        }
+                    }
+                }
+            }
+            Message::EscapePressed => {
+                if let Some(conn) = self.connected.as_mut() {
+                    if conn.image_viewer.take().is_some() {
+                        self.sync_images();
+                    } else {
+                        conn.mention_picker.dismissed = true;
+                    }
                 }
             }
             Message::PickFiles => {
@@ -1632,9 +1772,11 @@ impl EntmootApp {
                 content,
             } => {
                 if let Some(conn) = self.connected.as_mut() {
+                    let (draft, mention_picks) = mentions::to_editable(&content, &conn.users);
                     conn.chat.editing = Some(EditTarget {
                         message_id,
-                        draft: content,
+                        draft,
+                        mention_picks,
                     });
                 }
             }
@@ -1648,13 +1790,14 @@ impl EntmootApp {
             Message::SubmitEdit => {
                 let pending = self.connected.as_mut().and_then(|conn| {
                     let edit = conn.chat.editing.as_ref()?;
-                    let trimmed = edit.draft.trim().to_string();
+                    let trimmed = edit.draft.trim();
                     if trimmed.is_empty() {
                         return None;
                     }
+                    let content = mentions::encode(trimmed, &conn.users, &edit.mention_picks);
                     let message_id = edit.message_id.clone();
                     conn.chat.editing = None;
-                    Some((message_id, trimmed))
+                    Some((message_id, content))
                 });
                 if let Some((message_id, content)) = pending {
                     self.send_cmd(ClientCommand::EditMessage {
@@ -1700,6 +1843,8 @@ impl EntmootApp {
                     return operation::snap_to_end(CHAT_TIMELINE_ID);
                 }
             }
+            // Mentions are drawn as pills, not links, except in headings.
+            Message::MarkdownLinkClicked(uri) if uri.starts_with(mentions::LINK_SCHEME) => {}
             Message::MarkdownLinkClicked(uri) => {
                 self.status_toast = Some(format!("Copied link: {uri}"));
                 return clipboard::write(uri);
@@ -2173,6 +2318,15 @@ impl EntmootApp {
     /// the timeline to the bottom and parsing Markdown off the UI thread.
     fn apply_chat_outcome(&mut self, outcome: ChatApplyOutcome) -> Task<Message> {
         self.sync_images();
+        // Someone mentioned us while no window of ours has focus: flash the taskbar entry.
+        let attention = if outcome.mentioned && self.focused_windows.is_empty() {
+            window::request_user_attention(
+                self.main_window,
+                Some(window::UserAttention::Informational),
+            )
+        } else {
+            Task::none()
+        };
         if let Some((channel_id, last_read_message_id)) = outcome.mark_read {
             self.send_cmd(ClientCommand::MarkRead {
                 channel_id,
@@ -2189,7 +2343,7 @@ impl EntmootApp {
                 .markdown_jobs
                 .into_iter()
                 .map(parse_markdown)
-                .chain([snap]),
+                .chain([snap, attention]),
         )
     }
 
@@ -2321,6 +2475,7 @@ impl EntmootApp {
                     conn.self_user = self_user;
                     conn.channels = channels;
                     conn.users = users;
+                    let renamed = conn.chat.set_members(&conn.users);
                     conn.voice_channel_participants = voice_channels
                         .into_iter()
                         .map(|c| (c.channel_id, c.participants))
@@ -2341,7 +2496,7 @@ impl EntmootApp {
                     }
                     self.sync_images();
                     // Keeps the error that brought us back, if any.
-                    return Task::none();
+                    return Task::batch(renamed.into_iter().map(parse_markdown));
                 }
                 self.error_banner = None;
                 match previous {
@@ -2361,6 +2516,7 @@ impl EntmootApp {
                     .find(|c| c.kind == ChannelKind::ChannelText as i32)
                     .map(|c| c.id.clone());
                 let mut chat = ChatStore::from_read_states(read_states);
+                chat.set_members(&users);
                 let initial_load = first_text
                     .as_ref()
                     .filter(|id| chat.begin_initial_load(id))
@@ -2405,6 +2561,7 @@ impl EntmootApp {
                     image_viewer: None,
                     files_hovering: false,
                     composer_paste: None,
+                    mention_picker: MentionPicker::default(),
                     reconnect_attempt: None,
                 });
 
@@ -2520,10 +2677,12 @@ impl EntmootApp {
                 }
             }
             ClientUpdate::UsersUpdated(users) => {
-                if let Some(conn) = self.connected.as_mut() {
+                let renamed = self.connected.as_mut().map(|conn| {
                     conn.users = users;
-                }
+                    conn.chat.set_members(&conn.users)
+                });
                 self.sync_images();
+                return Task::batch(renamed.into_iter().flatten().map(parse_markdown));
             }
             ClientUpdate::MemberLeft { user_id } => {
                 if let Some(conn) = self.connected.as_mut() {
@@ -2532,7 +2691,7 @@ impl EntmootApp {
                 self.sync_images();
             }
             ClientUpdate::UserUpdated(user) => {
-                if let Some(conn) = self.connected.as_mut() {
+                let renamed = self.connected.as_mut().map(|conn| {
                     if user.id == conn.self_user.id {
                         // Another device of ours may have renamed us; we stay online here.
                         conn.self_user = UserInfo {
@@ -2540,12 +2699,15 @@ impl EntmootApp {
                             ..user.clone()
                         };
                     }
+                    let renamed = conn.chat.set_members(std::slice::from_ref(&user));
                     match conn.users.iter_mut().find(|u| u.id == user.id) {
                         Some(existing) => *existing = user,
                         None => conn.users.push(user),
                     }
-                }
+                    renamed
+                });
                 self.sync_images();
+                return Task::batch(renamed.into_iter().flatten().map(parse_markdown));
             }
             ClientUpdate::VoiceJoined {
                 channel_id,
@@ -3042,8 +3204,9 @@ fn profile_store() -> ClientProfileStore {
 }
 
 /// Window and keyboard events while connected: dragging files over a window and dropping
-/// them, Ctrl+V (Cmd+V on macOS) outside text fields, Esc closing the image
-/// viewer, and windows gaining and losing focus (animations pause without it).
+/// them, Ctrl+V (Cmd+V on macOS) outside text fields, Esc (closing the image viewer or the
+/// mention suggestions), Up, Down and Tab (for the mention suggestions), and windows gaining
+/// and losing focus (animations pause without it).
 fn connected_window_event(
     event: iced::Event,
     status: event::Status,
@@ -3078,7 +3241,18 @@ fn connected_window_event(
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(keyboard::key::Named::Escape),
             ..
-        }) => Some(Message::CloseImageViewer),
+        }) => Some(Message::EscapePressed),
+        // Text fields ignore these keys, so they come through while typing in the composer.
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(named),
+            modifiers,
+            ..
+        }) if status == event::Status::Ignored && modifiers.is_empty() => match named {
+            keyboard::key::Named::ArrowUp => Some(Message::MentionKey(MentionKey::Previous)),
+            keyboard::key::Named::ArrowDown => Some(Message::MentionKey(MentionKey::Next)),
+            keyboard::key::Named::Tab => Some(Message::MentionKey(MentionKey::Accept)),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -3861,6 +4035,93 @@ mod tests {
 
     fn blob(n: u8) -> BlobHash {
         BlobHash::from_bytes([n; 32])
+    }
+
+    #[test]
+    fn mentions_are_completed_in_the_composer_and_sent_as_tokens() {
+        let mut app = connected_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let general = ChannelInfo {
+            id: "general".into(),
+            name: "general".into(),
+            kind: ChannelKind::ChannelText as i32,
+            ..ChannelInfo::default()
+        };
+        let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![general])));
+        let user = |id: &str, name: &str| UserInfo {
+            id: id.into(),
+            display_name: name.into(),
+            online: true,
+            ..UserInfo::default()
+        };
+        let _ = app.update(core_update(ClientUpdate::UsersUpdated(vec![
+            user("a1", "Alex"),
+            user("a2", "Alex"),
+            user("b", "Bea"),
+        ])));
+        sent_commands(&mut rx);
+        let suggested = |app: &EntmootApp| {
+            app.connected
+                .as_ref()
+                .unwrap()
+                .mention_suggestions()
+                .map(|(_, found)| found.iter().map(|u| u.id.clone()).collect::<Vec<_>>())
+        };
+        let draft = |app: &EntmootApp| {
+            app.connected
+                .as_ref()
+                .unwrap()
+                .chat
+                .draft("general")
+                .to_string()
+        };
+
+        let _ = app.update(Message::ChatDraftChanged("hi @al".into()));
+        assert_eq!(suggested(&app), Some(vec!["a1".into(), "a2".into()]));
+        let _ = app.view(app.main_window);
+
+        // Down, then Enter picks the second Alex instead of sending.
+        let _ = app.update(Message::MentionKey(MentionKey::Next));
+        let _ = app.update(Message::SendChat);
+        assert_eq!(draft(&app), "hi @Alex ");
+        assert!(sent_commands(&mut rx).is_empty());
+        assert_eq!(suggested(&app), None);
+
+        // Esc hides the suggestions until the draft changes; Tab picks too.
+        let _ = app.update(Message::ChatDraftChanged("hi @Alex and @b".into()));
+        let _ = app.update(Message::EscapePressed);
+        assert_eq!(suggested(&app), None);
+        let _ = app.update(Message::ChatDraftChanged("hi @Alex and @be".into()));
+        let _ = app.update(Message::MentionKey(MentionKey::Accept));
+        assert_eq!(draft(&app), "hi @Alex and @Bea ");
+
+        let _ = app.update(Message::SendChat);
+        let sent = sent_commands(&mut rx);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ClientCommand::SendMessage { content, .. }] if content == "hi <@a2> and <@b>"
+            ),
+            "{sent:?}"
+        );
+
+        // Editing shows names and keeps whom they mention.
+        let _ = app.update(Message::StartEdit {
+            message_id: "m1".into(),
+            content: "hi <@a2> and <@b>".into(),
+        });
+        let editing = app.connected.as_ref().unwrap().chat.editing.clone();
+        assert_eq!(editing.unwrap().draft, "hi @Alex and @Bea");
+        let _ = app.update(Message::SubmitEdit);
+        let sent = sent_commands(&mut rx);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ClientCommand::EditMessage { content, .. }] if content == "hi <@a2> and <@b>"
+            ),
+            "{sent:?}"
+        );
     }
 
     #[test]

@@ -1,25 +1,86 @@
 //! Text chat stage: message timeline, composer and members drawer.
 
+use std::sync::Arc;
+
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::wire::{AttachmentInfo, Role, UserInfo};
+use iced::advanced::text::Highlight;
+use iced::widget::text::Span;
 use iced::widget::{
-    Column, Row, Space, button, column, container, image, markdown, mouse_area, row, scrollable,
-    stack, text, text_input,
+    Column, Row, Space, button, column, container, image, markdown, mouse_area, rich_text, row,
+    scrollable, stack, text, text_input,
 };
-use iced::{Alignment, ContentFit, Element, Length, Theme, mouse};
+use iced::{Alignment, Border, ContentFit, Element, Length, Padding, Theme, mouse};
 
 use super::avatar;
 use crate::attachments::{
     ImageSlot, PendingUpload, SaveState, UploadState, fit_within, format_size, inline_image,
     percent,
 };
-use crate::chat::{QUICK_REACTIONS, format_timestamp_ms, message_snippet};
-use crate::{CHAT_TIMELINE_ID, ConnectedServerState, EntmootApp, Message, theme};
+use crate::chat::{QUICK_REACTIONS, format_timestamp_ms};
+use crate::{
+    CHAT_TIMELINE_ID, COMPOSER_INPUT_ID, ConnectedServerState, EntmootApp, Message, mentions, theme,
+};
 
 /// Inline images are scaled down to fit this box.
 const INLINE_IMAGE_MAX: (f32, f32) = (400.0, 300.0);
 /// Widest a file card gets.
 const FILE_CARD_MAX_WIDTH: f32 = 420.0;
+/// Size of the avatars in the mention suggestions.
+const SUGGESTION_AVATAR: f32 = 22.0;
+
+/// Draws message Markdown, with mentions as pills rather than links.
+struct ChatMarkdown;
+
+impl<'a> markdown::Viewer<'a, Message> for ChatMarkdown {
+    fn on_link_click(url: markdown::Uri) -> Message {
+        Message::MarkdownLinkClicked(url)
+    }
+
+    fn paragraph(
+        &self,
+        settings: markdown::Settings,
+        text: &markdown::Text,
+    ) -> Element<'a, Message> {
+        rich_text(mention_pills(text.spans(settings.style)))
+            .size(settings.text_size)
+            .on_link_click(Self::on_link_click)
+            .into()
+    }
+}
+
+/// `spans` with the mention links turned into pills, which do nothing when clicked.
+fn mention_pills(
+    spans: Arc<[Span<'static, markdown::Uri>]>,
+) -> Arc<[Span<'static, markdown::Uri>]> {
+    let is_mention = |span: &Span<'_, markdown::Uri>| {
+        span.link
+            .as_deref()
+            .is_some_and(|link| link.starts_with(mentions::LINK_SCHEME))
+    };
+    if !spans.iter().any(is_mention) {
+        return spans;
+    }
+    spans
+        .iter()
+        .map(|span| {
+            let mut span = span.clone();
+            if is_mention(&span) {
+                span.link = None;
+                span.color = Some(theme::MENTION_TEXT);
+                span.highlight = Some(Highlight {
+                    background: theme::MENTION_PILL.into(),
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Border::default()
+                    },
+                });
+                span.padding = Padding::from([0, 3]);
+            }
+            span
+        })
+        .collect()
+}
 
 impl EntmootApp {
     /// The selected text channel: its header bar, then `banners`, then the timeline, composer
@@ -171,6 +232,36 @@ impl EntmootApp {
             );
         }
 
+        let suggestions = conn.mention_suggestions();
+        if let Some((_, found)) = &suggestions {
+            let selected = conn.mention_picker.selected.min(found.len() - 1);
+            let mut list = Column::new().spacing(2);
+            for (index, user) in found.iter().enumerate() {
+                let face = avatar::with_presence_dot(
+                    avatar::member_avatar(conn, &user.id, &user.display_name, SUGGESTION_AVATAR),
+                    SUGGESTION_AVATAR,
+                    user.online,
+                );
+                list = list.push(
+                    button(
+                        row![face, text(&user.display_name).size(13)]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                    )
+                    .padding([4, 8])
+                    .width(Length::Fill)
+                    .style(theme::channel_button(index == selected))
+                    .on_press(Message::PickMention(user.id.clone())),
+                );
+            }
+            composer_col = composer_col.push(
+                container(list)
+                    .padding(6)
+                    .width(Length::Fill)
+                    .style(theme::card_style),
+            );
+        }
+
         let uploads = conn.uploads.for_channel(ch_id);
         if !uploads.is_empty() {
             let mut chips = Row::new().spacing(6);
@@ -207,6 +298,7 @@ impl EntmootApp {
                 row![
                     attach_btn,
                     text_input(&format!("Message #{ch_name} (Markdown supported)…"), draft)
+                        .id(COMPOSER_INPUT_ID)
                         .on_input(Message::ChatDraftChanged)
                         .on_paste(Message::ChatDraftPasted)
                         .on_submit(Message::SendChat)
@@ -218,10 +310,12 @@ impl EntmootApp {
                 .align_y(Alignment::Center),
             )
             .push(
-                text(
-                    "Enter to send  •  **bold**  *italic*  `code`  > quote  •  \
-                     Drop or paste files to attach",
-                )
+                text(if suggestions.is_some() {
+                    "↑ ↓ to choose  •  Tab or Enter to mention  •  Esc to close"
+                } else {
+                    "Enter to send  •  @ to mention  •  **bold**  *italic*  `code`  > quote  •  \
+                     Drop or paste files to attach"
+                })
                 .size(11)
                 .color(theme::TEXT_MUTED),
             );
@@ -287,7 +381,11 @@ impl EntmootApp {
         if let Some(parent_id) = &msg.reply_to_id {
             let reply_label = match conn.chat.find_message(channel_id, parent_id) {
                 Some(parent) => {
-                    format!("↳ {}: {}", parent.author_name, message_snippet(parent, 80))
+                    format!(
+                        "↳ {}: {}",
+                        parent.author_name,
+                        conn.chat.snippet(parent, 80)
+                    )
                 }
                 None => "↳ Replying to an earlier or deleted message".to_string(),
             };
@@ -321,7 +419,7 @@ impl EntmootApp {
                         channel_id: channel_id.to_string(),
                         message_id: msg.id.clone(),
                         author_name: msg.author_name.clone(),
-                        snippet: message_snippet(msg, 80),
+                        snippet: conn.chat.snippet(msg, 80),
                     }),
             )
             .push(
@@ -377,9 +475,11 @@ impl EntmootApp {
             );
         } else if !msg.content.trim().is_empty() {
             card = card.push(match &rendered.markdown {
-                Some(items) => markdown::view(items, md_settings).map(Message::MarkdownLinkClicked),
+                Some(items) => markdown::view_with(items, md_settings, &ChatMarkdown),
                 // Shown for the moment its code blocks are highlighted off the UI thread.
-                None => text(&msg.content).size(14).into(),
+                None => text(conn.chat.display_text(&msg.content).into_owned())
+                    .size(14)
+                    .into(),
             });
         }
 
@@ -445,10 +545,15 @@ impl EntmootApp {
         }
 
         let face = avatar::member_avatar(conn, &msg.author_id, &msg.author_name, 36.0);
+        let card_style: fn(&Theme) -> container::Style = if rendered.mentions(&conn.self_user.id) {
+            theme::mentioned_message_card_style
+        } else {
+            theme::message_card_style
+        };
         container(row![face, card].spacing(12))
             .padding([10, 14])
             .width(Length::Fill)
-            .style(theme::message_card_style)
+            .style(card_style)
             .into()
     }
 
