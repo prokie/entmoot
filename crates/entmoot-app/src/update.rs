@@ -108,6 +108,29 @@ impl EntmootApp {
                 }
             }
             Message::RemoveAvatar => self.send_cmd(ClientCommand::SetAvatar { path: None }),
+            Message::PickServerAvatar => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.server_menu_open = false;
+                }
+                return Task::perform(
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Choose server avatar")
+                        .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"])
+                        .pick_file(),
+                    |file| Message::ServerAvatarPicked(file.map(|f| f.path().to_path_buf())),
+                );
+            }
+            Message::ServerAvatarPicked(path) => {
+                if let Some(path) = path {
+                    self.send_cmd(ClientCommand::SetServerAvatar { path: Some(path) });
+                }
+            }
+            Message::RemoveServerAvatar => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.server_menu_open = false;
+                }
+                self.send_cmd(ClientCommand::SetServerAvatar { path: None });
+            }
             Message::InviteUriChanged(v) => {
                 self.invite_uri_input = v;
             }

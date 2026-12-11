@@ -4,6 +4,7 @@ pub mod invite;
 pub mod media;
 pub mod mention;
 
+#[allow(clippy::large_enum_variant)]
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/entmoot.v1.rs"));
 }

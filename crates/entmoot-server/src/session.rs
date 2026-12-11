@@ -14,7 +14,7 @@ use entmoot_net::framing::write_proto;
 use entmoot_proto::invite::CertFingerprint;
 use entmoot_proto::wire::{ChatEvent, ServerEnvelope, UserInfo, VoiceRoomEvent};
 use entmoot_sfu::{DatagramSendError, DatagramSink, EgressBudget, SfuRegistry, ViewerVideoMessage};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use self::auth::{Authenticated, authenticate};
@@ -51,6 +51,8 @@ pub struct ServerState {
     pub egress: Arc<EgressBudget>,
     /// Broadcast hub pushing real-time [`ChatEvent`]s to all connected clients.
     pub chat_tx: broadcast::Sender<ChatEvent>,
+    /// Current server avatar blob hash, pushed to connected clients whenever it changes.
+    pub server_avatar_tx: watch::Sender<Option<String>>,
     /// Monotonic counter assigning a unique connection ID to each accepted QUIC session.
     pub next_connection_id: AtomicU64,
     /// Maximum duration allowed for an unauthenticated connection to finish the auth handshake.
@@ -121,6 +123,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
             voice_channels,
             presence,
             channels_rx,
+            server_avatar_rx,
         },
     ) = match handshake {
         Ok(Some(res)) => res,
@@ -175,6 +178,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
             voice_channels,
             presence,
             channels_rx,
+            server_avatar_rx,
         }
         .run(),
     );

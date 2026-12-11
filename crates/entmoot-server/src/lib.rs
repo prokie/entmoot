@@ -120,6 +120,7 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
     }
 
     let (chat_tx, _) = broadcast::channel(512);
+    let (server_avatar_tx, _) = watch::channel(db.server_avatar().await?.avatar_hash);
     let auth_timeout = Duration::from_millis(config.auth_timeout_ms.max(100));
     let egress = Arc::new(EgressBudget::new(config.max_egress_mbps));
     let sfu = SfuRegistry::with_egress_budget(Arc::clone(&egress));
@@ -134,6 +135,7 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         sfu,
         egress,
         chat_tx,
+        server_avatar_tx,
         next_connection_id: AtomicU64::new(1),
         auth_timeout,
         public_host: config.public_host,

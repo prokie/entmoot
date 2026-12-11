@@ -28,6 +28,8 @@ pub(super) struct Authenticated {
     pub(super) presence: PresenceFeed,
     /// Channel list changes after the channels sent in `AuthSuccess`.
     pub(super) channels_rx: watch::Receiver<Vec<ChannelInfo>>,
+    /// Server avatar changes after the hash sent in `AuthSuccess`.
+    pub(super) server_avatar_rx: watch::Receiver<Option<String>>,
 }
 
 /// Runs the handshake on the control stream. Returns `None` if the client was refused, after
@@ -229,6 +231,9 @@ pub(super) async fn authenticate(
         .map(|c| c.channel_id.clone())
         .collect();
 
+    let mut server_avatar_rx = state.server_avatar_tx.subscribe();
+    let server_avatar_hash = server_avatar_rx.borrow_and_update().clone();
+
     write_proto(
         send,
         &ServerAuthResponse {
@@ -239,6 +244,7 @@ pub(super) async fn authenticate(
                 users,
                 read_states,
                 voice_channels,
+                server_avatar_hash,
             })),
         },
     )
@@ -256,6 +262,7 @@ pub(super) async fn authenticate(
             members,
         },
         channels_rx,
+        server_avatar_rx,
     }))
 }
 

@@ -7,6 +7,7 @@ use entmoot_client_core::{
     ClientCommand, ClientUpdate, Departure, UpdateStatus, VideoTelemetrySnapshot,
     VoiceTelemetrySnapshot,
 };
+use entmoot_proto::blob::BlobHash;
 use entmoot_proto::wire::{ChannelKind, UserInfo, VideoStreamKind, VoiceChannelParticipants};
 use iced::Task;
 use iced::widget::operation;
@@ -75,6 +76,7 @@ impl EntmootApp {
             }
             ClientUpdate::Connected {
                 server_name,
+                server_avatar_hash,
                 host,
                 port,
                 server_fingerprint,
@@ -89,6 +91,9 @@ impl EntmootApp {
                 self.show_join_panel = false;
                 self.settings_page = None;
                 self.saved_servers = saved_servers;
+                if server_avatar_hash.is_none() {
+                    self.server_avatars.remove(&(host.clone(), port));
+                }
                 let same_server = |c: &ConnectedServerState| c.host == host && c.port == port;
                 // Back to the server of our call as we left it, or to the viewed server after
                 // reconnecting to it.
@@ -106,6 +111,7 @@ impl EntmootApp {
                 if let Some(mut conn) = kept {
                     conn.reconnect_attempt = None;
                     conn.server_name = server_name;
+                    conn.server_avatar_hash = server_avatar_hash;
                     conn.fingerprint = server_fingerprint;
                     conn.self_user = self_user;
                     conn.channels = channels;
@@ -159,6 +165,7 @@ impl EntmootApp {
 
                 self.connected = Some(ConnectedServerState {
                     server_name,
+                    server_avatar_hash,
                     host,
                     port,
                     fingerprint: server_fingerprint,
@@ -764,6 +771,17 @@ impl EntmootApp {
             ClientUpdate::ImageLoaded { hash, result } => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.images.loaded(hash, result, Instant::now());
+                    if conn
+                        .server_avatar_hash
+                        .as_deref()
+                        .and_then(|h| BlobHash::parse(h).ok())
+                        == Some(hash)
+                        && let Some(crate::attachments::ImageSlot::Ready(img)) =
+                            conn.images.get(&hash)
+                    {
+                        self.server_avatars
+                            .insert((conn.host.clone(), conn.port), img.first().clone());
+                    }
                 }
             }
             ClientUpdate::SaveProgress {
@@ -802,6 +820,53 @@ impl EntmootApp {
                         frame.rgba,
                     ))
                 });
+            }
+            ClientUpdate::ServerAvatarUpdated {
+                host,
+                port,
+                avatar_hash,
+                saved_servers,
+            } => {
+                self.saved_servers = saved_servers;
+                if avatar_hash.is_none() {
+                    self.server_avatars.remove(&(host.clone(), port));
+                }
+                if let Some(conn) = self.background.as_mut()
+                    && conn.host == host
+                    && conn.port == port
+                {
+                    conn.server_avatar_hash = avatar_hash.clone();
+                }
+                if let Some(conn) = self.connected.as_mut()
+                    && conn.host == host
+                    && conn.port == port
+                {
+                    conn.server_avatar_hash = avatar_hash;
+                    self.sync_images();
+                    if let Some(conn) = self.connected.as_ref()
+                        && let Some(hash) = conn
+                            .server_avatar_hash
+                            .as_deref()
+                            .and_then(|h| BlobHash::parse(h).ok())
+                        && let Some(crate::attachments::ImageSlot::Ready(img)) =
+                            conn.images.get(&hash)
+                    {
+                        self.server_avatars
+                            .insert((host, port), img.first().clone());
+                    }
+                }
+            }
+            ClientUpdate::ServerAvatarCached { host, port, image } => {
+                if let Some(frame) = image.frames.into_iter().next() {
+                    self.server_avatars.insert(
+                        (host, port),
+                        iced::widget::image::Handle::from_rgba(
+                            image.width,
+                            image.height,
+                            frame.rgba,
+                        ),
+                    );
+                }
             }
             ClientUpdate::Error(err) => {
                 self.connecting_target = None;

@@ -329,6 +329,35 @@ impl Database {
         Ok(())
     }
 
+    /// The server's avatar, and the image it was made from.
+    pub async fn server_avatar(&self) -> Result<AvatarRow, sqlx::Error> {
+        let row = sqlx::query(
+            "SELECT avatar_blob_hash, avatar_source_hash FROM server_metadata WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map_or_else(AvatarRow::default, |r| AvatarRow {
+            avatar_hash: r.get("avatar_blob_hash"),
+            source_hash: r.get("avatar_source_hash"),
+        }))
+    }
+
+    /// Sets the server's avatar; both hashes `None` removes it.
+    pub async fn set_server_avatar(&self, avatar: &AvatarRow) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO server_metadata (id, avatar_blob_hash, avatar_source_hash) \
+             VALUES (1, ?1, ?2) \
+             ON CONFLICT(id) DO UPDATE SET \
+                 avatar_blob_hash = excluded.avatar_blob_hash, \
+                 avatar_source_hash = excluded.avatar_source_hash",
+        )
+        .bind(&avatar.avatar_hash)
+        .bind(&avatar.source_hash)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Lists the server's members, leaving out people who left.
     pub async fn list_users(&self) -> anyhow::Result<Vec<UserRow>> {
         let rows = sqlx::query(
@@ -1109,13 +1138,14 @@ impl Database {
         }))
     }
 
-    /// Hashes of every blob that a message attaches (files and their thumbnails) or that is a
-    /// user's avatar.
+    /// Hashes of every blob that a message attaches (files and their thumbnails), a user's
+    /// avatar, or the server's avatar.
     pub async fn referenced_blob_hashes(&self) -> Result<HashSet<String>, sqlx::Error> {
         let rows = sqlx::query(
             "SELECT blob_hash AS hash FROM attachments \
              UNION SELECT thumb_hash FROM attachments WHERE thumb_hash IS NOT NULL \
-             UNION SELECT avatar_blob_hash FROM users WHERE avatar_blob_hash IS NOT NULL",
+             UNION SELECT avatar_blob_hash FROM users WHERE avatar_blob_hash IS NOT NULL \
+             UNION SELECT avatar_blob_hash FROM server_metadata WHERE avatar_blob_hash IS NOT NULL",
         )
         .fetch_all(&self.pool)
         .await?;

@@ -110,6 +110,7 @@ pub(crate) struct ComposerPaste {
 /// Per-server UI state for an active (viewed or background voice) connection.
 pub(crate) struct ConnectedServerState {
     pub(crate) server_name: String,
+    pub(crate) server_avatar_hash: Option<String>,
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) fingerprint: CertFingerprint,
@@ -442,6 +443,13 @@ impl ConnectedServerState {
                 .iter()
                 .filter_map(|u| BlobHash::parse(u.avatar_hash.as_deref()?).ok()),
         );
+        if let Some(hash) = self
+            .server_avatar_hash
+            .as_deref()
+            .and_then(|h| BlobHash::parse(h).ok())
+        {
+            others.push(hash);
+        }
         (inline, others)
     }
 
@@ -605,6 +613,9 @@ pub(crate) struct EntmootApp {
     pub(crate) display_name_input: String,
     /// Our avatar, as set on every server.
     pub(crate) own_avatar: Option<iced::widget::image::Handle>,
+    /// Cached server avatar handles keyed by `(host, port)`, kept across server switches and
+    /// loaded from disk at startup so the server rail shows icons before reconnecting.
+    pub(crate) server_avatars: HashMap<(String, u16), iced::widget::image::Handle>,
     pub(crate) invite_uri_input: String,
     pub(crate) public_key_short: String,
     pub(crate) saved_servers: Vec<SavedServer>,
@@ -701,6 +712,7 @@ impl EntmootApp {
                 cmd_tx: None,
                 display_name_input: String::new(),
                 own_avatar: None,
+                server_avatars: HashMap::new(),
                 invite_uri_input: String::new(),
                 public_key_short: String::from("loading…"),
                 saved_servers: Vec::new(),

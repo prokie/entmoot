@@ -28,6 +28,7 @@ pub(crate) fn connected_app() -> EntmootApp {
     let (mut app, _) = EntmootApp::boot();
     let _ = app.update(core_update(ClientUpdate::Connected {
         server_name: "Test".into(),
+        server_avatar_hash: None,
         host: "127.0.0.1".into(),
         port: 4433,
         server_fingerprint: CertFingerprint::from_bytes([0; 32]),
@@ -350,6 +351,7 @@ fn connected_to(host: &str) -> Message {
     };
     core_update(ClientUpdate::Connected {
         server_name: format!("Server {host}"),
+        server_avatar_hash: None,
         host: host.into(),
         port: 4433,
         server_fingerprint: CertFingerprint::from_bytes([0; 32]),
@@ -367,6 +369,7 @@ fn connected_to(host: &str) -> Message {
                 host: host.into(),
                 port: 4433,
                 fingerprint: None,
+                avatar_hash: None,
             })
             .to_vec(),
     })
@@ -1691,6 +1694,69 @@ fn member_avatars_load_and_stay_until_removed() {
     ));
     let _ = app.update(core_update(ClientUpdate::AvatarChanged(None)));
     assert!(app.own_avatar.is_none());
+}
+
+#[test]
+fn server_avatar_loads_caches_and_clears_on_removal() {
+    let mut app = connected_app();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+
+    let hash = BlobHash::from_bytes([42u8; 32]);
+    let key = ("127.0.0.1".to_string(), 4433u16);
+
+    // Server avatar update asks core to load the image blob.
+    let _ = app.update(core_update(ClientUpdate::ServerAvatarUpdated {
+        host: key.0.clone(),
+        port: key.1,
+        avatar_hash: Some(hash.to_string()),
+        saved_servers: vec![SavedServer {
+            name: "Test".into(),
+            host: key.0.clone(),
+            port: key.1,
+            fingerprint: None,
+            avatar_hash: Some(hash.to_string()),
+        }],
+    }));
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::LoadImage { hash: h }] if *h == hash
+    ));
+
+    // Once decoded, it is cached for the server rail and server menu.
+    let _ = app.update(core_update(ClientUpdate::ImageLoaded {
+        hash,
+        result: Ok(entmoot_client_core::DecodedImage {
+            width: 1,
+            height: 1,
+            frames: vec![entmoot_client_core::ImageFrame {
+                rgba: vec![255u8; 4].into(),
+                delay: std::time::Duration::ZERO,
+            }],
+        }),
+    }));
+    assert!(app.server_avatars.contains_key(&key));
+    let _ = app.view(app.main_window);
+
+    // Removing the server avatar sends SetServerAvatar(None) and clears the cached handle.
+    let _ = app.update(Message::RemoveServerAvatar);
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::SetServerAvatar { path: None }]
+    ));
+    let _ = app.update(core_update(ClientUpdate::ServerAvatarUpdated {
+        host: key.0.clone(),
+        port: key.1,
+        avatar_hash: None,
+        saved_servers: vec![SavedServer {
+            name: "Test".into(),
+            host: key.0.clone(),
+            port: key.1,
+            fingerprint: None,
+            avatar_hash: None,
+        }],
+    }));
+    assert!(!app.server_avatars.contains_key(&key));
 }
 
 #[test]

@@ -100,6 +100,9 @@ message AuthSuccess {
   repeated ReadStateInfo read_states = 5;
   // Who is in each occupied voice channel; later changes arrive as `voice_channel_participants`.
   repeated VoiceChannelParticipants voice_channels = 6;
+  // BLAKE3 hash of the server's avatar blob: a square WebP image at most 256 pixels wide.
+  // Absent when the server has none.
+  optional string server_avatar_hash = 7;
 }
 
 message AuthError {
@@ -287,6 +290,25 @@ message SetAvatarRequest {
 
 message SetAvatarResponse {
   // The avatar's blob (as `UserInfo.avatar_hash`); absent once removed.
+  optional string avatar_hash = 1;
+}
+
+// Sets the server's avatar from an uploaded PNG, JPEG, GIF or WebP image (Admin/Owner only).
+// The server crops it to a square, stores it as a WebP at most 256 pixels wide, and pushes
+// `server_avatar_updated` to every connected client. Answered with NOT_FOUND if the image was
+// not uploaded, unless it is the image the current avatar was made from, which needs no upload.
+message SetServerAvatarRequest {
+  // BLAKE3 hash of the uploaded image; absent removes the server's avatar.
+  optional string image_hash = 1;
+}
+
+message SetServerAvatarResponse {
+  // The server avatar's blob (as `AuthSuccess.server_avatar_hash`); absent once removed.
+  optional string avatar_hash = 1;
+}
+
+// The server's avatar was set or removed, pushed to every connected client.
+message ServerAvatarUpdated {
   optional string avatar_hash = 1;
 }
 
@@ -682,6 +704,7 @@ message ClientEnvelope {
     RevokeInviteRequest revoke_invite = 30;
     ListBansRequest list_bans = 31;
     UnbanRequest unban = 32;
+    SetServerAvatarRequest set_server_avatar = 33;
   }
 }
 
@@ -729,5 +752,7 @@ message ServerEnvelope {
     RevokeInviteResponse revoke_invite = 36;
     ListBansResponse list_bans = 37;
     UnbanResponse unban = 38;
+    SetServerAvatarResponse set_server_avatar = 39;
+    ServerAvatarUpdated server_avatar_updated = 40;
   }
 }

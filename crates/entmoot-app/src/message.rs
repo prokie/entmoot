@@ -227,6 +227,12 @@ pub(crate) enum Message {
     AvatarPicked(Option<PathBuf>),
     /// Removes our avatar.
     RemoveAvatar,
+    /// Opens the file picker to choose the viewed server's avatar (Admin/Owner only).
+    PickServerAvatar,
+    /// An image was chosen as the server's avatar (`None` if the dialog was cancelled).
+    ServerAvatarPicked(Option<PathBuf>),
+    /// Removes the viewed server's avatar (Admin/Owner only).
+    RemoveServerAvatar,
     /// Opens the file picker to attach files to the next message.
     PickFiles,
     /// Files chosen in the file picker or dropped on the window, to attach.

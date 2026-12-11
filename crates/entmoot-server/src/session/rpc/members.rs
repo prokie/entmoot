@@ -3,7 +3,7 @@
 use entmoot_proto::wire::server_envelope::Payload as Reply;
 use entmoot_proto::wire::{
     CreateInviteRequest, CreateInviteResponse, LeaveServerResponse, ListUsersResponse, Role,
-    SetAvatarRequest, SetAvatarResponse,
+    SetAvatarRequest, SetAvatarResponse, SetServerAvatarRequest, SetServerAvatarResponse,
 };
 use tracing::{debug, info, warn};
 
@@ -34,6 +34,41 @@ impl RpcCtx<'_> {
                         .await;
                 }
                 Reply::SetAvatar(SetAvatarResponse {
+                    avatar_hash: change.avatar_hash,
+                })
+            }
+            Err(e) => avatar_err_payload(&user.id, e),
+        }
+    }
+
+    pub(super) async fn set_server_avatar(&self, req: SetServerAvatarRequest) -> Reply {
+        let (state, user) = (self.state, self.user);
+        let role = match self.current_role().await {
+            Ok(role) => role,
+            Err(reply) => return *reply,
+        };
+        if !is_admin_or_owner(role) {
+            warn!(
+                user_id = %user.id,
+                ?role,
+                "refused non-admin attempt to change server avatar"
+            );
+            return error_payload(
+                "FORBIDDEN",
+                "only admins and owners can change the server avatar",
+            );
+        }
+        match avatars::set_server_avatar(&state.blobs, &state.db, req.image_hash.as_deref()).await {
+            Ok(change) => {
+                if change.changed {
+                    info!(
+                        user_id = %user.id,
+                        avatar = ?change.avatar_hash,
+                        "server avatar changed"
+                    );
+                    let _ = state.server_avatar_tx.send(change.avatar_hash.clone());
+                }
+                Reply::SetServerAvatar(SetServerAvatarResponse {
                     avatar_hash: change.avatar_hash,
                 })
             }

@@ -40,6 +40,8 @@ pub(super) struct ActiveConnection {
     pub(super) port: u16,
     /// Pinned TOFU SHA-256 fingerprint (`None` when connected via WebPKI CA validation).
     pub(super) pinned_fingerprint: Option<CertFingerprint>,
+    /// Current server avatar blob hash, kept current from `ServerAvatarUpdated` pushes.
+    pub(super) server_avatar_hash: Option<String>,
     /// The server's channels, kept current from its pushes (for voice bitrate caps).
     pub(super) channels: Vec<ChannelInfo>,
     /// Who is in each occupied voice channel, kept current from the server's pushes.
@@ -333,11 +335,13 @@ impl ActorState {
                 // Preserve WebPKI trust (`None`) for CA-signed domains so certificate
                 // renewals do not break reconnect; pin SHA-256 only for TOFU URIs.
                 let pinned_fingerprint = uri.fingerprint.map(|_| server_fingerprint);
+                let server_avatar_hash = session.server_avatar_hash().map(str::to_string);
                 self.config.upsert_server(SavedServer {
                     name: server_name.clone(),
                     host: uri.host.clone(),
                     port: uri.port,
                     fingerprint: pinned_fingerprint,
+                    avatar_hash: server_avatar_hash,
                 });
                 if let Err(e) = self.store.save_config(&self.config) {
                     warn!(error = %e, "failed to persist client config");
@@ -401,6 +405,30 @@ impl ActorState {
             }
             Some(ServerEvent::ChannelsUpdated(channels)) => {
                 self.apply_channels_updated(slot, channels).await;
+            }
+            Some(ServerEvent::ServerAvatarUpdated(avatar_hash)) => {
+                let mut target = None;
+                if let Some(conn) = self.servers.get_mut(slot) {
+                    conn.server_avatar_hash = avatar_hash.clone();
+                    target = Some((conn.host.clone(), conn.port));
+                }
+                if let Some((host, port)) = target {
+                    if self
+                        .config
+                        .set_server_avatar(&host, port, avatar_hash.clone())
+                        && let Err(e) = self.store.save_config(&self.config)
+                    {
+                        warn!(error = %e, "failed to persist client config");
+                    }
+                    self.update_tx
+                        .emit(ClientUpdate::ServerAvatarUpdated {
+                            host,
+                            port,
+                            avatar_hash,
+                            saved_servers: self.config.servers.clone(),
+                        })
+                        .await;
+                }
             }
             Some(ServerEvent::VoiceChannelParticipants(ev)) => {
                 if let Some(conn) = self.servers.get_mut(slot) {
@@ -602,6 +630,7 @@ impl ActorState {
     fn connected_update(&self, conn: &ActiveConnection, users: Vec<UserInfo>) -> ClientUpdate {
         ClientUpdate::Connected {
             server_name: conn.session.server_name().to_string(),
+            server_avatar_hash: conn.server_avatar_hash.clone(),
             host: conn.host.clone(),
             port: conn.port,
             server_fingerprint: conn.session.server_fingerprint(),
@@ -632,6 +661,7 @@ impl ActorState {
             self.update_tx.clone(),
         );
         ActiveConnection {
+            server_avatar_hash: session.server_avatar_hash().map(str::to_string),
             channels: session.initial_channels().to_vec(),
             voice_channels: session.initial_voice_channels().to_vec(),
             read_states: session.initial_read_states().to_vec(),
@@ -782,6 +812,13 @@ impl ActorState {
         info!(server = %session.server_name(), ?slot, "reconnected to the server");
         let uri = &reconnect.uri;
         let conn = self.open_connection(session, uri.host.clone(), uri.port, uri.fingerprint);
+        if self
+            .config
+            .set_server_avatar(&uri.host, uri.port, conn.server_avatar_hash.clone())
+            && let Err(e) = self.store.save_config(&self.config)
+        {
+            warn!(error = %e, "failed to persist client config");
+        }
         match slot {
             Slot::Viewed => {
                 let users = conn.session.initial_users().to_vec();

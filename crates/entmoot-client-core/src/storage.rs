@@ -41,6 +41,10 @@ pub struct SavedServer {
     pub port: u16,
     /// Pinned SHA-256 leaf TLS fingerprint (`None` for WebPKI CA-signed domains).
     pub fingerprint: Option<CertFingerprint>,
+    /// BLAKE3 hash of the server's avatar blob, if it has one (used to load its cached icon
+    /// before reconnecting).
+    #[serde(default)]
+    pub avatar_hash: Option<String>,
 }
 
 impl SavedServer {
@@ -173,6 +177,27 @@ impl ClientConfig {
         } else {
             self.servers.push(server);
         }
+    }
+
+    /// Updates the saved avatar hash for `(host, port)`, returning whether it changed.
+    pub fn set_server_avatar(
+        &mut self,
+        host: &str,
+        port: u16,
+        avatar_hash: Option<String>,
+    ) -> bool {
+        let Some(server) = self
+            .servers
+            .iter_mut()
+            .find(|s| s.host == host && s.port == port)
+        else {
+            return false;
+        };
+        if server.avatar_hash == avatar_hash {
+            return false;
+        }
+        server.avatar_hash = avatar_hash;
+        true
     }
 
     /// Removes the saved server at `(host, port)`, returning whether there was one.
@@ -337,12 +362,14 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 4433,
             fingerprint: Some(fp),
+            avatar_hash: None,
         });
         cfg.upsert_server(SavedServer {
             name: "Fangorn Updated".into(),
             host: "127.0.0.1".into(),
             port: 4433,
             fingerprint: Some(fp),
+            avatar_hash: None,
         });
         assert_eq!(cfg.servers.len(), 1);
         assert_eq!(cfg.servers[0].name, "Fangorn Updated");
@@ -352,6 +379,7 @@ mod tests {
             host: "127.0.0.1".into(),
             port: 4434,
             fingerprint: None,
+            avatar_hash: None,
         });
         assert!(cfg.remove_server("127.0.0.1", 4434));
         assert!(!cfg.remove_server("127.0.0.1", 4434));
@@ -417,6 +445,7 @@ mod tests {
             host: "chat.example.com".into(),
             port: 4433,
             fingerprint: None,
+            avatar_hash: None,
         });
         store.save_config(&cfg).unwrap();
 

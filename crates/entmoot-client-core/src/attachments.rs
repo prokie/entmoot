@@ -367,6 +367,22 @@ fn cached_blob_path(cache_dir: &Path, hash: &BlobHash) -> PathBuf {
     cache_dir.join(hash.shard()).join(hash.to_string())
 }
 
+/// Loads and decodes a cached image blob `hash` from any server subdirectory under `cache_root`,
+/// returning `None` if it is not cached on disk. Blocks while reading and decoding.
+pub(crate) fn load_cached_image_any_server(
+    cache_root: &Path,
+    hash: &BlobHash,
+) -> Option<DecodedImage> {
+    let entries = fs::read_dir(cache_root).ok()?;
+    for entry in entries.flatten() {
+        let path = cached_blob_path(&entry.path(), hash);
+        if path.is_file() {
+            return decode_for_display(&path).ok();
+        }
+    }
+    None
+}
+
 /// Fetches the image blob `hash` from the image cache in `cache_dir`, or else from the server
 /// into the cache, and decodes it for display (see [`DecodedImage`]).
 pub async fn load_image(

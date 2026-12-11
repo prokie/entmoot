@@ -267,6 +267,13 @@ pub enum ClientCommand {
         /// A PNG, JPEG, GIF or WebP image.
         path: Option<PathBuf>,
     },
+    /// Use the middle square of the image at `path` as the viewed server's avatar, or remove
+    /// it with `None` (Admin/Owner only). The server broadcasts the change as
+    /// [`ClientUpdate::ServerAvatarUpdated`].
+    SetServerAvatar {
+        /// A PNG, JPEG, GIF or WebP image.
+        path: Option<PathBuf>,
+    },
     /// Edit one of the local user's existing messages.
     EditMessage {
         /// Target message ID.
@@ -386,6 +393,8 @@ pub enum ClientUpdate {
     Connected {
         /// Server display name.
         server_name: String,
+        /// BLAKE3 hash of the server's avatar blob, if set.
+        server_avatar_hash: Option<String>,
         /// Connected host.
         host: String,
         /// Connected UDP port.
@@ -677,6 +686,26 @@ pub enum ClientUpdate {
     /// Our avatar: at startup if we have one, and after [`ClientCommand::SetAvatar`]. Servers
     /// show it as [`UserInfo::avatar_hash`].
     AvatarChanged(Option<DecodedImage>),
+    /// A server's avatar was set or removed.
+    ServerAvatarUpdated {
+        /// The server's host.
+        host: String,
+        /// The server's UDP port.
+        port: u16,
+        /// BLAKE3 hash of the new server avatar blob, or `None` once removed.
+        avatar_hash: Option<String>,
+        /// Updated saved server bookmarks with the new avatar hash.
+        saved_servers: Vec<SavedServer>,
+    },
+    /// A saved server's previously cached avatar loaded from disk at startup.
+    ServerAvatarCached {
+        /// The server's host.
+        host: String,
+        /// The server's UDP port.
+        port: u16,
+        /// Decoded server avatar image.
+        image: DecodedImage,
+    },
     /// Recoverable error message for inline UI notification.
     Error(String),
 }

@@ -422,6 +422,7 @@ impl ActorState {
 
             // Avatar cache & server sync
             ClientCommand::SetAvatar { path } => self.set_avatar(path).await,
+            ClientCommand::SetServerAvatar { path } => self.set_server_avatar(path).await,
 
             // Video publishing, viewing, and source probing
             ClientCommand::RefreshVideoSources => {

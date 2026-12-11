@@ -24,11 +24,11 @@ use entmoot_proto::wire::{
     ListInvitesResponse, ListMessagesRequest, ListUsersRequest, MarkReadRequest,
     MoveVoiceUserRequest, NewAttachment, Ping, ReactionSummary, ReadStateInfo, RemoveMemberRequest,
     RequestKeyframe, RevokeInviteRequest, Role, SendMessageRequest, ServerAuthResponse,
-    ServerChallenge, ServerEnvelope, SetAvatarRequest, SetMemberRoleRequest, SetVoiceStateRequest,
-    StartVideoStreamRequest, StopVideoStreamRequest, SubscribeVideoRequest, ToggleReactionRequest,
-    UnbanRequest, UnsubscribeVideoRequest, UpdateChannelRequest, UserInfo, VideoStreamInfo,
-    VoiceChannelParticipants, VoiceRoomEvent, client_envelope, server_auth_response,
-    server_envelope,
+    ServerChallenge, ServerEnvelope, SetAvatarRequest, SetMemberRoleRequest,
+    SetServerAvatarRequest, SetVoiceStateRequest, StartVideoStreamRequest, StopVideoStreamRequest,
+    SubscribeVideoRequest, ToggleReactionRequest, UnbanRequest, UnsubscribeVideoRequest,
+    UpdateChannelRequest, UserInfo, VideoStreamInfo, VoiceChannelParticipants, VoiceRoomEvent,
+    client_envelope, server_auth_response, server_envelope,
 };
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, oneshot};
@@ -62,6 +62,8 @@ pub enum ServerEvent {
     },
     /// A channel was created, changed or deleted; the complete new channel list.
     ChannelsUpdated(Vec<ChannelInfo>),
+    /// The server's avatar was set or removed.
+    ServerAvatarUpdated(Option<String>),
 }
 
 /// Changes to a channel sent with [`ClientSession::update_channel`]; `None` keeps the value.
@@ -384,6 +386,7 @@ pub struct ClientSession {
     next_request_id: u64,
     server_fingerprint: CertFingerprint,
     server_name: String,
+    server_avatar_hash: Option<String>,
     self_user: UserInfo,
     initial_channels: Vec<ChannelInfo>,
     initial_users: Vec<UserInfo>,
@@ -529,6 +532,16 @@ impl ClientSession {
                                         warn!("client event queue full; dropped ChannelsUpdated");
                                     }
                                 }
+                                Some(server_envelope::Payload::ServerAvatarUpdated(ev)) => {
+                                    if event_tx
+                                        .try_send(ServerEvent::ServerAvatarUpdated(ev.avatar_hash))
+                                        .is_err()
+                                    {
+                                        warn!(
+                                            "client event queue full; dropped ServerAvatarUpdated"
+                                        );
+                                    }
+                                }
                                 _ => {}
                             },
                             Err(e) => {
@@ -551,6 +564,7 @@ impl ClientSession {
                     next_request_id: 1,
                     server_fingerprint,
                     server_name: ok.server_name,
+                    server_avatar_hash: ok.server_avatar_hash,
                     self_user,
                     initial_channels: ok.channels,
                     initial_users: ok.users,
@@ -582,6 +596,11 @@ impl ClientSession {
     /// Returns the human-readable name advertised by the server.
     pub fn server_name(&self) -> &str {
         &self.server_name
+    }
+
+    /// Returns the server's avatar blob hash received in the initial auth snapshot, if any.
+    pub fn server_avatar_hash(&self) -> Option<&str> {
+        self.server_avatar_hash.as_deref()
     }
 
     /// Returns the authenticated user's profile.
@@ -755,6 +774,28 @@ impl ClientSession {
             server_envelope::Payload::SetAvatar(resp) => Ok(resp.avatar_hash),
             other => Err(ClientError::UnexpectedResponse(format!(
                 "expected SetAvatarResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Sets the server's avatar from the uploaded image `image` (Admin/Owner only), or removes it
+    /// when that is `None`, and returns the server avatar's blob. Rejected with `NOT_FOUND` if
+    /// the image was not uploaded, unless it is the image the current server avatar was made from.
+    pub async fn set_server_avatar(
+        &mut self,
+        image: Option<BlobHash>,
+    ) -> Result<Option<String>, ClientError> {
+        match self
+            .request(client_envelope::Payload::SetServerAvatar(
+                SetServerAvatarRequest {
+                    image_hash: image.map(|hash| hash.to_string()),
+                },
+            ))
+            .await?
+        {
+            server_envelope::Payload::SetServerAvatar(resp) => Ok(resp.avatar_hash),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected SetServerAvatarResponse, got {other:?}"
             ))),
         }
     }

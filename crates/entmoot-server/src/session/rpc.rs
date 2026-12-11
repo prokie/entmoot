@@ -101,6 +101,7 @@ impl RpcCtx<'_> {
 
             Request::ListUsers(_) => self.list_users().await,
             Request::SetAvatar(req) => self.set_avatar(req).await,
+            Request::SetServerAvatar(req) => self.set_server_avatar(req).await,
             Request::CreateInvite(req) => self.create_invite(req).await,
             Request::LeaveServer(_) => self.leave_server().await,
             Request::RemoveMember(req) => self.remove_member(req).await,

@@ -54,14 +54,45 @@ pub async fn set_avatar(
     image_hash: Option<&str>,
 ) -> Result<AvatarChange, AvatarError> {
     let current = db.avatar(user_id).await?;
+    let (next, change) = resolve_avatar_change(blobs, current, image_hash).await?;
+    if let Some(row) = next {
+        db.set_avatar(user_id, &row).await?;
+    }
+    Ok(change)
+}
+
+/// Sets the server's avatar to one made from the uploaded image `image_hash`, or removes it when
+/// that is `None`. Setting the image the current server avatar was made from changes nothing,
+/// even if the image itself has since been deleted.
+pub async fn set_server_avatar(
+    blobs: &BlobStore,
+    db: &Database,
+    image_hash: Option<&str>,
+) -> Result<AvatarChange, AvatarError> {
+    let current = db.server_avatar().await?;
+    let (next, change) = resolve_avatar_change(blobs, current, image_hash).await?;
+    if let Some(row) = next {
+        db.set_server_avatar(&row).await?;
+    }
+    Ok(change)
+}
+
+/// Computes the next [`AvatarRow`] (or `None` if nothing in storage needs to change) and the
+/// resulting [`AvatarChange`].
+async fn resolve_avatar_change(
+    blobs: &BlobStore,
+    current: AvatarRow,
+    image_hash: Option<&str>,
+) -> Result<(Option<AvatarRow>, AvatarChange), AvatarError> {
     let Some(image_hash) = image_hash else {
-        if current != AvatarRow::default() {
-            db.set_avatar(user_id, &AvatarRow::default()).await?;
-        }
-        return Ok(AvatarChange {
-            changed: current.avatar_hash.is_some(),
-            avatar_hash: None,
-        });
+        let next = (current != AvatarRow::default()).then(AvatarRow::default);
+        return Ok((
+            next,
+            AvatarChange {
+                changed: current.avatar_hash.is_some(),
+                avatar_hash: None,
+            },
+        ));
     };
 
     let source =
@@ -69,10 +100,13 @@ pub async fn set_avatar(
     let source_key = source.to_string();
     if current.source_hash.as_deref() == Some(source_key.as_str()) && current.avatar_hash.is_some()
     {
-        return Ok(AvatarChange {
-            avatar_hash: current.avatar_hash,
-            changed: false,
-        });
+        return Ok((
+            None,
+            AvatarChange {
+                avatar_hash: current.avatar_hash,
+                changed: false,
+            },
+        ));
     }
 
     // Counts as just uploaded, so the sweeper leaves it alone while it is read.
@@ -88,23 +122,21 @@ pub async fn set_avatar(
             return Err(AvatarError::Internal("avatar making failed".into()));
         }
     };
-    // Stored or claimed just now, so it is not swept before the member refers to it below.
+    // Stored or claimed just now, so it is not swept before the caller refers to it below.
     let avatar = blobs
         .store_bytes(&webp)
         .await?
         .ok_or(AvatarError::QuotaExceeded)?
         .to_string();
     let changed = current.avatar_hash.as_deref() != Some(avatar.as_str());
-    db.set_avatar(
-        user_id,
-        &AvatarRow {
+    Ok((
+        Some(AvatarRow {
             avatar_hash: Some(avatar.clone()),
             source_hash: Some(source_key),
+        }),
+        AvatarChange {
+            avatar_hash: Some(avatar),
+            changed,
         },
-    )
-    .await?;
-    Ok(AvatarChange {
-        avatar_hash: Some(avatar),
-        changed,
-    })
+    ))
 }

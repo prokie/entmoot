@@ -281,7 +281,7 @@ impl EntmootApp {
             ),
             Some(conn) if conn.server_menu_open => dropdown(
                 shell,
-                Self::view_server_menu(conn),
+                self.view_server_menu(conn),
                 Padding {
                     top: (HEADER_BAR_HEIGHT + SERVER_HEADER_HEIGHT) / 2.0 + 4.0,
                     right: 0.0,
@@ -297,7 +297,7 @@ impl EntmootApp {
     /// The menu under the sidebar's server name: the server's address, connection state and
     /// TLS fingerprint (copied when clicked), then invite, the Invites & Bans dialog for Admins
     /// and Owners, disconnect and leave.
-    fn view_server_menu(conn: &ConnectedServerState) -> Element<'_, Message> {
+    fn view_server_menu<'a>(&'a self, conn: &'a ConnectedServerState) -> Element<'a, Message> {
         let reconnecting = conn.reconnect_attempt.is_some();
         let status = if reconnecting {
             text("Reconnecting…").color(theme::WARN_AMBER)
@@ -319,8 +319,18 @@ impl EntmootApp {
         .padding(0)
         .style(theme::copyable_text_button)
         .on_press(Message::CopyServerFingerprint);
+        let server_badge: Element<'_, Message> =
+            if let Some(handle) = self.server_avatars.get(&(conn.host.clone(), conn.port)) {
+                image(handle.clone())
+                    .width(32)
+                    .height(32)
+                    .border_radius(8.0)
+                    .into()
+            } else {
+                icons::icon(Icon::Server, 16.0, theme::TEXT_MUTED).into()
+            };
         let details = row![
-            icons::icon(Icon::Server, 16.0, theme::TEXT_MUTED),
+            server_badge,
             column![
                 text(format!("{}:{}", conn.host, conn.port))
                     .size(12)
@@ -357,6 +367,20 @@ impl EntmootApp {
                 false,
                 (!reconnecting).then_some(Message::ShowAdminDialog(true)),
             ));
+            items = items.push(menu_item(
+                Icon::Pencil,
+                "Change Server Avatar",
+                false,
+                (!reconnecting).then_some(Message::PickServerAvatar),
+            ));
+            if conn.server_avatar_hash.is_some() {
+                items = items.push(menu_item(
+                    Icon::Trash2,
+                    "Remove Server Avatar",
+                    false,
+                    (!reconnecting).then_some(Message::RemoveServerAvatar),
+                ));
+            }
         }
         items = items
             .push(menu_item(
@@ -588,31 +612,41 @@ impl EntmootApp {
                     && !self.show_join_panel
                     && self.settings_page.is_none()
             });
-            let monogram: String = srv
-                .name
-                .split_whitespace()
-                .filter_map(|w| w.chars().next())
-                .take(2)
-                .collect::<String>()
-                .to_uppercase();
-            let label = if monogram.is_empty() {
-                "EN".to_string()
-            } else {
-                monogram
-            };
-
-            items = items.push(
-                button(
+            let pill_content: Element<'_, Message> =
+                if let Some(handle) = self.server_avatars.get(&(srv.host.clone(), srv.port)) {
+                    image(handle.clone())
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .border_radius(11.0)
+                        .into()
+                } else {
+                    let monogram: String = srv
+                        .name
+                        .split_whitespace()
+                        .filter_map(|w| w.chars().next())
+                        .take(2)
+                        .collect::<String>()
+                        .to_uppercase();
+                    let label = if monogram.is_empty() {
+                        "EN".to_string()
+                    } else {
+                        monogram
+                    };
                     container(text(label).size(15))
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .center_x(Length::Fill)
-                        .center_y(Length::Fill),
-                )
-                .width(44)
-                .height(44)
-                .style(theme::server_pill_button(is_active))
-                .on_press(Message::ConnectSavedServer(idx)),
+                        .center_y(Length::Fill)
+                        .into()
+                };
+
+            items = items.push(
+                button(pill_content)
+                    .width(44)
+                    .height(44)
+                    .padding(0)
+                    .style(theme::server_pill_button(is_active))
+                    .on_press(Message::ConnectSavedServer(idx)),
             );
         }
 
