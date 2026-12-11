@@ -411,7 +411,8 @@ fn decode_for_display(path: &Path) -> Result<DecodedImage, ClientError> {
     })
 }
 
-fn decode_limits() -> Limits {
+/// Bounds what decoding one image may take.
+pub(crate) fn decode_limits() -> Limits {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DECODE_SIDE);
     limits.max_image_height = Some(MAX_DECODE_SIDE);

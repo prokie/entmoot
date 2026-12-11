@@ -1,5 +1,5 @@
-//! Uploaded images: their format and size, and the small WebP thumbnails chat shows in place of
-//! the full image. Animated GIFs and WebPs get animated thumbnails.
+//! Uploaded images: their format and size, the small WebP thumbnails chat shows in place of the
+//! full image, and avatars. Animated GIFs and WebPs get animated thumbnails.
 
 use std::fs::File;
 use std::io::BufReader;
@@ -35,6 +35,10 @@ const MIN_FRAME_MS: u32 = 10;
 const SHORT_FRAME_MS: u32 = 100;
 /// libwebp quality (`0..=100`) of thumbnails.
 const THUMBNAIL_QUALITY: f32 = 80.0;
+/// Avatars are squares at most this many pixels wide.
+pub const AVATAR_MAX_SIDE: u32 = 256;
+/// libwebp quality (`0..=100`) of avatars, which are small and shown next to every message.
+const AVATAR_QUALITY: f32 = 85.0;
 /// Images wider or taller than this are not decoded (no thumbnail).
 const MAX_DECODE_SIDE: u32 = 16_384;
 /// Memory a decoder may allocate for one image.
@@ -85,6 +89,49 @@ pub fn inspect_image(path: &Path) -> Option<ImageInfo> {
         height,
         thumbnail,
     })
+}
+
+/// Makes an avatar of the PNG, JPEG, GIF or WebP image at `path`: its middle square (after
+/// applying its EXIF orientation), scaled down to [`AVATAR_MAX_SIDE`], as a lossy WebP. An
+/// animation's first frame is used. Returns `None` if it is not such an image or cannot be
+/// decoded. Blocks while decoding.
+pub fn make_avatar(path: &Path) -> Option<Vec<u8>> {
+    let mut reader = ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    if !matches!(
+        reader.format()?,
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
+    ) {
+        return None;
+    }
+    reader.limits(decode_limits());
+    let mut decoder = reader.into_decoder().ok()?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+
+    let side = image.width().min(image.height());
+    let square = image.crop_imm(
+        (image.width() - side) / 2,
+        (image.height() - side) / 2,
+        side,
+        side,
+    );
+    let square = if side > AVATAR_MAX_SIDE {
+        square.resize_exact(AVATAR_MAX_SIDE, AVATAR_MAX_SIDE, FilterType::Lanczos3)
+    } else {
+        square
+    };
+    let side = square.width();
+    let encoded = if square.color().has_alpha() {
+        let rgba = square.to_rgba8();
+        webp_encode::encode_still(side, side, Pixels::Rgba(&rgba), AVATAR_QUALITY)
+    } else {
+        let rgb = square.to_rgb8();
+        webp_encode::encode_still(side, side, Pixels::Rgb(&rgb), AVATAR_QUALITY)
+    };
+    encoded
+        .inspect_err(|e| debug!(path = %path.display(), error = %e, "no avatar"))
+        .ok()
 }
 
 /// Bounds what decoding one image may take.
@@ -339,6 +386,44 @@ mod tests {
         let text = dir.path().join("notes.png");
         std::fs::write(&text, "not an image, despite the name").unwrap();
         assert_eq!(inspect_image(&text), None);
+    }
+
+    #[test]
+    fn avatars_are_the_middle_square_scaled_down() {
+        let dir = tempfile::tempdir().unwrap();
+        // Red, green and blue thirds: the avatar is the green middle.
+        let path = dir.path().join("wide");
+        ImageBuffer::from_fn(1500, 500, |x, _| match x / 500 {
+            0 => Rgb([255u8, 0, 0]),
+            1 => Rgb([0, 255, 0]),
+            _ => Rgb([0, 0, 255]),
+        })
+        .save_with_format(&path, ImageFormat::Jpeg)
+        .unwrap();
+        let avatar = decode_webp(&make_avatar(&path).unwrap()).to_rgba8();
+        assert_eq!(avatar.dimensions(), (AVATAR_MAX_SIDE, AVATAR_MAX_SIDE));
+        for (x, y) in [(10, 10), (128, 128), (245, 245)] {
+            assert!(
+                color_near(avatar.get_pixel(x, y).0, GREEN),
+                "pixel ({x}, {y}) is {:?}",
+                avatar.get_pixel(x, y)
+            );
+        }
+
+        // A small one keeps its size, and its transparency.
+        let path = dir.path().join("tall");
+        ImageBuffer::from_fn(40, 90, |_, y| {
+            Rgba([200u8, 10, 10, if y < 45 { 0 } else { 255 }])
+        })
+        .save_with_format(&path, ImageFormat::Png)
+        .unwrap();
+        let avatar = decode_webp(&make_avatar(&path).unwrap());
+        assert_eq!((avatar.width(), avatar.height()), (40, 40));
+        assert!(avatar.color().has_alpha());
+
+        let text = dir.path().join("notes.png");
+        std::fs::write(&text, "not an image, despite the name").unwrap();
+        assert_eq!(make_avatar(&text), None);
     }
 
     /// The frames of the animated WebP `bytes`: each one's centre pixel and how long it shows.

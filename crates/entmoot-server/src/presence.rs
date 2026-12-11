@@ -109,6 +109,19 @@ impl OnlineRoster {
         }
     }
 
+    /// Records that online member `user_id` set or removed their avatar, and broadcasts their
+    /// profile if it changed.
+    pub async fn set_avatar(&self, user_id: &str, avatar_hash: Option<String>) {
+        let mut map = self.online.write().await;
+        let Some(entry) = map.get_mut(user_id) else {
+            return;
+        };
+        if entry.info.avatar_hash != avatar_hash {
+            entry.info.avatar_hash = avatar_hash;
+            let _ = self.updates.send(MemberUpdate::Updated(entry.info.clone()));
+        }
+    }
+
     /// Broadcasts that `user_id` left the server. Their connections, which the sessions then
     /// close, no longer count: closing them announces nothing more.
     pub async fn member_left(&self, user_id: &str) {
@@ -181,6 +194,29 @@ mod tests {
 
         // Disconnects of users who are not online are ignored.
         roster.mark_offline("bob").await;
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn avatar_changes_are_broadcast_and_kept_for_later_connections() {
+        let roster = OnlineRoster::default();
+        roster.mark_online(member("bob", "Bob")).await;
+        let mut rx = roster.subscribe();
+
+        roster.set_avatar("bob", Some("abc".to_string())).await;
+        assert_eq!(updated(&mut rx).avatar_hash.as_deref(), Some("abc"));
+        // The same avatar again, or one for someone offline, changes nothing.
+        roster.set_avatar("bob", Some("abc".to_string())).await;
+        roster.set_avatar("carol", Some("def".to_string())).await;
+        assert!(rx.try_recv().is_err());
+
+        // A new connection reads the avatar from the database, which matches.
+        roster
+            .mark_online(UserInfo {
+                avatar_hash: Some("abc".to_string()),
+                ..member("bob", "Bob")
+            })
+            .await;
         assert!(rx.try_recv().is_err());
     }
 

@@ -5,6 +5,7 @@
 //! [`ClientCommand`] and [`ClientUpdate`] channels without owning networking or audio internals.
 
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -36,6 +37,7 @@ use tracing::{debug, error, info, warn};
 use crate::attachments::{
     Attachments, DecodedImage, IMAGE_CACHE_MAX_BYTES, UploadId, server_cache_dir, trim_image_cache,
 };
+use crate::avatar::{self, LocalAvatar};
 use crate::client::{ChannelChanges, ClientError, ClientSession, ServerEvent};
 use crate::identity::ClientIdentity;
 use crate::ptt::{GlobalPttListener, PttKey, PttStatus};
@@ -212,6 +214,13 @@ pub enum ClientCommand {
         hash: BlobHash,
         /// Where to save it; a file already there is replaced.
         dest: PathBuf,
+    },
+    /// Use the middle square of the image at `path` as our avatar on every server, or remove
+    /// our avatar with `None`. It is saved with the profile, and set on each server we connect
+    /// to from then on. Answered with [`ClientUpdate::AvatarChanged`].
+    SetAvatar {
+        /// A PNG, JPEG, GIF or WebP image.
+        path: Option<PathBuf>,
     },
     /// Edit one of the local user's existing messages.
     EditMessage {
@@ -574,6 +583,9 @@ pub enum ClientUpdate {
         /// Why.
         error: String,
     },
+    /// Our avatar: at startup if we have one, and after [`ClientCommand::SetAvatar`]. Servers
+    /// show it as [`UserInfo::avatar_hash`].
+    AvatarChanged(Option<DecodedImage>),
     /// Recoverable error message for inline UI notification.
     Error(String),
 }
@@ -1038,6 +1050,27 @@ impl PublishSettings {
     }
 }
 
+/// Our avatar's background work, finished.
+enum AvatarEvent {
+    /// The image picked with [`ClientCommand::SetAvatar`] was made into our avatar, or could not
+    /// be.
+    Made {
+        /// Which [`ClientCommand::SetAvatar`] it was for (see [`ActorState::avatar_request`]).
+        request: u64,
+        result: Result<LocalAvatar, String>,
+    },
+    /// Our avatar's image was uploaded to the server at `host:port`, which lacked it, or could
+    /// not be.
+    Uploaded {
+        host: String,
+        port: u16,
+        hash: BlobHash,
+        /// Whether the user just picked the avatar, so failures are shown.
+        interactive: bool,
+        result: Result<(), String>,
+    },
+}
+
 /// A capture that finished starting in the background (or failed), ready to be published.
 struct PendingPublish {
     origin_channel_id: String,
@@ -1089,6 +1122,7 @@ pub async fn run_client_actor(
     let (video_pli_tx, mut video_pli_rx) = mpsc::unbounded_channel::<u32>();
     let (publish_ready_tx, mut publish_ready_rx) = mpsc::channel::<PendingPublish>(4);
     let (reconnect_tx, mut reconnect_rx) = mpsc::channel::<ReconnectDone>(2);
+    let (avatar_tx, mut avatar_rx) = mpsc::channel::<AvatarEvent>(4);
 
     let video_capabilities = tokio::task::spawn_blocking(probe_capabilities)
         .await
@@ -1115,6 +1149,9 @@ pub async fn run_client_actor(
         publish_ready_tx,
         reconnect_tx,
         next_reconnect_id: 0,
+        avatar: None,
+        avatar_request: 0,
+        avatar_tx,
         pending_screen_share: false,
         pending_webcam: false,
         active_webcam_config: WebcamShareConfig::default(),
@@ -1134,6 +1171,19 @@ pub async fn run_client_actor(
             warn!(error = %e, "failed to trim the image cache");
         }
     });
+    let avatar_path = actor.store.avatar_path();
+    match tokio::task::spawn_blocking(move || LocalAvatar::load(&avatar_path)).await {
+        Ok(Ok(Some(avatar))) => {
+            actor
+                .update_tx
+                .emit(ClientUpdate::AvatarChanged(Some(avatar.image.clone())))
+                .await;
+            actor.avatar = Some(avatar);
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(e)) => warn!(error = %e, "failed to load our avatar"),
+        Err(e) => error!(error = %e, "avatar loading task panicked"),
+    }
     actor.emit_device_list().await;
     actor.emit_video_sources().await;
     if actor.config.input_mode == SavedInputMode::PushToTalk {
@@ -1184,6 +1234,11 @@ pub async fn run_client_actor(
             maybe_done = reconnect_rx.recv() => {
                 if let Some(done) = maybe_done {
                     actor.finish_reconnect(done).await;
+                }
+            }
+            maybe_event = avatar_rx.recv() => {
+                if let Some(event) = maybe_event {
+                    actor.handle_avatar_event(event).await;
                 }
             }
             _ = update_tick.tick() => {
@@ -1303,6 +1358,12 @@ struct ActorState {
     /// Where reconnect tasks send their results.
     reconnect_tx: mpsc::Sender<ReconnectDone>,
     next_reconnect_id: u64,
+    /// Our avatar, set on every server we connect to.
+    avatar: Option<LocalAvatar>,
+    /// Counts [`ClientCommand::SetAvatar`]s, so an avatar made for an earlier one is dropped.
+    avatar_request: u64,
+    /// Where avatar tasks send their results.
+    avatar_tx: mpsc::Sender<AvatarEvent>,
     pending_screen_share: bool,
     pending_webcam: bool,
     active_webcam_config: WebcamShareConfig,
@@ -1669,6 +1730,7 @@ impl ActorState {
                             self.set_aside_reconnect(prev);
                         }
                         self.update_tx.emit(connected).await;
+                        self.sync_avatar_on_connect(Slot::Viewed).await;
                     }
                     Err(e) => {
                         warn!(%target, error = %e, "failed to connect to server");
@@ -2126,6 +2188,25 @@ impl ActorState {
             ClientCommand::LoadImage { hash } => {
                 if let Some(conn) = self.servers.viewed.as_mut() {
                     conn.attachments.load_image(hash);
+                }
+            }
+
+            ClientCommand::SetAvatar { path } => {
+                self.avatar_request += 1;
+                let request = self.avatar_request;
+                match path {
+                    Some(path) => {
+                        let tx = self.avatar_tx.clone();
+                        tokio::spawn(async move {
+                            let result = tokio::task::spawn_blocking(move || {
+                                LocalAvatar::from_image_file(&path)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(format!("avatar task failed: {e}")));
+                            let _ = tx.send(AvatarEvent::Made { request, result }).await;
+                        });
+                    }
+                    None => self.replace_avatar(None).await,
                 }
             }
 
@@ -3254,6 +3335,159 @@ impl ActorState {
             if !self.join_voice(slot, channel_id).await {
                 // A background server is closed at once, as it is kept only for its call.
                 self.update_tx.emit(ClientUpdate::VoiceLeft).await;
+            }
+        }
+        self.sync_avatar_on_connect(slot).await;
+    }
+
+    /// Saves `avatar` as ours (or removes ours), tells the UI, and sets it on the servers we are
+    /// connected to.
+    async fn replace_avatar(&mut self, avatar: Option<LocalAvatar>) {
+        let path = self.store.avatar_path();
+        let saved = match &avatar {
+            Some(avatar) => avatar.save(&path),
+            None => avatar::remove_saved(&path),
+        };
+        if let Err(e) = saved {
+            warn!(path = %path.display(), error = %e, "failed to save our avatar");
+            self.update_tx
+                .emit(ClientUpdate::Error(format!(
+                    "Could not save your avatar: {e}"
+                )))
+                .await;
+            return;
+        }
+        info!(avatar = ?avatar.as_ref().map(|a| a.hash), "avatar changed");
+        self.update_tx
+            .emit(ClientUpdate::AvatarChanged(
+                avatar.as_ref().map(|a| a.image.clone()),
+            ))
+            .await;
+        self.avatar = avatar;
+        for slot in [Slot::Viewed, Slot::Background] {
+            self.sync_avatar(slot, true, true).await;
+        }
+    }
+
+    /// Sets our avatar on the server just connected to in `slot`, unless neither it nor we
+    /// have one.
+    async fn sync_avatar_on_connect(&mut self, slot: Slot) {
+        let server_has_one = self
+            .servers
+            .get_mut(slot)
+            .is_some_and(|conn| conn.session.self_user().avatar_hash.is_some());
+        if self.avatar.is_some() || server_has_one {
+            self.sync_avatar(slot, false, true).await;
+        }
+    }
+
+    /// Sets our avatar (or its absence) on the server in `slot`. If the server lacks the image
+    /// and `may_upload`, uploads it in the background and tries again once it is there.
+    /// Failures are logged, and shown if the user is waiting for the avatar (`interactive`).
+    async fn sync_avatar(&mut self, slot: Slot, interactive: bool, may_upload: bool) {
+        let image = self.avatar.as_ref().map(|a| a.hash);
+        let Some(conn) = self.servers.get_mut(slot) else {
+            return;
+        };
+        let error = match conn.session.set_avatar(image).await {
+            Ok(avatar_hash) => {
+                debug!(server = %conn.session.server_name(), ?avatar_hash, "avatar set on the server");
+                return;
+            }
+            Err(ClientError::ServerRejected { code, .. }) if code == "NOT_FOUND" && may_upload => {
+                if let Some(avatar) = &self.avatar {
+                    let blobs = conn.session.blob_transport();
+                    let (host, port) = (conn.host.clone(), conn.port);
+                    let (hash, png) = (avatar.hash, avatar.png.clone());
+                    let tx = self.avatar_tx.clone();
+                    debug!(server = %conn.session.server_name(), %hash, "uploading our avatar");
+                    tokio::spawn(async move {
+                        let result = blobs
+                            .upload(hash, png.len() as u64, Cursor::new(png), |_| {})
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.to_string());
+                        let _ = tx
+                            .send(AvatarEvent::Uploaded {
+                                host,
+                                port,
+                                hash,
+                                interactive,
+                                result,
+                            })
+                            .await;
+                    });
+                }
+                return;
+            }
+            Err(e) => e.to_string(),
+        };
+        let server = conn.session.server_name().to_string();
+        self.avatar_failed(&server, interactive, error).await;
+    }
+
+    /// Logs that our avatar could not be set on `server`, and tells the user if they are
+    /// waiting for it.
+    async fn avatar_failed(&self, server: &str, interactive: bool, error: String) {
+        warn!(%server, %error, "failed to set our avatar on the server");
+        if interactive {
+            self.update_tx
+                .emit(ClientUpdate::Error(format!(
+                    "Could not set your avatar on {server}: {error}"
+                )))
+                .await;
+        }
+    }
+
+    async fn handle_avatar_event(&mut self, event: AvatarEvent) {
+        match event {
+            AvatarEvent::Made { request, result } => {
+                if request != self.avatar_request {
+                    debug!(request, "dropped an avatar picked before the latest one");
+                    return;
+                }
+                match result {
+                    Ok(avatar) => self.replace_avatar(Some(avatar)).await,
+                    Err(e) => {
+                        warn!(error = %e, "failed to make an avatar of the picked image");
+                        self.update_tx
+                            .emit(ClientUpdate::Error(format!(
+                                "Could not use that image as your avatar: {e}"
+                            )))
+                            .await;
+                    }
+                }
+            }
+            AvatarEvent::Uploaded {
+                host,
+                port,
+                hash,
+                interactive,
+                result,
+            } => {
+                // Our avatar changed meanwhile, and is being set separately.
+                if self.avatar.as_ref().map(|a| a.hash) != Some(hash) {
+                    return;
+                }
+                let slot = [Slot::Viewed, Slot::Background].into_iter().find(|&slot| {
+                    self.servers
+                        .get_mut(slot)
+                        .is_some_and(|conn| conn.host == host && conn.port == port)
+                });
+                let Some(slot) = slot else {
+                    return;
+                };
+                match result {
+                    Ok(()) => self.sync_avatar(slot, interactive, false).await,
+                    Err(error) => {
+                        let server = self
+                            .servers
+                            .get_mut(slot)
+                            .map(|conn| conn.session.server_name().to_string())
+                            .unwrap_or(host);
+                        self.avatar_failed(&server, interactive, error).await;
+                    }
+                }
             }
         }
     }

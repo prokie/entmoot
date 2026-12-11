@@ -69,6 +69,9 @@ message UserInfo {
   string display_name = 3;
   Role role = 4;
   bool online = 5;
+  // BLAKE3 hash of the member's avatar blob: a square WebP image at most 256 pixels wide.
+  // Absent when they have none.
+  optional string avatar_hash = 6;
 }
 
 message ChannelInfo {
@@ -178,6 +181,20 @@ message LeaveServerResponse {}
 // included); clients remove them from their member list.
 message MemberLeft {
   string user_id = 1;
+}
+
+// Sets the caller's avatar from an uploaded PNG, JPEG, GIF or WebP image. The server crops it
+// to a square, stores it as a WebP at most 256 pixels wide, and pushes the caller's
+// `user_updated` to every connected client. Answered with NOT_FOUND if the image was not
+// uploaded, unless it is the image the current avatar was made from, which needs no upload.
+message SetAvatarRequest {
+  // BLAKE3 hash of the uploaded image; absent removes the avatar.
+  optional string image_hash = 1;
+}
+
+message SetAvatarResponse {
+  // The avatar's blob (as `UserInfo.avatar_hash`); absent once removed.
+  optional string avatar_hash = 1;
 }
 
 message CreateInviteRequest {
@@ -519,6 +536,7 @@ message ClientEnvelope {
     UpdateChannelRequest update_channel = 21;
     DeleteChannelRequest delete_channel = 22;
     LeaveServerRequest leave_server = 23;
+    SetAvatarRequest set_avatar = 24;
   }
 }
 
@@ -557,5 +575,6 @@ message ServerEnvelope {
     ChannelList channels_updated = 27;
     LeaveServerResponse leave_server = 28;
     MemberLeft member_left = 29;
+    SetAvatarResponse set_avatar = 30;
   }
 }

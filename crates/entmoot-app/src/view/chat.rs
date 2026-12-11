@@ -8,6 +8,7 @@ use iced::widget::{
 };
 use iced::{Alignment, ContentFit, Element, Length, Theme, mouse};
 
+use super::avatar;
 use crate::attachments::{
     ImageSlot, PendingUpload, SaveState, UploadState, fit_within, format_size, inline_image,
     percent,
@@ -438,7 +439,8 @@ impl EntmootApp {
             card = card.push(picker);
         }
 
-        container(card)
+        let face = avatar::member_avatar(conn, &msg.author_id, &msg.author_name, 36.0);
+        container(row![face, card].spacing(12))
             .padding([10, 14])
             .width(Length::Fill)
             .style(theme::message_card_style)
@@ -466,10 +468,14 @@ impl EntmootApp {
                 Role::Admin => "Admin",
                 Role::Member => "Member",
             };
+            let face = avatar::with_presence_dot(
+                avatar::member_avatar(conn, &u.id, &u.display_name, 28.0),
+                28.0,
+                u.online,
+            );
             roster = roster.push(
                 row![
-                    container(Space::new().width(8).height(8))
-                        .style(theme::speaking_dot_style(u.online)),
+                    face,
                     text(&u.display_name).size(13).color(if u.online {
                         theme::TEXT_PRIMARY
                     } else {

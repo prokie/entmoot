@@ -369,6 +369,72 @@ pub fn attachment_card_style(_theme: &Theme) -> container::Style {
     }
 }
 
+/// Backgrounds of avatars that have no picture.
+const AVATAR_COLORS: [Color; 8] = [
+    Color::from_rgb(0.35, 0.56, 0.96),
+    Color::from_rgb(0.20, 0.66, 0.55),
+    Color::from_rgb(0.80, 0.45, 0.20),
+    Color::from_rgb(0.62, 0.42, 0.90),
+    Color::from_rgb(0.85, 0.33, 0.50),
+    Color::from_rgb(0.40, 0.62, 0.25),
+    Color::from_rgb(0.75, 0.58, 0.15),
+    Color::from_rgb(0.30, 0.55, 0.70),
+];
+
+/// The background of an avatar without a picture, always the same for the same `seed` (a user
+/// ID).
+pub fn avatar_color(seed: &str) -> Color {
+    let sum = seed.bytes().fold(0u32, |sum, b| {
+        sum.wrapping_mul(31).wrapping_add(u32::from(b))
+    });
+    AVATAR_COLORS[sum as usize % AVATAR_COLORS.len()]
+}
+
+/// A round avatar without a picture, showing an initial on `color`.
+pub fn avatar_placeholder_style(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(color)),
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// The ring around a voice participant's avatar: green while they speak.
+pub fn avatar_ring_style(speaking: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        border: Border {
+            color: if speaking {
+                SPEAKING_GREEN
+            } else {
+                Color::TRANSPARENT
+            },
+            width: 2.0,
+            radius: 999.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// The dot in the corner of a member's avatar: green while they are online.
+pub fn presence_dot_style(online: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(if online {
+            SPEAKING_GREEN
+        } else {
+            BORDER_SUBTLE
+        })),
+        border: Border {
+            color: BG_SIDEBAR,
+            width: 2.0,
+            radius: 999.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 /// Stands in for an image while it loads, or if it can't be shown.
 pub fn image_placeholder_style(_theme: &Theme) -> container::Style {
     container::Style {

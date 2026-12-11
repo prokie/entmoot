@@ -264,6 +264,11 @@ impl ClientProfileStore {
         self.cache_dir.join("updates")
     }
 
+    /// Path to our avatar, a PNG (see [`crate::avatar`]).
+    pub fn avatar_path(&self) -> PathBuf {
+        self.data_dir.join("avatar.png")
+    }
+
     /// Path to the persisted PKCS#8 PEM Ed25519 private key file.
     pub fn identity_path(&self) -> PathBuf {
         self.data_dir.join("identity.pem")

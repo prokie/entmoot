@@ -179,6 +179,12 @@ enum Message {
         emoji: String,
     },
     MarkdownLinkClicked(markdown::Uri),
+    /// Opens the file picker to choose our avatar.
+    PickAvatar,
+    /// An image was chosen as our avatar (`None` if the dialog was cancelled).
+    AvatarPicked(Option<PathBuf>),
+    /// Removes our avatar.
+    RemoveAvatar,
     /// Opens the file picker to attach files to the next message.
     PickFiles,
     /// Files chosen in the file picker or dropped on the window, to attach.
@@ -358,7 +364,8 @@ struct ConnectedServerState {
     confirm_leave: bool,
     /// Files uploading for each channel's next message.
     uploads: PendingUploads,
-    /// Decoded thumbnails of the selected channel, and the full image in the viewer.
+    /// Decoded thumbnails of the selected channel, the full image in the viewer, and members'
+    /// avatars.
     images: ImageCache,
     /// The clock animated images play by, advanced by animation ticks.
     animation_now: Instant,
@@ -428,10 +435,9 @@ impl ConnectedServerState {
         (load, cancelled)
     }
 
-    /// Image blobs to keep decoded: the thumbnails in the selected text channel and the image
-    /// open in the viewer (with its thumbnail, shown while it loads).
-    /// The images the view shows: the selected channel's thumbnails (newest message first),
-    /// and the viewer's thumbnail and full image.
+    /// The images the view shows: the selected channel's thumbnails (newest message first), and
+    /// the others: the viewer's thumbnail (shown while the full image loads) and full image, and
+    /// the members' avatars.
     fn needed_images(&self) -> (Vec<BlobHash>, Vec<BlobHash>) {
         let mut inline = Vec::new();
         if let Some(state) = self
@@ -447,16 +453,21 @@ impl ConnectedServerState {
                 }
             }
         }
-        let mut viewer = Vec::new();
+        let mut others = Vec::new();
         if let Some(attachment) = &self.image_viewer {
             if let Some((thumb, _, _)) = inline_image(attachment) {
-                viewer.push(thumb);
+                others.push(thumb);
             }
             if let Ok(full) = BlobHash::parse(&attachment.blob_hash) {
-                viewer.push(full);
+                others.push(full);
             }
         }
-        (inline, viewer)
+        others.extend(
+            self.users
+                .iter()
+                .filter_map(|u| BlobHash::parse(u.avatar_hash.as_deref()?).ok()),
+        );
+        (inline, others)
     }
 
     /// Resets all per-voice-channel video state (on join and leave).
@@ -515,6 +526,8 @@ struct EntmootApp {
     brand_icon: Option<iced::widget::image::Handle>,
     cmd_tx: Option<mpsc::UnboundedSender<ClientCommand>>,
     display_name_input: String,
+    /// Our avatar, as set on every server.
+    own_avatar: Option<iced::widget::image::Handle>,
     invite_uri_input: String,
     public_key_short: String,
     saved_servers: Vec<SavedServer>,
@@ -601,6 +614,7 @@ impl EntmootApp {
                 brand_icon: icon::brand_handle(),
                 cmd_tx: None,
                 display_name_input: String::new(),
+                own_avatar: None,
                 invite_uri_input: String::new(),
                 public_key_short: String::from("loading…"),
                 saved_servers: Vec::new(),
@@ -983,6 +997,21 @@ impl EntmootApp {
             Message::DisplayNameChanged(v) => {
                 self.display_name_input = v;
             }
+            Message::PickAvatar => {
+                return Task::perform(
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Choose your avatar")
+                        .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp"])
+                        .pick_file(),
+                    |file| Message::AvatarPicked(file.map(|f| f.path().to_path_buf())),
+                );
+            }
+            Message::AvatarPicked(path) => {
+                if let Some(path) = path {
+                    self.send_cmd(ClientCommand::SetAvatar { path: Some(path) });
+                }
+            }
+            Message::RemoveAvatar => self.send_cmd(ClientCommand::SetAvatar { path: None }),
             Message::InviteUriChanged(v) => {
                 self.invite_uri_input = v;
             }
@@ -2146,11 +2175,13 @@ impl EntmootApp {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.users = users;
                 }
+                self.sync_images();
             }
             ClientUpdate::MemberLeft { user_id } => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.users.retain(|u| u.id != user_id);
                 }
+                self.sync_images();
             }
             ClientUpdate::UserUpdated(user) => {
                 if let Some(conn) = self.connected.as_mut() {
@@ -2166,6 +2197,7 @@ impl EntmootApp {
                         None => conn.users.push(user),
                     }
                 }
+                self.sync_images();
             }
             ClientUpdate::VoiceJoined {
                 channel_id,
@@ -2505,6 +2537,16 @@ impl EntmootApp {
                     conn.saves.insert(attachment_id, SaveState::Failed(error));
                 }
             }
+            ClientUpdate::AvatarChanged(image) => {
+                self.own_avatar = image.and_then(|image| {
+                    let frame = image.frames.into_iter().next()?;
+                    Some(iced::widget::image::Handle::from_rgba(
+                        image.width,
+                        image.height,
+                        frame.rgba,
+                    ))
+                });
+            }
             ClientUpdate::Error(err) => {
                 self.connecting_target = None;
                 if let Some(conn) = self.connected.as_mut() {
@@ -2560,8 +2602,8 @@ impl EntmootApp {
         let Some(conn) = self.connected.as_mut() else {
             return;
         };
-        let (inline, viewer) = conn.needed_images();
-        for hash in conn.images.sync(inline, &viewer) {
+        let (inline, others) = conn.needed_images();
+        for hash in conn.images.sync(inline, &others) {
             self.send_cmd(ClientCommand::LoadImage { hash });
         }
     }
@@ -3307,6 +3349,104 @@ mod tests {
             [ClientCommand::CancelUpload { upload_id: 20 }]
         ));
         assert!(app.error_banner.is_some());
+    }
+
+    #[test]
+    fn member_avatars_load_and_stay_until_removed() {
+        let mut app = connected_app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.cmd_tx = Some(tx);
+        let bob = |avatar: Option<BlobHash>| UserInfo {
+            id: "bob".into(),
+            display_name: "Bob".into(),
+            online: true,
+            avatar_hash: avatar.map(|hash| hash.to_string()),
+            ..UserInfo::default()
+        };
+        let load_requests = |rx: &mut mpsc::UnboundedReceiver<ClientCommand>| -> Vec<BlobHash> {
+            sent_commands(rx)
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    ClientCommand::LoadImage { hash } => Some(hash),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let _ = app.update(core_update(ClientUpdate::UsersUpdated(vec![bob(Some(
+            blob(7),
+        ))])));
+        assert_eq!(load_requests(&mut rx), vec![blob(7)]);
+        let _ = app.update(core_update(ClientUpdate::ImageLoaded {
+            hash: blob(7),
+            result: Ok(entmoot_client_core::DecodedImage {
+                width: 1,
+                height: 1,
+                frames: vec![entmoot_client_core::ImageFrame {
+                    rgba: vec![0u8; 4].into(),
+                    delay: std::time::Duration::ZERO,
+                }],
+            }),
+        }));
+        let images = |app: &EntmootApp| -> bool {
+            matches!(
+                app.connected.as_ref().unwrap().images.get(&blob(7)),
+                Some(attachments::ImageSlot::Ready(_))
+            )
+        };
+        assert!(images(&app));
+        let _ = app.view(app.main_window);
+
+        // Other changes to Bob keep his avatar; a new one replaces it.
+        let _ = app.update(core_update(ClientUpdate::UserUpdated(UserInfo {
+            online: false,
+            ..bob(Some(blob(7)))
+        })));
+        assert!(images(&app));
+        assert!(load_requests(&mut rx).is_empty());
+        let _ = app.update(core_update(ClientUpdate::UserUpdated(bob(Some(blob(8))))));
+        assert_eq!(load_requests(&mut rx), vec![blob(8)]);
+        assert!(
+            app.connected
+                .as_ref()
+                .unwrap()
+                .images
+                .get(&blob(7))
+                .is_none()
+        );
+
+        let _ = app.update(core_update(ClientUpdate::MemberLeft {
+            user_id: "bob".into(),
+        }));
+        assert!(
+            app.connected
+                .as_ref()
+                .unwrap()
+                .images
+                .get(&blob(8))
+                .is_none()
+        );
+
+        // Our own avatar is shown from the profile, connected or not.
+        let _ = app.update(core_update(ClientUpdate::AvatarChanged(Some(
+            entmoot_client_core::DecodedImage {
+                width: 1,
+                height: 1,
+                frames: vec![entmoot_client_core::ImageFrame {
+                    rgba: vec![0u8; 4].into(),
+                    delay: std::time::Duration::ZERO,
+                }],
+            },
+        ))));
+        assert!(app.own_avatar.is_some());
+        let _ = app.view(app.main_window);
+        let _ = app.update(Message::RemoveAvatar);
+        assert!(matches!(
+            sent_commands(&mut rx).as_slice(),
+            [ClientCommand::SetAvatar { path: None }]
+        ));
+        let _ = app.update(core_update(ClientUpdate::AvatarChanged(None)));
+        assert!(app.own_avatar.is_none());
     }
 
     #[test]

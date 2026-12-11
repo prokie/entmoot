@@ -589,6 +589,17 @@ impl EntmootApp {
         .width(Length::Fill)
         .style(theme::card_style);
 
+        let profile_card = container(
+            column![
+                text("Profile").size(16).color(theme::TEXT_PRIMARY),
+                self.view_avatar_picker(),
+            ]
+            .spacing(10),
+        )
+        .padding(18)
+        .width(Length::Fill)
+        .style(theme::card_style);
+
         column![
             row![
                 text("Settings").size(22).color(theme::TEXT_PRIMARY),
@@ -599,6 +610,7 @@ impl EntmootApp {
                     .on_press(Message::ToggleAudioSettings),
             ]
             .align_y(Alignment::Center),
+            profile_card,
             devices_card,
             gating_card,
             dsp_card,

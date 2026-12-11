@@ -1,6 +1,7 @@
 //! View layer: the window shell (server rail, channel sidebar, voice bar, main stage) and the
 //! screens it hosts.
 
+mod avatar;
 mod channel_dialog;
 mod chat;
 mod image_viewer;
@@ -372,12 +373,14 @@ impl EntmootApp {
                     } else if p.self_muted {
                         status_tags.push_str(" [muted]");
                     }
-                    let dot = container(Space::new().width(8).height(8))
-                        .style(theme::speaking_dot_style(speaking));
+                    let face = avatar::with_speaking_ring(
+                        avatar::member_avatar(conn, &p.user_id, &p.display_name, 18.0),
+                        speaking,
+                    );
                     voice_list = voice_list.push(
                         container(
                             row![
-                                dot,
+                                face,
                                 text(format!("{}{}", p.display_name, status_tags))
                                     .size(13)
                                     .color(if speaking {
@@ -389,7 +392,7 @@ impl EntmootApp {
                             .spacing(8)
                             .align_y(Alignment::Center),
                         )
-                        .padding([2, 22]),
+                        .padding([1, 18]),
                     );
                 }
             }
@@ -532,6 +535,7 @@ impl EntmootApp {
 
         col = col.push(
             row![
+                self.own_avatar_view(name_label, 30.0),
                 column![
                     text(name_label).size(13).color(theme::TEXT_PRIMARY),
                     text(format!("key {}", self.public_key_short))
@@ -702,6 +706,48 @@ impl EntmootApp {
             .into()
     }
 
+    /// Our avatar, `size` pixels wide, for `name`.
+    fn own_avatar_view<'a>(&self, name: &str, size: f32) -> Element<'a, Message> {
+        let seed = self
+            .connected
+            .as_ref()
+            .map_or(self.public_key_short.as_str(), |c| c.self_user.id.as_str());
+        avatar::avatar(self.own_avatar.as_ref(), seed, name, size)
+    }
+
+    /// Our avatar with buttons choosing and removing it.
+    fn view_avatar_picker(&self) -> Element<'_, Message> {
+        let name = self.display_name_input.trim();
+        let mut buttons = row![
+            button(text("Choose Image…").size(12))
+                .padding([5, 10])
+                .style(theme::toggle_button(false, false))
+                .on_press(Message::PickAvatar),
+        ]
+        .spacing(8);
+        if self.own_avatar.is_some() {
+            buttons = buttons.push(
+                button(text("Remove").size(12))
+                    .padding([5, 10])
+                    .style(theme::toggle_button(false, false))
+                    .on_press(Message::RemoveAvatar),
+            );
+        }
+        row![
+            self.own_avatar_view(if name.is_empty() { "Ent" } else { name }, 56.0),
+            column![
+                buttons,
+                text("Shown on every server you join. The middle square of the image is used.")
+                    .size(11)
+                    .color(theme::TEXT_MUTED),
+            ]
+            .spacing(6),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
     fn view_join_panel(&self) -> Element<'_, Message> {
         let connect_label = match &self.connecting_target {
             Some(target) => format!("Connecting to {target}…"),
@@ -740,6 +786,8 @@ impl EntmootApp {
             text_input("Your display name", &self.display_name_input)
                 .on_input(Message::DisplayNameChanged)
                 .padding(10),
+            text("Avatar").size(12).color(theme::TEXT_MUTED),
+            self.view_avatar_picker(),
             text("Server / Invite URI")
                 .size(12)
                 .color(theme::TEXT_MUTED),

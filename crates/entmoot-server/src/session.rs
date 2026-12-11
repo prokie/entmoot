@@ -20,11 +20,11 @@ use entmoot_proto::wire::{
     ErrorResponse, JoinVoiceResponse, LeaveServerResponse, LeaveVoiceResponse,
     ListChannelsResponse, ListMessagesResponse, ListUsersResponse, MarkReadResponse, MemberLeft,
     MessageDeleted, Pong, ReactionsUpdated, Role, SendMessageResponse, ServerAuthResponse,
-    ServerChallenge, ServerEnvelope, SetVoiceStateResponse, StartVideoStreamResponse,
-    StopVideoStreamResponse, SubscribeVideoResponse, ToggleReactionResponse,
-    UnsubscribeVideoResponse, UpdateChannelResponse, VideoCodec, VideoStreamKind,
-    VoiceChannelParticipants, VoiceRoomEvent, chat_event, client_envelope, server_auth_response,
-    server_envelope,
+    ServerChallenge, ServerEnvelope, SetAvatarResponse, SetVoiceStateResponse,
+    StartVideoStreamResponse, StopVideoStreamResponse, SubscribeVideoResponse,
+    ToggleReactionResponse, UnsubscribeVideoResponse, UpdateChannelResponse, VideoCodec,
+    VideoStreamKind, VoiceChannelParticipants, VoiceRoomEvent, chat_event, client_envelope,
+    server_auth_response, server_envelope,
 };
 use entmoot_sfu::{
     DatagramSendError, DatagramSink, JoinVoicePeer, SfuError, SfuRegistry, StartVideoStreamParams,
@@ -35,6 +35,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::attachments::resolve_attachments;
+use crate::avatars::{AvatarError, set_avatar};
 use crate::blob_transfer::run_blob_streams;
 use crate::blobs::BlobStore;
 use crate::channels::{ChannelDirectory, ChannelError, ChannelUpdate};
@@ -789,6 +790,25 @@ async fn control_loop(
                 }
             }
 
+            Some(client_envelope::Payload::SetAvatar(req)) => {
+                match set_avatar(&state.blobs, &state.db, &user.id, req.image_hash.as_deref()).await
+                {
+                    Ok(change) => {
+                        if change.changed {
+                            info!(user_id = %user.id, avatar = ?change.avatar_hash, "avatar changed");
+                            state
+                                .roster
+                                .set_avatar(&user.id, change.avatar_hash.clone())
+                                .await;
+                        }
+                        server_envelope::Payload::SetAvatar(SetAvatarResponse {
+                            avatar_hash: change.avatar_hash,
+                        })
+                    }
+                    Err(e) => avatar_err_payload(&user.id, e),
+                }
+            }
+
             Some(client_envelope::Payload::LeaveServer(_)) => {
                 match state.db.leave_server(&user.id).await {
                     Ok(()) => {
@@ -1227,6 +1247,31 @@ fn chat_db_err_payload(user_id: &str, err: ChatDbError) -> server_envelope::Payl
         }
         ChatDbError::Internal(e) => {
             warn!(%user_id, error = %e, "chat storage error");
+            error_payload("INTERNAL", "internal storage error")
+        }
+    }
+}
+
+fn avatar_err_payload(user_id: &str, err: AvatarError) -> server_envelope::Payload {
+    match err {
+        AvatarError::InvalidHash(msg) => {
+            debug!(%user_id, reason = %msg, "rejected avatar image hash");
+            error_payload("INVALID_ARGUMENT", format!("image: {msg}"))
+        }
+        AvatarError::NotUploaded => error_payload("NOT_FOUND", "the image was not uploaded"),
+        AvatarError::NotAnImage => {
+            debug!(%user_id, "rejected avatar that is not an image");
+            error_payload(
+                "INVALID_ARGUMENT",
+                "the avatar must be a PNG, JPEG, GIF or WebP image",
+            )
+        }
+        AvatarError::QuotaExceeded => {
+            warn!(%user_id, "no room under the blob quota for an avatar");
+            error_payload("QUOTA_EXCEEDED", "the server has no room for more files")
+        }
+        AvatarError::Internal(e) => {
+            warn!(%user_id, error = %e, "failed to set an avatar");
             error_payload("INTERNAL", "internal storage error")
         }
     }

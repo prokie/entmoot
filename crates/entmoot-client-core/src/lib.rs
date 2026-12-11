@@ -5,6 +5,7 @@
 //! full-duplex voice-call engine, completely decoupled from any UI framework.
 
 pub mod attachments;
+pub mod avatar;
 pub mod blobs;
 pub mod client;
 pub mod identity;

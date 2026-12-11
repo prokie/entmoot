@@ -261,9 +261,9 @@ pub enum ImageSlot {
     Failed,
 }
 
-/// Decoded images by blob: the thumbnails in the visible channel and the full image open in the
-/// viewer. Others are dropped to keep memory bounded, and so are the frames of inline
-/// animations past [`INLINE_ANIMATION_BUDGET`].
+/// Decoded images by blob: the thumbnails in the visible channel, the full image open in the
+/// viewer, and members' avatars. Others are dropped to keep memory bounded, and so are the
+/// frames of inline animations past [`INLINE_ANIMATION_BUDGET`].
 #[derive(Debug)]
 pub struct ImageCache {
     slots: HashMap<BlobHash, ImageSlot>,
@@ -290,15 +290,16 @@ impl ImageCache {
         self.slots.get(hash)
     }
 
-    /// Keeps only the images needed: thumbnails shown `inline` (newest message first) and the
-    /// `viewer`'s images. Returns those not asked for yet, now marked as loading.
-    pub fn sync(&mut self, inline: Vec<BlobHash>, viewer: &[BlobHash]) -> Vec<BlobHash> {
+    /// Keeps only the images needed: thumbnails shown `inline` (newest message first) and
+    /// `others` (the viewer's images and avatars). Returns those not asked for yet, now marked
+    /// as loading.
+    pub fn sync(&mut self, inline: Vec<BlobHash>, others: &[BlobHash]) -> Vec<BlobHash> {
         let mut seen = HashSet::new();
         self.inline = inline
             .into_iter()
             .filter(|hash| seen.insert(*hash))
             .collect();
-        let needed: HashSet<BlobHash> = self.inline.iter().chain(viewer).copied().collect();
+        let needed: HashSet<BlobHash> = self.inline.iter().chain(others).copied().collect();
         self.slots.retain(|hash, _| needed.contains(hash));
         let mut missing: Vec<BlobHash> = needed
             .into_iter()

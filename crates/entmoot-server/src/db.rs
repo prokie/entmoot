@@ -51,6 +51,15 @@ pub struct AttachmentDraft {
     pub image: Option<BlobImageRow>,
 }
 
+/// A member's avatar and the uploaded image it was made from (see [`Database::avatar`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AvatarRow {
+    /// The avatar's blob.
+    pub avatar_hash: Option<String>,
+    /// The uploaded image's blob, which may since have been deleted.
+    pub source_hash: Option<String>,
+}
+
 /// Domain errors returned by chat database operations, mapped directly to wire error codes.
 #[derive(Debug)]
 pub enum ChatDbError {
@@ -94,6 +103,8 @@ pub struct UserRow {
     pub display_name: String,
     pub role: Role,
     pub created_at_ms: i64,
+    /// Blob of their avatar, if they set one.
+    pub avatar_hash: Option<String>,
 }
 
 impl UserRow {
@@ -104,6 +115,7 @@ impl UserRow {
             display_name: self.display_name.clone(),
             role: self.role as i32,
             online,
+            avatar_hash: self.avatar_hash.clone(),
         }
     }
 }
@@ -232,7 +244,7 @@ impl Database {
     /// members.
     pub async fn find_user_by_pubkey(&self, pubkey: &[u8]) -> anyhow::Result<Option<UserRow>> {
         let row = sqlx::query(
-            "SELECT id, public_key, display_name, role, created_at_ms \
+            "SELECT id, public_key, display_name, role, created_at_ms, avatar_blob_hash \
              FROM users WHERE public_key = ?1 AND left_at_ms IS NULL",
         )
         .bind(pubkey)
@@ -255,10 +267,36 @@ impl Database {
         Ok(())
     }
 
+    /// The avatar of `user_id`, and the image it was made from.
+    pub async fn avatar(&self, user_id: &str) -> Result<AvatarRow, sqlx::Error> {
+        let row =
+            sqlx::query("SELECT avatar_blob_hash, avatar_source_hash FROM users WHERE id = ?1")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.map_or_else(AvatarRow::default, |r| AvatarRow {
+            avatar_hash: r.get("avatar_blob_hash"),
+            source_hash: r.get("avatar_source_hash"),
+        }))
+    }
+
+    /// Sets the avatar of `user_id`; both hashes `None` removes it.
+    pub async fn set_avatar(&self, user_id: &str, avatar: &AvatarRow) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE users SET avatar_blob_hash = ?1, avatar_source_hash = ?2 WHERE id = ?3",
+        )
+        .bind(&avatar.avatar_hash)
+        .bind(&avatar.source_hash)
+        .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Lists the server's members, leaving out people who left.
     pub async fn list_users(&self) -> anyhow::Result<Vec<UserRow>> {
         let rows = sqlx::query(
-            "SELECT id, public_key, display_name, role, created_at_ms \
+            "SELECT id, public_key, display_name, role, created_at_ms, avatar_blob_hash \
              FROM users WHERE left_at_ms IS NULL ORDER BY role DESC, display_name ASC",
         )
         .fetch_all(&self.pool)
@@ -528,7 +566,7 @@ impl Database {
              ON CONFLICT (public_key) DO UPDATE SET \
                  display_name = excluded.display_name, role = excluded.role, left_at_ms = NULL \
              WHERE users.left_at_ms IS NOT NULL \
-             RETURNING id, created_at_ms",
+             RETURNING id, created_at_ms, avatar_blob_hash",
         )
         .bind(Ulid::generate().to_string())
         .bind(pubkey)
@@ -550,6 +588,7 @@ impl Database {
             display_name: display_name.to_string(),
             role: invite.role,
             created_at_ms: registered.get("created_at_ms"),
+            avatar_hash: registered.get("avatar_blob_hash"),
         }))
     }
 
@@ -1098,6 +1137,7 @@ fn row_to_user(row: &sqlx::sqlite::SqliteRow) -> UserRow {
         display_name: row.get("display_name"),
         role: Role::try_from(role_i32).unwrap_or(Role::Member),
         created_at_ms: row.get("created_at_ms"),
+        avatar_hash: row.get("avatar_blob_hash"),
     }
 }
 

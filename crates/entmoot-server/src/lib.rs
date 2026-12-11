@@ -1,4 +1,5 @@
 pub mod attachments;
+pub mod avatars;
 pub mod blob_gc;
 mod blob_transfer;
 pub mod blobs;

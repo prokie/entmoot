@@ -12,6 +12,7 @@ use entmoot_net::tls::{TlsTrustMode, peer_leaf_fingerprint};
 use entmoot_net::transport::{build_client_config, create_client_endpoint};
 use entmoot_proto::PROTOCOL_VERSION;
 use entmoot_proto::auth::AUTH_NONCE_LEN;
+use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::media::{AudioPacketHeader, MediaHeaderError, VideoFrameHeader, VideoGopHeader};
 use entmoot_proto::wire::{
@@ -21,7 +22,7 @@ use entmoot_proto::wire::{
     JoinVoiceRequest, JoinVoiceResponse, LeaveServerRequest, LeaveVoiceRequest,
     ListChannelsRequest, ListMessagesRequest, ListUsersRequest, MarkReadRequest, NewAttachment,
     Ping, ReactionSummary, ReadStateInfo, RequestKeyframe, Role, SendMessageRequest,
-    ServerAuthResponse, ServerChallenge, ServerEnvelope, SetVoiceStateRequest,
+    ServerAuthResponse, ServerChallenge, ServerEnvelope, SetAvatarRequest, SetVoiceStateRequest,
     StartVideoStreamRequest, StopVideoStreamRequest, SubscribeVideoRequest, ToggleReactionRequest,
     UnsubscribeVideoRequest, UpdateChannelRequest, UserInfo, VideoStreamInfo,
     VoiceChannelParticipants, VoiceRoomEvent, client_envelope, server_auth_response,
@@ -722,6 +723,26 @@ impl ClientSession {
             server_envelope::Payload::LeaveServer(_) => Ok(()),
             other => Err(ClientError::UnexpectedResponse(format!(
                 "expected LeaveServerResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Sets our avatar from the uploaded image `image` (see [`BlobTransport::upload`]), or removes
+    /// it when that is `None`, and returns the avatar's blob. Rejected with `NOT_FOUND` if the
+    /// image was not uploaded, unless it is the image the current avatar was made from.
+    pub async fn set_avatar(
+        &mut self,
+        image: Option<BlobHash>,
+    ) -> Result<Option<String>, ClientError> {
+        match self
+            .request(client_envelope::Payload::SetAvatar(SetAvatarRequest {
+                image_hash: image.map(|hash| hash.to_string()),
+            }))
+            .await?
+        {
+            server_envelope::Payload::SetAvatar(resp) => Ok(resp.avatar_hash),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected SetAvatarResponse, got {other:?}"
             ))),
         }
     }

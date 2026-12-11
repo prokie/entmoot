@@ -5,6 +5,7 @@ use entmoot_proto::wire::{VideoCodec, VideoStreamInfo, VideoStreamKind};
 use iced::widget::{Column, Space, button, column, container, row, slider, text};
 use iced::{Alignment, Element, Length};
 
+use super::avatar;
 use crate::{ConnectedServerState, EntmootApp, LocalVideoState, Message, theme};
 
 impl EntmootApp {
@@ -60,8 +61,10 @@ impl EntmootApp {
 
             card_col = card_col.push(
                 row![
-                    container(Space::new().width(10).height(10))
-                        .style(theme::speaking_dot_style(speaking)),
+                    avatar::with_speaking_ring(
+                        avatar::member_avatar(conn, &p.user_id, &p.display_name, 40.0),
+                        speaking,
+                    ),
                     text(title_text).size(16).color(theme::TEXT_PRIMARY),
                     Space::new().width(Length::Fill),
                     status_label,
