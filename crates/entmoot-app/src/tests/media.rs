@@ -1,0 +1,487 @@
+//! Voice, video streaming, popout, fullscreen, and voice-user drag tests.
+
+use entmoot_client_core::{ClientCommand, ClientUpdate, VideoFrameSlot};
+use entmoot_proto::wire::{
+    ChannelInfo, ChannelKind, Role, UserInfo, VideoStreamInfo, VideoStreamKind, VoiceParticipant,
+};
+use iced::keyboard::{self, Key, Location};
+use tokio::sync::mpsc;
+
+use super::{connected_app, core_update, joined_lounge, sent_commands, watching};
+use crate::video_stage::{VideoLayout, VideoStageState};
+use crate::{ConnectedServerState, EntmootApp, FullscreenState, LocalVideoState, Message};
+
+#[test]
+fn viewers_of_our_streams_are_named_until_they_stop() {
+    let mut app = connected_app();
+    let live = |track_id| LocalVideoState::Live {
+        info: VideoStreamInfo {
+            video_track_id: track_id,
+            ..VideoStreamInfo::default()
+        },
+        backend_label: String::new(),
+        preview: VideoFrameSlot::default(),
+        hidden: false,
+    };
+    let viewers = |track_id, ids: &[&str]| {
+        core_update(ClientUpdate::StreamViewersUpdated {
+            track_id,
+            user_ids: ids.iter().map(|id| id.to_string()).collect(),
+        })
+    };
+    {
+        let conn = app.connected.as_mut().unwrap();
+        conn.screen_share = live(1);
+        conn.webcam = live(2);
+        conn.voice_participants = ["bob", "alice"]
+            .into_iter()
+            .map(|name| VoiceParticipant {
+                user_id: format!("id-{name}"),
+                display_name: name.into(),
+                ..VoiceParticipant::default()
+            })
+            .collect();
+    }
+    fn conn(app: &EntmootApp) -> &ConnectedServerState {
+        app.connected.as_ref().unwrap()
+    }
+    assert_eq!(
+        conn(&app).own_viewer_names(),
+        None,
+        "the server has not said"
+    );
+
+    let _ = app.update(viewers(1, &[]));
+    assert_eq!(conn(&app).own_viewer_names(), Some(Vec::new()));
+    let _ = app.update(viewers(1, &["id-bob", "id-alice"]));
+    let _ = app.update(viewers(2, &["id-bob", "id-carol"]));
+    assert_eq!(
+        conn(&app).stream_viewer_names(1),
+        Some(vec!["alice".to_string(), "bob".to_string()])
+    );
+    assert_eq!(
+        conn(&app).own_viewer_names(),
+        Some(vec!["alice".into(), "bob".into(), "id-carol".into()]),
+        "each viewer once, by name where known"
+    );
+
+    let _ = app.update(core_update(ClientUpdate::ScreenShareStopped));
+    assert_eq!(conn(&app).stream_viewer_names(1), None);
+    assert_eq!(
+        conn(&app).own_viewer_names(),
+        Some(vec!["bob".into(), "id-carol".into()])
+    );
+}
+
+#[test]
+fn fullscreen_toggles_and_ends_with_the_stream() {
+    let mut app = connected_app();
+    let main = app.main_window;
+    let _ = app.update(Message::ToggleStreamFullscreen(7));
+    assert_eq!(
+        app.fullscreen, None,
+        "only an active video stream goes fullscreen"
+    );
+
+    let _ = app.update(watching(7));
+    let _ = app.update(Message::ToggleStreamFullscreen(7));
+    assert_eq!(
+        app.fullscreen,
+        Some(FullscreenState {
+            track_id: 7,
+            window: main
+        })
+    );
+    assert!(app.view_fullscreen_stream(main).is_some());
+    let _ = app.update(Message::ToggleStreamFullscreen(7));
+    assert_eq!(app.fullscreen, None, "toggling again leaves fullscreen");
+
+    let _ = app.update(Message::ToggleStreamFullscreen(7));
+    let _ = app.update(core_update(ClientUpdate::VideoStreamUnwatched {
+        track_id: 7,
+    }));
+    assert_eq!(app.fullscreen, None, "the stream ending leaves fullscreen");
+    assert!(app.view_fullscreen_stream(main).is_none());
+}
+
+#[test]
+fn voice_bitrate_follows_the_core_and_notes_a_channel_cap() {
+    let mut app = connected_app();
+    let lounge = ChannelInfo {
+        id: "lounge".into(),
+        name: "Lounge".into(),
+        kind: ChannelKind::ChannelVoice as i32,
+        position: 0,
+        bitrate_cap_kbps: 96,
+        afk_timeout_secs: 0,
+    };
+    let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![lounge])));
+    app.bitrate_kbps = 192;
+    let _ = app.update(core_update(ClientUpdate::VoiceJoined {
+        channel_id: "lounge".into(),
+        assigned_track_id: 1,
+        participants: Vec::new(),
+        active_streams: Vec::new(),
+        active_speakers: Vec::new(),
+        bitrate_kbps: 96,
+    }));
+    let conn = app.connected.as_ref().unwrap();
+    assert_eq!(conn.voice_bitrate_kbps, 96);
+    assert!(app.view_bitrate_cap_note().is_some());
+
+    // A preferred bitrate under the cap is sent as is.
+    app.bitrate_kbps = 64;
+    let _ = app.update(core_update(ClientUpdate::VoiceBitrateChanged(64)));
+    assert_eq!(app.connected.as_ref().unwrap().voice_bitrate_kbps, 64);
+    assert!(app.view_bitrate_cap_note().is_none());
+}
+
+#[test]
+fn escape_leaves_fullscreen() {
+    let mut app = connected_app();
+    let _ = app.update(watching(7));
+    let _ = app.update(Message::ToggleStreamFullscreen(7));
+    let escape = Key::Named(keyboard::key::Named::Escape);
+    let _ = app.update(Message::KeyboardEvent(keyboard::Event::KeyPressed {
+        key: escape.clone(),
+        modified_key: escape,
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    }));
+    assert_eq!(app.fullscreen, None);
+}
+
+#[test]
+fn popout_opens_docks_and_closes_when_streams_end() {
+    let mut app = connected_app();
+    // Cannot open popout when no video tiles exist.
+    let _ = app.update(Message::OpenPopoutWindow);
+    assert_eq!(app.popout_window, None);
+
+    let _ = app.update(watching(7));
+    let _ = app.update(watching(8));
+    let _ = app.update(Message::OpenPopoutWindow);
+    let popout = app.popout_window.expect("popout window should open");
+    assert_ne!(popout, app.main_window);
+
+    // Pin always-on-top toggles cleanly.
+    let _ = app.update(Message::TogglePopoutOnTop);
+    assert!(app.popout_on_top);
+
+    // Docking closes the popout and clears always-on-top.
+    let _ = app.update(Message::ClosePopoutWindow);
+    assert_eq!(app.popout_window, None);
+    assert!(!app.popout_on_top);
+
+    // Re-opening and ending all streams auto-closes the popout.
+    let _ = app.update(Message::OpenPopoutWindow);
+    assert!(app.popout_window.is_some());
+    let _ = app.update(core_update(ClientUpdate::VideoStreamUnwatched {
+        track_id: 7,
+    }));
+    assert!(
+        app.popout_window.is_some(),
+        "popout stays open while another stream remains"
+    );
+    let _ = app.update(core_update(ClientUpdate::VideoStreamUnwatched {
+        track_id: 8,
+    }));
+    assert_eq!(
+        app.popout_window, None,
+        "popout auto-closes when the last stream ends"
+    );
+}
+
+#[test]
+fn popout_fullscreen_targets_popout_window_and_clears_on_close() {
+    let mut app = connected_app();
+    let _ = app.update(watching(11));
+    let _ = app.update(watching(12));
+    let _ = app.update(Message::PopOutStream(12));
+
+    let popout = app.popout_window.expect("popout should open");
+    assert_eq!(app.video_stage.layout, VideoLayout::Spotlight);
+    assert_eq!(app.video_stage.spotlight_track, Some(12));
+
+    let _ = app.update(Message::ToggleStreamFullscreen(12));
+    assert_eq!(
+        app.fullscreen,
+        Some(FullscreenState {
+            track_id: 12,
+            window: popout
+        })
+    );
+    assert!(app.view_fullscreen_stream(popout).is_some());
+    assert!(app.view_fullscreen_stream(app.main_window).is_none());
+
+    // Closing the popout via OS close button clears both popout and its fullscreen state.
+    let _ = app.update(Message::WindowClosed(popout));
+    assert_eq!(app.popout_window, None);
+    assert_eq!(app.fullscreen, None);
+}
+
+#[test]
+fn leaving_voice_resets_video_stage_and_closes_popout() {
+    let mut app = connected_app();
+    let _ = app.update(watching(1));
+    let _ = app.update(watching(2));
+    let _ = app.update(Message::SpotlightStream(2));
+    let _ = app.update(Message::ToggleFilmstrip);
+    let _ = app.update(Message::OpenPopoutWindow);
+
+    let _ = app.update(core_update(ClientUpdate::VoiceLeft));
+    assert_eq!(app.popout_window, None);
+    assert_eq!(app.video_stage, VideoStageState::default());
+    assert_eq!(app.fullscreen, None);
+}
+
+#[test]
+fn views_and_titles_render_for_grid_spotlight_popout_and_fullscreen() {
+    let mut app = connected_app();
+    let _ = app.update(watching(1));
+    let _ = app.update(watching(2));
+    let _ = app.update(watching(3));
+
+    // Main window renders in Grid and Spotlight + Filmstrip modes.
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::SetVideoLayout(VideoLayout::Spotlight));
+    assert_eq!(app.video_stage.spotlight_track, Some(1));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::SpotlightStream(3));
+    assert_eq!(app.video_stage.spotlight_track, Some(3));
+    let _ = app.update(Message::ToggleFilmstrip);
+    let _ = app.view(app.main_window);
+
+    // Popout window renders in Spotlight, Grid, and Fullscreen modes with a distinct title.
+    let _ = app.update(Message::OpenPopoutWindow);
+    let popout = app.popout_window.expect("popout should open");
+    assert!(app.title(popout).contains("Entmoot"));
+    assert_ne!(app.title(popout), app.title(app.main_window));
+    let _ = app.view(app.main_window);
+    let _ = app.view(popout);
+
+    let _ = app.update(Message::SetVideoLayout(VideoLayout::Grid));
+    let _ = app.view(popout);
+
+    let _ = app.update(Message::ToggleStreamFullscreen(2));
+    let _ = app.view(popout);
+}
+
+#[test]
+fn own_streams_can_be_hidden_and_shown_without_stopping() {
+    let mut app = connected_app();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+    let _ = app.update(joined_lounge());
+
+    let self_id = app.connected.as_ref().unwrap().self_user.id.clone();
+    let screen_info = VideoStreamInfo {
+        video_track_id: 10,
+        owner_user_id: self_id.clone(),
+        owner_display_name: "Me".into(),
+        kind: VideoStreamKind::VideoStreamScreen as i32,
+        ..VideoStreamInfo::default()
+    };
+    let cam_info = VideoStreamInfo {
+        video_track_id: 20,
+        owner_user_id: self_id,
+        owner_display_name: "Me".into(),
+        kind: VideoStreamKind::VideoStreamWebcam as i32,
+        ..VideoStreamInfo::default()
+    };
+    let _ = app.update(core_update(ClientUpdate::ScreenShareStarted {
+        info: screen_info.clone(),
+        backend_label: "test".into(),
+        preview: VideoFrameSlot::default(),
+    }));
+    let _ = app.update(core_update(ClientUpdate::WebcamStarted {
+        info: cam_info.clone(),
+        backend_label: "test".into(),
+        preview: VideoFrameSlot::default(),
+    }));
+    let _ = app.update(core_update(ClientUpdate::VideoStreamsUpdated(vec![
+        screen_info.clone(),
+        cam_info.clone(),
+    ])));
+    let _ = app.update(core_update(ClientUpdate::StreamViewersUpdated {
+        track_id: 10,
+        user_ids: vec!["alice".into()],
+    }));
+    sent_commands(&mut rx);
+
+    assert_eq!(
+        app.active_video_tracks(),
+        [
+            (10, VideoStreamKind::VideoStreamScreen),
+            (20, VideoStreamKind::VideoStreamWebcam),
+        ]
+    );
+    assert!(app.find_video_slot(10).is_some());
+    assert!(!app.connected.as_ref().unwrap().has_hidden_own_stream());
+
+    // Enter spotlight + fullscreen on our screen share, and open popout.
+    let _ = app.update(Message::SpotlightStream(10));
+    let _ = app.update(Message::OpenPopoutWindow);
+    let _ = app.update(Message::ToggleStreamFullscreen(10));
+    assert!(app.fullscreen.is_some());
+    assert!(app.popout_window.is_some());
+
+    // Hide screen share: leaves fullscreen, moves spotlight to webcam, keeps stream live and
+    // sends no stop command to the core.
+    let _ = app.update(Message::SetOwnStreamHidden {
+        track_id: 10,
+        hidden: true,
+    });
+    assert!(sent_commands(&mut rx).is_empty());
+    assert_eq!(app.fullscreen, None);
+    assert_eq!(
+        app.active_video_tracks(),
+        [(20, VideoStreamKind::VideoStreamWebcam)]
+    );
+    assert_eq!(app.video_stage.spotlight_track, Some(20));
+    assert!(app.find_video_slot(10).is_none());
+    assert!(app.popout_window.is_some());
+    let conn = app.connected.as_ref().unwrap();
+    assert!(matches!(
+        conn.screen_share,
+        LocalVideoState::Live { hidden: true, .. }
+    ));
+    assert!(conn.has_hidden_own_stream());
+    assert_eq!(conn.own_viewer_names(), Some(vec!["alice".into()]));
+    let _ = app.view(app.main_window);
+
+    // Hiding the remaining webcam closes the empty popout window.
+    let _ = app.update(Message::SetOwnStreamHidden {
+        track_id: 20,
+        hidden: true,
+    });
+    assert!(app.active_video_tracks().is_empty());
+    assert_eq!(app.popout_window, None);
+    let _ = app.view(app.main_window);
+
+    // Showing screen share brings its tile and slot back.
+    let _ = app.update(Message::SetOwnStreamHidden {
+        track_id: 10,
+        hidden: false,
+    });
+    assert_eq!(
+        app.active_video_tracks(),
+        [(10, VideoStreamKind::VideoStreamScreen)]
+    );
+    assert!(app.find_video_slot(10).is_some());
+    let _ = app.view(app.main_window);
+}
+
+#[test]
+fn dragging_voice_users_moves_them_or_joins_for_self() {
+    let mut app = connected_app();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+
+    let voice = |id: &str, name: &str| ChannelInfo {
+        id: id.into(),
+        name: name.into(),
+        kind: ChannelKind::ChannelVoice as i32,
+        ..ChannelInfo::default()
+    };
+    let user = |id: &str, name: &str, role: Role| UserInfo {
+        id: id.into(),
+        display_name: name.into(),
+        role: role as i32,
+        online: true,
+        ..UserInfo::default()
+    };
+    {
+        let conn = app.connected.as_mut().unwrap();
+        conn.self_user = user("me", "Ada", Role::Admin);
+        conn.channels = vec![voice("lounge", "Lounge"), voice("gaming", "Gaming")];
+        conn.users = vec![
+            user("me", "Ada", Role::Admin),
+            user("bob", "Bob", Role::Member),
+            user("olive", "Olive", Role::Owner),
+        ];
+        conn.active_voice_channel = Some("lounge".into());
+        conn.voice_participants = vec![
+            VoiceParticipant {
+                user_id: "me".into(),
+                display_name: "Ada".into(),
+                voice_track_id: 1,
+                ..VoiceParticipant::default()
+            },
+            VoiceParticipant {
+                user_id: "bob".into(),
+                display_name: "Bob".into(),
+                voice_track_id: 2,
+                ..VoiceParticipant::default()
+            },
+            VoiceParticipant {
+                user_id: "olive".into(),
+                display_name: "Olive".into(),
+                voice_track_id: 3,
+                ..VoiceParticipant::default()
+            },
+        ];
+    }
+    sent_commands(&mut rx);
+
+    // Admin cannot drag an Owner.
+    let _ = app.update(Message::VoiceUserDragStarted {
+        user_id: "olive".into(),
+        from_channel_id: "lounge".into(),
+    });
+    assert!(app.connected.as_ref().unwrap().voice_user_drag.is_none());
+
+    // Dragging Bob onto Gaming sends MoveVoiceUser.
+    let _ = app.update(Message::VoiceUserDragStarted {
+        user_id: "bob".into(),
+        from_channel_id: "lounge".into(),
+    });
+    let _ = app.update(Message::VoiceUserDragOver("gaming".into()));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::VoiceUserDropped);
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::MoveVoiceUser {
+            user_id,
+            target_channel_id,
+        }] if user_id == "bob" && target_channel_id == "gaming"
+    ));
+
+    // Leaving the target channel before dropping cancels without sending a command.
+    let _ = app.update(Message::VoiceUserDragStarted {
+        user_id: "bob".into(),
+        from_channel_id: "lounge".into(),
+    });
+    let _ = app.update(Message::VoiceUserDragOver("gaming".into()));
+    let _ = app.update(Message::VoiceUserDragLeave("gaming".into()));
+    let _ = app.update(Message::VoiceUserDropped);
+    assert!(sent_commands(&mut rx).is_empty());
+
+    // Dragging yourself onto another voice channel sends JoinVoice (works for Members too).
+    app.connected.as_mut().unwrap().self_user.role = Role::Member as i32;
+    assert!(!app.connected.as_ref().unwrap().can_move_voice_user("bob"));
+    assert!(app.connected.as_ref().unwrap().can_move_voice_user("me"));
+    let _ = app.update(Message::VoiceUserDragStarted {
+        user_id: "me".into(),
+        from_channel_id: "lounge".into(),
+    });
+    let _ = app.update(Message::VoiceUserDragOver("gaming".into()));
+    let _ = app.update(Message::VoiceUserDropped);
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::JoinVoice { channel_id }] if channel_id == "gaming"
+    ));
+
+    // MovedInVoice shows a toast naming who moved us and where.
+    let _ = app.update(core_update(ClientUpdate::MovedInVoice {
+        channel_id: "gaming".into(),
+        by_user_id: "olive".into(),
+    }));
+    assert_eq!(
+        app.status_toast.as_ref().map(|t| t.text.as_str()),
+        Some("Olive moved you to Gaming.")
+    );
+}

@@ -4,9 +4,9 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use entmoot_audio::{NoiseSuppressionMode, SoundEffect};
 use entmoot_client_core::{
-    ClientCommand, ClientUpdate, PttKey, SavedInputMode, StreamQuality, UploadId,
+    ClientCommand, ClientUpdate, NoiseSuppressionMode, PttKey, SavedInputMode, SoundEffect,
+    StreamQuality, UploadId,
 };
 use entmoot_proto::wire::{AttachmentInfo, ChannelKind, Role, VideoStreamKind};
 use iced::keyboard;

@@ -6,8 +6,10 @@
 //! sliders with their value right-aligned at a fixed width, and solid green kept for a page's
 //! main action.
 
-use entmoot_audio::{AudioDeviceKind, NoiseSuppressionMode, SoundEffect};
-use entmoot_client_core::{PttKey, PttStatus, SavedInputMode, StreamQuality};
+use entmoot_client_core::{
+    AudioDeviceKind, NoiseSuppressionMode, PttKey, PttStatus, SavedInputMode, SoundEffect,
+    StreamQuality,
+};
 use entmoot_proto::MAX_DISPLAY_NAME_CHARS;
 use entmoot_proto::wire::VideoStreamKind;
 use iced::widget::{

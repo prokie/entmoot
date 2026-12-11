@@ -572,15 +572,14 @@ fn run_playback_loop(
                 break;
             }
         };
-        if avail_frames == 0 {
+        let max_frames = scratch.len() / block_align;
+        let frames_to_write = avail_frames.min(max_frames);
+        if frames_to_write == 0 {
             continue;
         }
 
-        let total_bytes = avail_frames * block_align;
-        if scratch.len() < total_bytes {
-            scratch.resize(total_bytes, 0);
-        }
-        let needed_samples = avail_frames * channels;
+        let total_bytes = frames_to_write * block_align;
+        let needed_samples = frames_to_write * channels;
         let available = consumer.slots();
         let to_read = needed_samples.min(available) / channels * channels;
         if to_read < needed_samples {

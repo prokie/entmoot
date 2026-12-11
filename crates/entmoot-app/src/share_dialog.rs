@@ -2,8 +2,10 @@
 
 use std::fmt;
 
-use entmoot_audio::{AudioAppSource, SYSTEM_AUDIO_SOURCE_ID};
-use entmoot_client_core::{CaptureSourceKind, CaptureTargetInfo, ScreenShareConfig, StreamQuality};
+use entmoot_client_core::{
+    AudioAppSource, CaptureSourceKind, CaptureTargetInfo, SYSTEM_AUDIO_SOURCE_ID,
+    ScreenShareConfig, StreamQuality,
+};
 
 /// Which category of Windows capture target is shown in the Share Screen dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

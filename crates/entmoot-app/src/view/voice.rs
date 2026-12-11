@@ -805,8 +805,7 @@ pub(super) fn kind_label(kind: VideoStreamKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use entmoot_audio::{JitterStats, TrackActivity};
-    use entmoot_client_core::RemoteTrackTelemetry;
+    use entmoot_client_core::{JitterStats, RemoteTrackTelemetry, TrackActivity};
     use iced::Size;
 
     use super::{MAX_TILE_WIDTH, MIN_TILE_WIDTH, TILE_ASPECT, TILE_SPACING, fit_tile_width};

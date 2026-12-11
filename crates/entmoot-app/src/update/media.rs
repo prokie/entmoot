@@ -1,8 +1,7 @@
 //! Voice, audio settings, Push-to-Talk, Share Screen dialog, webcam, popout, and fullscreen
 //! update handlers.
 
-use entmoot_audio::SoundEffect;
-use entmoot_client_core::{ClientCommand, PttKey, WebcamShareConfig};
+use entmoot_client_core::{ClientCommand, PttKey, SoundEffect, WebcamShareConfig};
 use iced::keyboard::{self, Key, Location};
 use iced::{Task, window};
 
