@@ -15,6 +15,13 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// ALPN protocol identifier advertised over QUIC/TLS 1.3.
 pub const ALPN_PROTOCOL: &[u8] = b"entmoot/1";
 
+/// ALPN protocol identifier for the secondary QUIC connection dedicated to video GOP streams
+/// and blob transfers on the same UDP port.
+pub const ALPN_BULK_PROTOCOL: &[u8] = b"entmoot-bulk/1";
+
+/// Length in bytes of the one-time secret token binding a bulk QUIC connection to its session.
+pub const BULK_ATTACH_TOKEN_LEN: usize = 32;
+
 /// Default UDP port for Entmoot servers.
 pub const DEFAULT_PORT: u16 = 4433;
 

@@ -13,12 +13,15 @@ pub mod soundboard;
 mod video_relay;
 mod webp_encode;
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use entmoot_net::tls::negotiated_alpn;
 use entmoot_net::transport::bind_server_endpoint;
+use entmoot_proto::ALPN_BULK_PROTOCOL;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_sfu::{EgressBudget, SfuRegistry};
 use tokio::sync::{broadcast, watch};
@@ -31,7 +34,7 @@ use crate::channels::ChannelDirectory;
 use crate::config::ServerConfig;
 use crate::db::Database;
 use crate::presence::OnlineRoster;
-use crate::session::{ServerState, handle_connection};
+use crate::session::{ServerState, handle_bulk_connection, handle_connection};
 use crate::soundboard::SoundboardDirectory;
 
 pub struct RunningServer {
@@ -143,6 +146,7 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
         auth_timeout,
         public_host: config.public_host,
         public_port: local_addr.port(),
+        pending_bulk: Mutex::new(HashMap::new()),
     });
 
     let blob_sweeper = spawn_blob_sweeper(Arc::clone(&state));
@@ -164,7 +168,13 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
                     let state = Arc::clone(&accept_state);
                     tokio::spawn(async move {
                         match incoming.await {
-                            Ok(conn) => handle_connection(conn, state).await,
+                            Ok(conn) => {
+                                if negotiated_alpn(&conn).as_deref() == Some(ALPN_BULK_PROTOCOL) {
+                                    handle_bulk_connection(conn, state).await;
+                                } else {
+                                    handle_connection(conn, state).await;
+                                }
+                            }
                             Err(e) => warn!(error = %e, "QUIC handshake failed"),
                         }
                     });

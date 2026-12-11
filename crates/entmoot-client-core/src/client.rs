@@ -14,17 +14,19 @@ use bytes::Bytes;
 use entmoot_net::NetError;
 use entmoot_net::framing::{FramingError, read_proto, write_proto};
 use entmoot_net::tls::{TlsTrustMode, peer_leaf_fingerprint};
-use entmoot_net::transport::{build_client_config, create_client_endpoint};
-use entmoot_proto::PROTOCOL_VERSION;
+use entmoot_net::transport::{
+    build_bulk_client_config, build_client_config, create_client_endpoint,
+};
 use entmoot_proto::auth::AUTH_NONCE_LEN;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::media::{AudioPacketHeader, MediaHeaderError};
 use entmoot_proto::wire::{
-    AuthErrorCode, ChannelInfo, ChatEvent, ClientAuth, ClientCapabilities, ClientEnvelope,
-    ClientHello, Ping, ReadStateInfo, ServerAuthResponse, ServerChallenge, ServerEnvelope,
-    SoundboardSoundInfo, UserInfo, VoiceChannelParticipants, VoiceRoomEvent, client_envelope,
-    server_auth_response, server_envelope,
+    AuthErrorCode, BulkAttachRequest, BulkAttachResponse, ChannelInfo, ChatEvent, ClientAuth,
+    ClientCapabilities, ClientEnvelope, ClientHello, Ping, ReadStateInfo, ServerAuthResponse,
+    ServerChallenge, ServerEnvelope, SoundboardSoundInfo, UserInfo, VoiceChannelParticipants,
+    VoiceRoomEvent, client_envelope, server_auth_response, server_envelope,
 };
+use entmoot_proto::{BULK_ATTACH_TOKEN_LEN, PROTOCOL_VERSION};
 use thiserror::Error;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -163,6 +165,7 @@ type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<ServerEnvelope>>>>;
 pub struct ClientSession {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,
+    bulk_connection: Option<quinn::Connection>,
     send: quinn::SendStream,
     pending: PendingMap,
     event_rx: mpsc::Receiver<ServerEvent>,
@@ -250,6 +253,36 @@ impl ClientSession {
                 let self_user = ok.self_user.ok_or_else(|| {
                     ClientError::UnexpectedResponse("AuthSuccess missing self_user".into())
                 })?;
+
+                let bulk_connection = match ok.bulk_token {
+                    Some(token) => {
+                        match attach_bulk_connection(
+                            &endpoint,
+                            trust,
+                            remote_addr,
+                            &uri.host,
+                            token,
+                        )
+                        .await
+                        {
+                            Ok(bulk) => {
+                                info!(
+                                    %remote_addr,
+                                    user_id = %self_user.id,
+                                    "attached bulk media QUIC connection"
+                                );
+                                Some(bulk)
+                            }
+                            Err(e) => {
+                                warn!(%remote_addr, user_id = %self_user.id, error = %e, "failed to attach bulk media QUIC connection");
+                                connection.close(0u32.into(), b"bulk attach failed");
+                                return Err(e);
+                            }
+                        }
+                    }
+                    None => None,
+                };
+
                 info!(
                     %remote_addr,
                     server_name = %ok.server_name,
@@ -262,9 +295,28 @@ impl ClientSession {
                 let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
                 let (event_tx, event_rx) = mpsc::channel(256);
                 let reader_pending = Arc::clone(&pending);
+                let reader_conn = connection.clone();
+                let reader_bulk = bulk_connection.clone();
                 let reader_task = tokio::spawn(async move {
+                    let bulk_closed = async {
+                        match reader_bulk {
+                            Some(ref bulk) => bulk.closed().await,
+                            None => std::future::pending().await,
+                        }
+                    };
+                    tokio::pin!(bulk_closed);
                     loop {
-                        match read_proto::<ServerEnvelope>(&mut recv).await {
+                        let env_res = tokio::select! {
+                            res = read_proto::<ServerEnvelope>(&mut recv) => res,
+                            err = &mut bulk_closed => {
+                                if reader_conn.close_reason().is_none() {
+                                    warn!(error = %err, "bulk QUIC connection lost; closing primary session");
+                                    reader_conn.close(0u32.into(), b"bulk connection lost");
+                                }
+                                break;
+                            }
+                        };
+                        match env_res {
                             Ok(env) if env.reply_to > 0 => {
                                 let tx = reader_pending.lock().await.remove(&env.reply_to);
                                 if let Some(tx) = tx {
@@ -350,6 +402,7 @@ impl ClientSession {
                 Ok(Self {
                     endpoint,
                     connection,
+                    bulk_connection,
                     send,
                     pending,
                     event_rx,
@@ -462,30 +515,41 @@ impl ClientSession {
         }
     }
 
-    /// Returns a snapshot of the QUIC path to the server, shared by voice, video and control.
+    /// Returns a snapshot of the primary QUIC path (voice datagrams and control RPCs).
     pub fn path_telemetry(&self) -> PathTelemetry {
-        let stats = self.connection.stats();
-        PathTelemetry {
-            rtt: stats.path.rtt,
-            cwnd: stats.path.cwnd,
-            congestion_events: stats.path.congestion_events,
-            sent_packets: stats.path.sent_packets,
-            lost_packets: stats.path.lost_packets,
-            tx_bytes: stats.udp_tx.bytes,
-            rx_bytes: stats.udp_rx.bytes,
-        }
+        stats_to_path_telemetry(self.connection.stats())
     }
 
-    /// Returns a cloneable [`BlobTransport`] for uploads and downloads on this session's QUIC
-    /// connection.
+    /// Returns whether a dedicated secondary QUIC connection is attached for video and blobs.
+    pub fn has_bulk_connection(&self) -> bool {
+        self.bulk_connection.is_some()
+    }
+
+    /// Returns a snapshot of the secondary bulk-media QUIC path (video and blobs), if attached.
+    pub fn bulk_path_telemetry(&self) -> Option<PathTelemetry> {
+        self.bulk_connection
+            .as_ref()
+            .map(|c| stats_to_path_telemetry(c.stats()))
+    }
+
+    fn bulk_or_primary(&self) -> quinn::Connection {
+        self.bulk_connection
+            .as_ref()
+            .unwrap_or(&self.connection)
+            .clone()
+    }
+
+    /// Returns a cloneable [`BlobTransport`] for uploads and downloads, routed over the bulk
+    /// connection when attached.
     pub fn blob_transport(&self) -> BlobTransport {
-        BlobTransport::new(self.connection.clone())
+        BlobTransport::new(self.bulk_or_primary())
     }
 
-    /// Returns a cloneable [`VideoStreamTransport`] sharing this session's QUIC connection.
+    /// Returns a cloneable [`VideoStreamTransport`] for video GOP streams, routed over the bulk
+    /// connection when attached.
     pub fn video_transport(&self) -> VideoStreamTransport {
         VideoStreamTransport {
-            connection: self.connection.clone(),
+            connection: self.bulk_or_primary(),
         }
     }
 
@@ -510,6 +574,9 @@ impl ClientSession {
     pub fn initiate_close(&mut self) {
         let _ = self.send.finish();
         self.connection.close(0u32.into(), b"client disconnect");
+        if let Some(bulk) = &self.bulk_connection {
+            bulk.close(0u32.into(), b"client disconnect");
+        }
     }
 
     /// Gracefully closes the QUIC session and releases the local UDP endpoint.
@@ -578,6 +645,46 @@ pub struct PathTelemetry {
     pub tx_bytes: u64,
     /// UDP bytes received from the server.
     pub rx_bytes: u64,
+}
+
+fn stats_to_path_telemetry(stats: quinn::ConnectionStats) -> PathTelemetry {
+    PathTelemetry {
+        rtt: stats.path.rtt,
+        cwnd: stats.path.cwnd,
+        congestion_events: stats.path.congestion_events,
+        sent_packets: stats.path.sent_packets,
+        lost_packets: stats.path.lost_packets,
+        tx_bytes: stats.udp_tx.bytes,
+        rx_bytes: stats.udp_rx.bytes,
+    }
+}
+
+async fn attach_bulk_connection(
+    endpoint: &quinn::Endpoint,
+    trust: TlsTrustMode,
+    remote_addr: SocketAddr,
+    host: &str,
+    token: Vec<u8>,
+) -> Result<quinn::Connection, ClientError> {
+    if token.len() != BULK_ATTACH_TOKEN_LEN {
+        return Err(ClientError::UnexpectedResponse(format!(
+            "invalid bulk_token length {}",
+            token.len()
+        )));
+    }
+    let bulk_cfg = build_bulk_client_config(trust)?;
+    let bulk = endpoint.connect_with(bulk_cfg, remote_addr, host)?.await?;
+    let (mut send, mut recv) = bulk.open_bi().await?;
+    write_proto(&mut send, &BulkAttachRequest { token }).await?;
+    let _ = send.finish();
+    let resp: BulkAttachResponse = read_proto(&mut recv).await?;
+    if !resp.ok {
+        bulk.close(1u32.into(), b"bulk attach rejected");
+        return Err(ClientError::UnexpectedResponse(
+            "server rejected bulk media connection".into(),
+        ));
+    }
+    Ok(bulk)
 }
 
 async fn resolve_socket_addr(uri: &InviteUri) -> Result<SocketAddr, std::io::Error> {

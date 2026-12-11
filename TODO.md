@@ -20,7 +20,6 @@ Open roadmap items from [plan.md](plan.md), grouped by phase. Finished work is i
 - [ ] Stream UI polish: monitor/window picker on Windows (the app always shares the first monitor, without audio), app-audio picker (sources without a window title show as `Process <pid>`), and an include-audio toggle when watching (always on today: muting a stream only silences it locally, so its audio is still downloaded).
 - [ ] Sync stream audio to video PTS on the viewer.
 - [ ] Publisher congestion control: notice when the uplink can't keep up and lower the bitrate. The 64-frame publish queue rarely fills, because quinn accepts writes into its 32 MiB send window, so the backlog builds inside quinn until the next GOP replaces it.
-- [ ] Keep video and file transfers from delaying voice: a separate media connection on the same UDP port, or SFU egress pacing with priority queues. A full uplink's router queue can still delay voice.
 - [ ] Downscale large streams cleanly in small tiles (bilinear sampling without mipmaps aliases text when 4K is shown at a fraction of its size).
 - [ ] Milestone: 1440p60 / 4K60 at 15–35 Mbps game streaming with crisp text and per-app audio.
 
@@ -28,7 +27,6 @@ Open roadmap items from [plan.md](plan.md), grouped by phase. Finished work is i
 - [ ] Compile and test the Linux webcam backend (PipeWire Camera portal / V4L2) on Linux.
 - [ ] Optional dual-layer simulcast (source + 720p30), with per-viewer layer selection in the SFU.
 - [ ] `sfu_loadtest` example in `entmoot-sfu`.
-- [ ] Run the release workflow on GitHub (not run yet).
 - [ ] Signed updates: sign release packages with a key kept offline and embedded in the app, so a compromised GitHub account or release can't push an update. Today an update is trusted like a manual download (HTTPS and the release's checksums).
 - [ ] Packaging: Linux app (AppImage or Flatpak, which must bundle or match FFmpeg 6.1+), Windows installer and code signing (SmartScreen warns today), a published Docker image.
 - [ ] Docs: protocol spec and ADRs (`docs/`).
@@ -43,4 +41,3 @@ Open roadmap items from [plan.md](plan.md), grouped by phase. Finished work is i
 
 ## Future
 - [ ] Music bot
-- [ ] Soundboard

@@ -50,6 +50,15 @@ pub fn peer_leaf_fingerprint(conn: &quinn::Connection) -> Option<CertFingerprint
     certs.first().map(fingerprint_of_cert)
 }
 
+/// Returns the ALPN protocol negotiated during `conn`'s TLS 1.3 handshake, if any.
+pub fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
+    let data = conn.handshake_data()?;
+    let tls = data
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .ok()?;
+    tls.protocol
+}
+
 /// Loads PEM TLS credentials from disk, or generates and persists a new Ed25519 self-signed cert
 /// when neither file exists.
 ///

@@ -105,6 +105,10 @@ message AuthSuccess {
   optional string server_avatar_hash = 7;
   // Soundboard clips available on this server; later changes arrive as `soundboard_updated`.
   repeated SoundboardSoundInfo soundboard_sounds = 8;
+  // One-time 32-byte token authenticating this session's bulk (video + blob) QUIC connection
+  // on the same UDP port (`entmoot-bulk/1` ALPN). Absent on servers that multiplex everything
+  // on the primary connection.
+  optional bytes bulk_token = 9;
 }
 
 message AuthError {
@@ -117,6 +121,16 @@ message ServerAuthResponse {
     AuthSuccess ok = 1;
     AuthError err = 2;
   }
+}
+
+// Sent on the first bidirectional stream of a `entmoot-bulk/1` QUIC connection to bind it
+// to an authenticated primary session.
+message BulkAttachRequest {
+  bytes token = 1;
+}
+
+message BulkAttachResponse {
+  bool ok = 1;
 }
 
 // --- Post-auth control messages ---

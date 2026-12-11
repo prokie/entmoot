@@ -11,13 +11,13 @@ use entmoot_proto::wire::{
     ClientHello, ServerAuthResponse, ServerChallenge, SoundboardSoundInfo, VideoCodec,
     server_auth_response,
 };
-use entmoot_proto::{PROTOCOL_VERSION, is_valid_display_name};
+use entmoot_proto::{BULK_ATTACH_TOKEN_LEN, PROTOCOL_VERSION, is_valid_display_name};
 use rand::Rng;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tracing::warn;
 
 use super::events::{PresenceFeed, VoiceChannelFeed};
-use super::{ServerState, build_user_list};
+use super::{PendingBulkAttach, ServerState, build_user_list};
 use crate::db::UserRow;
 
 /// A user who passed the handshake, plus their subscriptions to the changes after the snapshot
@@ -33,6 +33,10 @@ pub(super) struct Authenticated {
     pub(super) soundboard_rx: watch::Receiver<Vec<SoundboardSoundInfo>>,
     /// Server avatar changes after the hash sent in `AuthSuccess`.
     pub(super) server_avatar_rx: watch::Receiver<Option<String>>,
+    /// One-time token registered for this session's bulk (`entmoot-bulk/1`) connection.
+    pub(super) bulk_token: [u8; BULK_ATTACH_TOKEN_LEN],
+    /// Receives the attached bulk connection and readiness ack sender once accepted.
+    pub(super) bulk_rx: oneshot::Receiver<(quinn::Connection, oneshot::Sender<()>)>,
 }
 
 /// Runs the handshake on the control stream. Returns `None` if the client was refused, after
@@ -246,7 +250,22 @@ pub(super) async fn authenticate(
         }
     };
 
-    write_proto(
+    let mut bulk_token = [0u8; BULK_ATTACH_TOKEN_LEN];
+    rand::rng().fill_bytes(&mut bulk_token);
+    let (bulk_tx, bulk_rx) = oneshot::channel();
+    state
+        .pending_bulk
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            bulk_token,
+            PendingBulkAttach {
+                user_id: user.id.clone(),
+                tx: bulk_tx,
+            },
+        );
+
+    if let Err(e) = write_proto(
         send,
         &ServerAuthResponse {
             result: Some(server_auth_response::Result::Ok(AuthSuccess {
@@ -258,10 +277,19 @@ pub(super) async fn authenticate(
                 voice_channels,
                 server_avatar_hash,
                 soundboard_sounds,
+                bulk_token: Some(bulk_token.to_vec()),
             })),
         },
     )
-    .await?;
+    .await
+    {
+        state
+            .pending_bulk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&bulk_token);
+        return Err(e);
+    }
 
     Ok(Some(Authenticated {
         user,
@@ -277,6 +305,8 @@ pub(super) async fn authenticate(
         channels_rx,
         soundboard_rx,
         server_avatar_rx,
+        bulk_token,
+        bulk_rx,
     }))
 }
 

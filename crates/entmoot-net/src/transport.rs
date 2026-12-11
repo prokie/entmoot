@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use entmoot_proto::ALPN_PROTOCOL;
+use entmoot_proto::{ALPN_BULK_PROTOCOL, ALPN_PROTOCOL};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Endpoint, IdleTimeout, ServerConfig, TransportConfig, VarInt};
 
@@ -33,6 +33,15 @@ pub fn build_transport_config() -> TransportConfig {
     let mut cfg = build_base_transport_config();
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     cfg.datagram_send_buffer_size(16 * 1024);
+    cfg
+}
+
+/// Builds the bulk-media client QUIC `TransportConfig` for the secondary `entmoot-bulk/1`
+/// connection carrying video GOP streams and blob transfers, with RFC 9221 datagrams disabled.
+pub fn build_bulk_transport_config() -> TransportConfig {
+    let mut cfg = build_base_transport_config();
+    cfg.keep_alive_interval(Some(Duration::from_secs(5)));
+    cfg.datagram_receive_buffer_size(None);
     cfg
 }
 
@@ -74,7 +83,7 @@ pub fn build_server_config(tls: &ServerTlsMaterial) -> Result<ServerConfig, NetE
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_no_client_auth()
         .with_single_cert(tls.cert_chain.clone(), tls.clone_key())?;
-    rustls_cfg.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+    rustls_cfg.alpn_protocols = vec![ALPN_PROTOCOL.to_vec(), ALPN_BULK_PROTOCOL.to_vec()];
     rustls_cfg.max_early_data_size = 0;
 
     let quic_cfg = QuicServerConfig::try_from(rustls_cfg)?;
@@ -84,8 +93,23 @@ pub fn build_server_config(tls: &ServerTlsMaterial) -> Result<ServerConfig, NetE
     Ok(server_cfg)
 }
 
-/// Constructs a Quinn `ClientConfig` validating the server via either TOFU pinning or WebPKI.
+/// Constructs a Quinn `ClientConfig` for the primary control & voice connection, validating the
+/// server via either TOFU pinning or WebPKI.
 pub fn build_client_config(trust: TlsTrustMode) -> Result<ClientConfig, NetError> {
+    build_client_config_with(trust, ALPN_PROTOCOL, build_transport_config())
+}
+
+/// Constructs a Quinn `ClientConfig` for the secondary bulk-media (`entmoot-bulk/1`) connection,
+/// validating the server via either TOFU pinning or WebPKI.
+pub fn build_bulk_client_config(trust: TlsTrustMode) -> Result<ClientConfig, NetError> {
+    build_client_config_with(trust, ALPN_BULK_PROTOCOL, build_bulk_transport_config())
+}
+
+fn build_client_config_with(
+    trust: TlsTrustMode,
+    alpn: &[u8],
+    transport: TransportConfig,
+) -> Result<ClientConfig, NetError> {
     ensure_crypto_provider();
     let provider = Arc::new(crypto_provider());
 
@@ -104,11 +128,11 @@ pub fn build_client_config(trust: TlsTrustMode) -> Result<ClientConfig, NetError
                 .with_no_client_auth()
         }
     };
-    rustls_cfg.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+    rustls_cfg.alpn_protocols = vec![alpn.to_vec()];
 
     let quic_cfg = QuicClientConfig::try_from(rustls_cfg)?;
     let mut client_cfg = ClientConfig::new(Arc::new(quic_cfg));
-    client_cfg.transport_config(Arc::new(build_transport_config()));
+    client_cfg.transport_config(Arc::new(transport));
 
     Ok(client_cfg)
 }
@@ -138,7 +162,7 @@ mod tests {
 
     use super::*;
     use crate::framing::{read_proto, write_proto};
-    use crate::tls::{load_or_generate_self_signed, peer_leaf_fingerprint};
+    use crate::tls::{load_or_generate_self_signed, negotiated_alpn, peer_leaf_fingerprint};
 
     #[tokio::test]
     async fn tofu_pinning_accepts_matching_and_rejects_mismatched_cert() {
@@ -219,5 +243,61 @@ mod tests {
 
         conn.close(0u32.into(), b"done");
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn server_multiplexes_primary_and_bulk_alpns_on_one_udp_port() {
+        let dir = tempdir().unwrap();
+        let tls = load_or_generate_self_signed(
+            &dir.path().join("cert.pem"),
+            &dir.path().join("key.pem"),
+            &[],
+        )
+        .unwrap();
+
+        let server_ep = bind_server_endpoint("127.0.0.1:0".parse().unwrap(), &tls).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let conn = server_ep.accept().await.unwrap().await.unwrap();
+                seen.push((
+                    negotiated_alpn(&conn).unwrap(),
+                    conn.max_datagram_size().is_some(),
+                ));
+                conn.closed().await;
+            }
+            seen
+        });
+
+        let client_ep = create_client_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
+        let primary_cfg = build_client_config(TlsTrustMode::Pinned(tls.fingerprint)).unwrap();
+        let bulk_cfg = build_bulk_client_config(TlsTrustMode::Pinned(tls.fingerprint)).unwrap();
+
+        let primary = client_ep
+            .connect_with(primary_cfg, server_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(negotiated_alpn(&primary).as_deref(), Some(ALPN_PROTOCOL));
+        primary.close(0u32.into(), b"done");
+
+        let bulk = client_ep
+            .connect_with(bulk_cfg, server_addr, "localhost")
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(negotiated_alpn(&bulk).as_deref(), Some(ALPN_BULK_PROTOCOL));
+        bulk.close(0u32.into(), b"done");
+
+        let seen = server_task.await.unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                (ALPN_PROTOCOL.to_vec(), true),
+                (ALPN_BULK_PROTOCOL.to_vec(), false),
+            ]
+        );
     }
 }

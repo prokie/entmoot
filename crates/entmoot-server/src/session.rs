@@ -5,16 +5,20 @@ mod auth;
 mod events;
 mod rpc;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use entmoot_net::framing::write_proto;
+use entmoot_net::framing::{MAX_HANDSHAKE_FRAME_BYTES, read_proto_with_limit, write_proto};
+use entmoot_proto::BULK_ATTACH_TOKEN_LEN;
 use entmoot_proto::invite::CertFingerprint;
-use entmoot_proto::wire::{ChatEvent, ServerEnvelope, UserInfo, VoiceRoomEvent};
+use entmoot_proto::wire::{
+    BulkAttachRequest, BulkAttachResponse, ChatEvent, ServerEnvelope, UserInfo, VoiceRoomEvent,
+};
 use entmoot_sfu::{DatagramSendError, DatagramSink, EgressBudget, SfuRegistry, ViewerVideoMessage};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use self::auth::{Authenticated, authenticate};
@@ -31,6 +35,16 @@ use crate::video_relay::{run_video_egress, run_video_ingress};
 /// How long a member who left the server has to close their connections before the server
 /// closes them.
 const LEFT_SERVER_CLOSE_GRACE: Duration = Duration::from_secs(2);
+
+/// A newly authenticated primary session waiting for its client to attach a secondary
+/// `entmoot-bulk/1` QUIC connection using the one-time token from `AuthSuccess`.
+pub struct PendingBulkAttach {
+    /// Authenticated member user ID expected on this token.
+    pub user_id: String,
+    /// Delivers the accepted bulk connection plus a readiness signal so blob/video streams
+    /// are started before `BulkAttachResponse { ok: true }` is returned.
+    pub tx: oneshot::Sender<(quinn::Connection, oneshot::Sender<()>)>,
+}
 
 /// Shared state passed to every accepted QUIC peer session.
 pub struct ServerState {
@@ -64,6 +78,8 @@ pub struct ServerState {
     pub public_host: String,
     /// UDP port the server listens on, returned with created invites.
     pub public_port: u16,
+    /// One-time bulk-connection attach tokens awaiting a `entmoot-bulk/1` handshake.
+    pub pending_bulk: std::sync::Mutex<HashMap<[u8; BULK_ATTACH_TOKEN_LEN], PendingBulkAttach>>,
 }
 
 impl ServerState {
@@ -85,6 +101,88 @@ impl DatagramSink for QuinnDatagramSink {
                 DatagramSendError::QueueFull
             }
         })
+    }
+}
+
+/// Authenticates and binds an incoming `entmoot-bulk/1` QUIC connection to its primary session.
+pub async fn handle_bulk_connection(conn: quinn::Connection, state: Arc<ServerState>) {
+    let remote = conn.remote_address();
+    let attached = tokio::time::timeout(state.auth_timeout, async {
+        let (mut send, mut recv) = match conn.accept_bi().await {
+            Ok(streams) => streams,
+            Err(e) => {
+                debug!(%remote, error = %e, "client closed before opening bulk attach stream");
+                return false;
+            }
+        };
+
+        let req: BulkAttachRequest =
+            match read_proto_with_limit(&mut recv, MAX_HANDSHAKE_FRAME_BYTES).await {
+                Ok(req) => req,
+                Err(e) => {
+                    debug!(%remote, error = %e, "malformed BulkAttachRequest");
+                    return false;
+                }
+            };
+
+        let token: Result<[u8; BULK_ATTACH_TOKEN_LEN], _> = req.token.try_into();
+        let pending = match token {
+            Ok(token) => state
+                .pending_bulk
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&token),
+            Err(_) => None,
+        };
+
+        let Some(pending) = pending else {
+            warn!(%remote, "rejected bulk QUIC connection with invalid or expired token");
+            let _ = write_proto(&mut send, &BulkAttachResponse { ok: false }).await;
+            let _ = send.finish();
+            let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
+            conn.close(1u32.into(), b"invalid bulk token");
+            return false;
+        };
+
+        let (ready_tx, ready_rx) = oneshot::channel();
+        if pending.tx.send((conn.clone(), ready_tx)).is_err() || ready_rx.await.is_err() {
+            debug!(
+                %remote,
+                user_id = %pending.user_id,
+                "session ended before bulk attach completed"
+            );
+            return false;
+        }
+
+        if let Err(e) = write_proto(&mut send, &BulkAttachResponse { ok: true }).await {
+            debug!(
+                %remote,
+                user_id = %pending.user_id,
+                error = %e,
+                "failed to write BulkAttachResponse"
+            );
+            return false;
+        }
+        let _ = send.finish();
+        true
+    })
+    .await;
+
+    match attached {
+        Ok(true) => {}
+        Ok(false) => {
+            if conn.close_reason().is_none() {
+                conn.close(1u32.into(), b"bulk attach rejected");
+            }
+        }
+        Err(_) => {
+            warn!(
+                %remote,
+                timeout_ms = state.auth_timeout.as_millis() as u64,
+                "closing bulk connection after attach timeout"
+            );
+            conn.close(1u32.into(), b"bulk attach timeout");
+        }
     }
 }
 
@@ -128,6 +226,8 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
             channels_rx,
             soundboard_rx,
             server_avatar_rx,
+            bulk_token,
+            bulk_rx,
         },
     ) = match handshake {
         Ok(Some(res)) => res,
@@ -188,10 +288,69 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
         .run(),
     );
 
+    let (bulk_conn_tx, bulk_conn_rx) = watch::channel::<Option<quinn::Connection>>(None);
+    let (primary_closing_tx, mut primary_closing_rx) = watch::channel(false);
+
+    let bulk_state = Arc::clone(&state);
+    let bulk_user_id = user.id.clone();
+    let bulk_primary_conn = conn.clone();
+    let bulk_session_task = tokio::spawn(async move {
+        let attached = tokio::select! {
+            biased;
+            _ = primary_closing_rx.changed() => None,
+            res = tokio::time::timeout(bulk_state.auth_timeout, bulk_rx) => match res {
+                Ok(Ok(pair)) => Some(pair),
+                Ok(Err(_)) | Err(_) => None,
+            },
+        };
+        bulk_state
+            .pending_bulk
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&bulk_token);
+
+        let Some((bulk_conn, ready_tx)) = attached else {
+            return;
+        };
+
+        let bulk_video_ingress = tokio::spawn(run_video_ingress(
+            bulk_conn.clone(),
+            Arc::clone(&bulk_state.sfu),
+            bulk_user_id.clone(),
+            connection_id,
+        ));
+        let bulk_blob_streams = tokio::spawn(run_blob_streams(
+            bulk_conn.clone(),
+            Arc::clone(&bulk_state),
+            bulk_user_id.clone(),
+        ));
+        let _ = bulk_conn_tx.send(Some(bulk_conn.clone()));
+        let _ = ready_tx.send(());
+        info!(%remote, connection_id, user_id = %bulk_user_id, "attached bulk media QUIC connection");
+
+        tokio::select! {
+            biased;
+            _ = primary_closing_rx.changed() => {
+                bulk_video_ingress.abort();
+                bulk_blob_streams.abort();
+                bulk_conn.close(0u32.into(), b"session closed");
+            }
+            err = bulk_conn.closed() => {
+                bulk_video_ingress.abort();
+                bulk_blob_streams.abort();
+                if bulk_primary_conn.close_reason().is_none() {
+                    warn!(%remote, connection_id, user_id = %bulk_user_id, error = %err, "bulk QUIC connection lost; closing session");
+                    bulk_primary_conn.close(0u32.into(), b"bulk connection lost");
+                }
+            }
+        }
+    });
+
     // Dedicated zero-copy video GOP egress writer (cancels stale lagging GOPs via `reset()`).
     let (video_tx, video_rx) = mpsc::channel::<ViewerVideoMessage>(128);
     let video_egress_task = tokio::spawn(run_video_egress(
         conn.clone(),
+        bulk_conn_rx,
         Arc::clone(&state.sfu),
         user.id.clone(),
         connection_id,
@@ -245,6 +404,12 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
     }
 
     // Cleanup order: stop media ingress, leave voice/video room, close push channels, mark offline.
+    state
+        .pending_bulk
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&bulk_token);
+    let _ = primary_closing_tx.send(true);
     datagram_task.abort();
     video_ingress_task.abort();
     blob_streams_task.abort();
@@ -253,6 +418,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
     drop(voice_ev_tx);
     drop(outbound_tx);
     let _ = video_egress_task.await;
+    let _ = bulk_session_task.await;
     let _ = event_bridge_task.await;
     let _ = writer_task.await;
     state.roster.mark_offline(&user.id).await;

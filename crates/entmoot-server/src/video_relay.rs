@@ -131,6 +131,7 @@ async fn run_single_gop_writer(
 /// Runs until the SFU drops `video_rx`.
 pub(crate) async fn run_video_egress(
     conn: quinn::Connection,
+    bulk_conn_rx: watch::Receiver<Option<quinn::Connection>>,
     sfu: Arc<SfuRegistry>,
     user_id: String,
     connection_id: u64,
@@ -153,10 +154,14 @@ pub(crate) async fn run_video_egress(
                     old.cancel_now();
                 }
 
+                let target_conn = bulk_conn_rx
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| conn.clone());
                 let (cmd_tx, cmd_rx) = mpsc::channel::<GopWriteCmd>(32);
                 let (cancel_tx, cancel_rx) = watch::channel(false);
                 tokio::spawn(run_single_gop_writer(
-                    conn.clone(),
+                    target_conn,
                     header,
                     raw_header,
                     cmd_rx,
