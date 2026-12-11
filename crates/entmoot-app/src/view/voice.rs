@@ -21,7 +21,7 @@ const MAX_TILE_WIDTH: f32 = 360.0;
 /// A participant tile's height for its width, without audio information.
 const TILE_ASPECT: f32 = 0.85;
 /// A participant's avatar size for their tile's width.
-const TILE_AVATAR_RATIO: f32 = 0.3;
+const TILE_AVATAR_RATIO: f32 = 0.45;
 /// Extra tile height for the per-track audio information line.
 const TILE_STATS_HEIGHT: f32 = 44.0;
 /// Space between participant tiles, across and down.
@@ -281,7 +281,8 @@ impl EntmootApp {
         .padding(Padding {
             top: 0.0,
             right: 14.0,
-            bottom: if self.show_audio_info { 42.0 } else { 14.0 },
+            // Keeps the name above the volume slider shown on hover (and the audio line).
+            bottom: if self.show_audio_info { 42.0 } else { 26.0 },
             left: 14.0,
         });
 
