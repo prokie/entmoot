@@ -47,8 +47,6 @@ bindgen = { version = "0.73.2", default-features = false, features = [
 ] }
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
-# DeepFilterNet3 noise suppression with the model embedded; inference runs on `tract`.
-deep-filter-rt = "0.2.0"
 directories = "6.0.0"
 ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pem"] }
 # `image-without-codecs`: the client core decodes images itself, off the UI thread. `svg`: the
@@ -77,8 +75,6 @@ libwebp-sys = "0.14.5"
 mime_guess = "2.0.5"
 # Dev-only: validates `entmoot-app`'s WGSL; keep in step with the `wgpu` that `iced` uses.
 naga = { version = "27.0.3", features = ["wgsl-in"] }
-# Keep in step with the `ndarray` that `deep-filter-rt` uses.
-ndarray = "0.17"
 nnnoiseless = { version = "0.5.2", default-features = false }
 opusic-sys = { version = "0.7.9", default-features = false }
 pipewire = { version = "0.10.1", features = ["v0_3_49"] }
@@ -143,21 +139,6 @@ x11rb = { version = "0.14.0", features = ["xinput"] }
 zip = { version = "9.9.0", default-features = false, features = [
     "deflate-flate2-zlib-rs",
 ] }
-
-# DeepFilterNet3 inference is about 10x slower unoptimized, too slow for live voice in debug
-# builds. Optimizing these crates brings it close to release speed.
-[profile.dev.package.deep-filter-rt]
-opt-level = 3
-[profile.dev.package.tract-core]
-opt-level = 3
-[profile.dev.package.tract-data]
-opt-level = 3
-[profile.dev.package.tract-linalg]
-opt-level = 3
-[profile.dev.package.ndarray]
-opt-level = 3
-[profile.dev.package.realfft]
-opt-level = 3
 [profile.dev.package.rustfft]
 opt-level = 3
 

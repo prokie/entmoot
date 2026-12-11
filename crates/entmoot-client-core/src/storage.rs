@@ -394,6 +394,19 @@ mod tests {
     }
 
     #[test]
+    fn configs_that_chose_deepfilternet_load_with_rnnoise() {
+        let cfg: ClientConfig = toml::from_str(
+            "display_name = \"Treebeard\"\n[dsp]\nnoise_suppression = \"DeepFilter\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.display_name, "Treebeard");
+        assert_eq!(
+            cfg.dsp.noise_suppression,
+            entmoot_audio::NoiseSuppressionMode::Neural
+        );
+    }
+
+    #[test]
     fn webpki_saved_server_preserves_none_fingerprint_across_roundtrip() {
         let dir = tempdir().unwrap();
         let store = ClientProfileStore::open_at(dir.path().join("cfg"), dir.path().join("data"));

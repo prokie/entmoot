@@ -13,7 +13,7 @@ flowchart LR
     subgraph ClientA["Entmoot Desktop Client (Windows / Linux)"]
         UI["Pure-Rust GUI (Iced + wgpu YUV Shader)"]
         Core["entmoot-client-core (State, Sync, Auth)"]
-        Audio["entmoot-audio (WASAPI / PipeWire -> AEC3 -> DeepFilterNet -> Opus)"]
+        Audio["entmoot-audio (WASAPI / PipeWire -> AEC3 -> RNNoise -> Opus)"]
         Video["entmoot-video (WGC / PipeWire DMA-BUF -> HW AV1/HEVC/H.264)"]
         NetA["entmoot-net (Quinn QUIC + BBR)"]
         UI <--> Core
@@ -47,7 +47,7 @@ flowchart LR
 1. **Single-port self-hosting**: Self-hosters forward **one UDP port** (e.g., `4433/udp`). Clients connect outbound to the server — no ICE candidate gathering, no STUN/TURN server, no Redis, no multi-container LiveKit stack.
 2. **Instant high bitrate**: No 10-second WebRTC congestion ramp from 300 kbps up to 15 Mbps. A 1440p60 / 4K60 stream looks razor-sharp from frame 1.
 3. **Full hardware video control**: Direct access to NVENC, VA-API, AMF, QuickSync, and Vulkan Video — including **AV1** and **HEVC** (which WebRTC stacks often fail to negotiate or fall back to CPU encoding on Linux).
-4. **Unmangled audiophile voice**: Full control over 48 kHz stereo Opus, pure-Rust WebRTC AEC3, and 48 kHz neural noise suppression (DeepFilterNet) with zero hidden WebRTC voice-band filtering.
+4. **Unmangled audiophile voice**: Full control over 48 kHz stereo Opus, pure-Rust WebRTC AEC3, and 48 kHz neural noise suppression (RNNoise) with zero hidden WebRTC voice-band filtering.
 5. **Zero-decode SFU**: The server never decodes audio or video. It inspects a ~20-byte header and forwards reference-counted `bytes::Bytes` buffers — effortlessly saturating a 1000/1000 link on a mini PC or Raspberry Pi.
 
 ---
@@ -113,7 +113,7 @@ flowchart LR
     Mic["Mic Capture (WASAPI / PipeWire)"] --> Resamp["Resample to 48kHz (rubato)"]
     Resamp --> AEC["AEC3 Echo Cancellation (sonora)"]
     Ref["Playback Mix Reference"] -.-> AEC
-    AEC --> NS["Neural Denoise 48kHz (DeepFilterNet / toggleable)"]
+    AEC --> NS["Neural Denoise 48kHz (RNNoise / toggleable)"]
     NS --> Gate["VAD + Noise Gate + Hold/Release OR Push-to-Talk"]
     Gate --> AGC["Optional AGC2 + Soft Limiter (-1 dBFS)"]
     AGC --> Opus["Opus Encoder (128-256kbps, In-Band FEC, DTX)"]
@@ -121,7 +121,7 @@ flowchart LR
 ```
 
 - **Echo Cancellation**: `sonora` (pure-Rust port of WebRTC AEC3 + AGC2 — zero C++ build headaches; toggleable off for closed-back headset users).
-- **Neural Noise Suppression**: `deep-filter-rt` (DeepFilterNet3 running natively in Rust at full-band 48 kHz — dramatically cleaner than 16 kHz denoisers; with `nnnoiseless` RNNoise as an ultra-low-CPU fallback and an "Off / Studio Mic" bypass).
+- **Neural Noise Suppression**: `nnnoiseless` (RNNoise at full-band 48 kHz, low CPU), with WebRTC's classic suppressor and an "Off / Studio Mic" bypass. DeepFilterNet3 (`deep-filter-rt`) was tried and removed: in use it sounded worse than these.
 - **Push-to-Talk (PTT) on Wayland & Windows**:
   - Windows: Win32 raw input / `RegisterHotKey`.
   - Linux Wayland: **XDG Desktop Portal `GlobalShortcuts`** (`ashpd::desktop::global_shortcuts`) — works cleanly across KDE, GNOME, and Hyprland without needing X11 hacks (with X11 fallback when not on Wayland).
@@ -223,7 +223,7 @@ entmoot/
 │   ├── entmoot-net/             # Quinn QUIC setup, BBR config, TOFU cert pinning, framing helpers
 │   ├── entmoot-sfu/             # Room state, track registry, zero-copy audio/video fanout, PLI, pacing
 │   ├── entmoot-server/          # Single binary: SQLite, Ed25519 auth, invites, chat, blobs + SFU
-│   ├── entmoot-audio/           # WASAPI + PipeWire I/O, sonora AEC3/AGC2, DeepFilterNet, Opus, mixer
+│   ├── entmoot-audio/           # WASAPI + PipeWire I/O, sonora AEC3/AGC2, RNNoise, Opus, mixer
 │   ├── entmoot-video/           # WGC + PipeWire/ashpd capture, HW encode/decode, webcam capture
 │   ├── entmoot-client-core/     # Headless client engine: multi-server manager, sync, audio/video glue
 │   └── entmoot-app/             # Pure-Rust GUI binary (Iced + wgpu NV12 shader, tray, PTT hotkeys)
@@ -251,7 +251,7 @@ entmoot/
 - **Milestone**: You and your friends can hop in voice and A/B test audio quality directly against Discord.
 
 ### Phase 2 — Studio Audio DSP & Diagnostics
-- Add `sonora` (pure-Rust WebRTC AEC3 + AGC2) and `deep-filter-rt` (48 kHz DeepFilterNet3 neural noise suppression) + live mic loopback test in Settings.
+- Add `sonora` (pure-Rust WebRTC AEC3 + AGC2) and `nnnoiseless` (48 kHz RNNoise neural noise suppression) + live mic loopback test in Settings.
 - Add device selection, hot-plug recovery, and live voice diagnostics overlay (RTT, jitter, loss %, bitrate, active codec).
 
 ### Phase 3 — Persistent Text Chat & File Sharing

@@ -25,7 +25,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  # Full debug info makes each test binary ~600 MB (mostly tract, wgpu and quinn), and the
+  # Full debug info made test binaries hundreds of MB each (mostly wgpu and quinn), and the
   # Linux runner ran out of disk while linking (lld dies with SIGBUS). Line tables keep file and
   # line numbers in panics and backtraces at about a third of the size.
   CARGO_PROFILE_DEV_DEBUG: line-tables-only

@@ -9,7 +9,7 @@ Roadmap items from [plan.md](plan.md), grouped by phase. Checked items are done.
 - [ ] Milestone: hop in voice with friends and A/B test audio quality against Discord.
 
 ## Phase 2 — Studio Audio DSP & Diagnostics
-- [x] 48 kHz DeepFilterNet3 neural noise suppression (`deep-filter-rt`), keeping RNNoise (`nnnoiseless`) as the low-CPU fallback.
+- [x] 48 kHz RNNoise neural noise suppression (`nnnoiseless`), next to WebRTC's classic suppressor. DeepFilterNet3 (`deep-filter-rt`) was removed: it sounded worse than RNNoise, Classic or none, and pulled in `tract`. Configs that chose it load as RNNoise.
 - [x] Noise suppression, AEC3 and AGC2 off by default; users opt in from voice settings. Saved configs keep their choices.
 - [x] Audio device hot-plug recovery: the voice engine reopens a microphone or speaker stream that ended (unplugged, audio server restarted), uses the system default while the chosen device is missing and goes back to it, and follows default-device changes on Windows. PipeWire already moves streams between devices on its own. Windows parts not yet tested on Windows.
 - [ ] Complete the voice diagnostics overlay: downlink loss % (only the server sees it) and each track's bitrate and codec settings. Packet counts, xruns, AEC ERLE, per-track jitter, RTT, uplink loss and connection throughput are shown.
