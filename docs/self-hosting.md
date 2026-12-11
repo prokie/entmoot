@@ -11,7 +11,7 @@ The server forwards media and never re-encodes it, so it needs little CPU, but i
 
 ## 2. Install the server
 
-Pick one of these. All three read `entmoot.toml`. Start from [`deploy/entmoot.example.toml`](../deploy/entmoot.example.toml) and set **`public_host`** to your public IP or domain name. Invite links point there. If you leave it at `127.0.0.1`, the server warns at startup, and invites only work on that machine. If your home IP changes, use a dynamic-DNS name.
+Pick one of these. All of them read `entmoot.toml`. Start from [`deploy/entmoot.example.toml`](../deploy/entmoot.example.toml) and set **`public_host`** to your public IP or domain name. Invite links point there. If you leave it at `127.0.0.1`, the server warns at startup, and invites only work on that machine. If your home IP changes, use a dynamic-DNS name.
 
 ### Linux with systemd (release binary)
 
@@ -34,6 +34,24 @@ Data lives in `/var/lib/entmoot`. To create an invite from the command line:
 ```sh
 sudo -u entmoot entmoot-server --config /etc/entmoot/entmoot.toml invite create
 ```
+
+### Linux with systemd (built from source)
+
+The same setup, with a binary you build yourself. Install the build tools for the server listed in the [README](../README.md#dependencies) (Rust, `protoc`, a C toolchain, CMake and Clang). The server doesn't need FFmpeg or PipeWire. Then, from a clone of this repository:
+
+```sh
+cargo build --release --locked -p entmoot-server
+sudo install -m755 target/release/entmoot-server /usr/local/bin/
+sudo useradd --system --home-dir /var/lib/entmoot --shell /usr/sbin/nologin entmoot
+sudo install -Dm644 deploy/entmoot.example.toml /etc/entmoot/entmoot.toml
+sudoedit /etc/entmoot/entmoot.toml          # set public_host
+sudo install -m644 deploy/entmoot-server.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now entmoot-server
+journalctl -u entmoot-server                # shows the first-run owner invite
+```
+
+This binary links against the build machine's glibc, so build it on the server itself or on a machine with the same or an older distribution. Data, invites and logs work as with the release binary above.
 
 ### Docker Compose
 
@@ -81,8 +99,29 @@ Anyone can leave with **Leave Server** under the server's name. They need a new 
 
 Upgrade the server and everyone's apps together. A server refuses apps that speak a different protocol version.
 
-- **systemd:** replace `/usr/local/bin/entmoot-server`, then run `sudo systemctl restart entmoot-server`.
-- **Docker:** run `git pull`, then `docker compose up -d --build`.
+**systemd, release binary:** download the new tarball from the [releases page](https://github.com/prokie/entmoot/releases), then:
+
+```sh
+tar xzf entmoot-server-*-linux-x64.tar.gz && cd entmoot-server-*-linux-x64
+sudo install -m755 entmoot-server /usr/local/bin/
+sudo systemctl restart entmoot-server
+```
+
+**systemd, built from source:** in your clone of the repository:
+
+```sh
+git pull
+cargo build --release --locked -p entmoot-server
+sudo install -m755 target/release/entmoot-server /usr/local/bin/
+sudo systemctl restart entmoot-server
+```
+
+**Docker:** in the `deploy` folder:
+
+```sh
+git pull
+docker compose up -d --build
+```
 
 Database migrations run automatically on start.
 
