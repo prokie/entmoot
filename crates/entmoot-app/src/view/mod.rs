@@ -1025,12 +1025,17 @@ impl EntmootApp {
             && !self.show_join_panel
             && let Some(conn) = &self.connected
         {
-            let banners = has_banners.then(|| {
-                container(banners)
-                    .padding([12, 16])
-                    .width(Length::Fill)
-                    .into()
-            });
+            // There even without banners, so the stage keeps its place in the widget tree (and
+            // with it the composer's focus and the timeline's scroll position) as banners come
+            // and go.
+            let banners = container(banners)
+                .padding(if has_banners {
+                    Padding::from([12, 16])
+                } else {
+                    Padding::ZERO
+                })
+                .width(Length::Fill)
+                .into();
             let stage = match conn.active_stage {
                 ActiveStage::TextChat => self.view_text_chat_stage(conn, banners),
                 ActiveStage::VoiceStage => self.view_voice_stage(conn, banners),
@@ -1042,16 +1047,21 @@ impl EntmootApp {
                 .into();
         }
 
-        let mut content = Column::new().spacing(16).padding(24).width(Length::Fill);
-        if has_banners {
-            content = content.push(banners);
-        }
-
-        if let Some(page) = self.settings_page {
-            content = content.push(self.view_settings(page));
-        } else {
-            content = content.push(self.view_join_panel());
-        }
+        // The banners' container is there even without them, so the page's text fields keep
+        // their focus as banners come and go.
+        let page = match self.settings_page {
+            Some(page) => self.view_settings(page),
+            None => self.view_join_panel(),
+        };
+        let content = column![
+            container(banners).padding(Padding {
+                bottom: if has_banners { 16.0 } else { 0.0 },
+                ..Padding::ZERO
+            }),
+            page,
+        ]
+        .padding(24)
+        .width(Length::Fill);
 
         container(scrollable(content))
             .width(Length::Fill)

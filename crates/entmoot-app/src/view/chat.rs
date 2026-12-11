@@ -88,7 +88,7 @@ impl EntmootApp {
     pub(super) fn view_text_chat_stage<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
-        banners: Option<Element<'a, Message>>,
+        banners: Element<'a, Message>,
     ) -> Element<'a, Message> {
         let selected_ch = conn
             .selected_text_channel
@@ -196,19 +196,18 @@ impl EntmootApp {
             .width(Length::Fill)
             .height(Length::Fill);
 
-        // Pinned message composer at the bottom
-        let mut composer_col = Column::new()
-            .spacing(8)
-            .padding([12, 18])
-            .width(Length::Fill);
+        // Pinned message composer at the bottom. The reply banner, mention suggestions and files
+        // go above the input in a column of their own that is always there: the input must keep
+        // its place in the widget tree, or it loses its focus (and Enter) as they come and go.
+        let mut above_input = Column::new().spacing(8).width(Length::Fill);
 
-        if let Some(reply) = conn
+        let reply = conn
             .chat
             .replying_to
             .as_ref()
-            .filter(|r| r.channel_id == ch_id)
-        {
-            composer_col = composer_col.push(
+            .filter(|r| r.channel_id == ch_id);
+        if let Some(reply) = reply {
+            above_input = above_input.push(
                 container(
                     row![
                         text(format!(
@@ -254,7 +253,7 @@ impl EntmootApp {
                     .on_press(Message::PickMention(user.id.clone())),
                 );
             }
-            composer_col = composer_col.push(
+            above_input = above_input.push(
                 container(list)
                     .padding(6)
                     .width(Length::Fill)
@@ -268,7 +267,7 @@ impl EntmootApp {
             for upload in uploads {
                 chips = chips.push(view_pending_upload(upload));
             }
-            composer_col = composer_col.push(chips.wrap().vertical_spacing(6));
+            above_input = above_input.push(chips.wrap().vertical_spacing(6));
         }
 
         let draft = conn.chat.draft(ch_id);
@@ -294,8 +293,13 @@ impl EntmootApp {
             attach_btn = attach_btn.on_press(Message::PickFiles);
         }
 
-        composer_col = composer_col
-            .push(
+        let has_above = reply.is_some() || suggestions.is_some() || !uploads.is_empty();
+        let composer_col = column![
+            container(above_input).padding(Padding {
+                bottom: if has_above { 8.0 } else { 0.0 },
+                ..Padding::ZERO
+            }),
+            column![
                 row![
                     attach_btn,
                     text_input(&format!("Message #{ch_name} (Markdown supported)…"), draft)
@@ -309,8 +313,6 @@ impl EntmootApp {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
-            )
-            .push(
                 text(if suggestions.is_some() {
                     "↑ ↓ to choose  •  Tab or Enter to mention  •  Esc to close"
                 } else {
@@ -319,17 +321,26 @@ impl EntmootApp {
                 })
                 .size(11)
                 .color(theme::TEXT_MUTED),
-            );
+            ]
+            .spacing(8),
+        ]
+        .padding([12, 18])
+        .width(Length::Fill);
 
-        let mut chat_column: Element<'_, Message> = column![
-            timeline_scroll,
-            container(composer_col)
-                .width(Length::Fill)
-                .style(theme::voice_bar_style),
+        // A stack even while no files hover, so the composer keeps its place in the widget
+        // tree when the drop hint comes and goes.
+        let mut chat_column = stack![
+            column![
+                timeline_scroll,
+                container(composer_col)
+                    .width(Length::Fill)
+                    .style(theme::voice_bar_style),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
         ]
         .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+        .height(Length::Fill);
         // Files dropped anywhere on the window go to this channel; the hint covers the chat.
         if conn.files_hovering {
             let drop_hint = container(
@@ -339,7 +350,7 @@ impl EntmootApp {
             )
             .center(Length::Fill)
             .style(theme::drop_overlay_style);
-            chat_column = stack![chat_column, container(drop_hint).padding(16)].into();
+            chat_column = chat_column.push(container(drop_hint).padding(16));
         }
 
         let mut body_row = Row::new()

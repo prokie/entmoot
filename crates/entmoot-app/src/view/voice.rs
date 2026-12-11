@@ -37,7 +37,7 @@ impl EntmootApp {
     pub(super) fn view_voice_stage<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
-        banners: Option<Element<'a, Message>>,
+        banners: Element<'a, Message>,
     ) -> Element<'a, Message> {
         let ch_name = conn
             .active_voice_channel

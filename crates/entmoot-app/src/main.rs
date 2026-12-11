@@ -4204,6 +4204,80 @@ mod tests {
         assert_eq!(conn.uploads.for_channel("general").len(), 2);
     }
 
+    /// Where each text input sits in the main window's widget tree: the child indexes leading
+    /// to it, with each node's state tag. Widget state, focus included, survives a new view
+    /// only where this path stays the same.
+    fn text_input_paths(app: &EntmootApp) -> Vec<Vec<(usize, iced::advanced::widget::tree::Tag)>> {
+        use iced::advanced::widget::Tree;
+
+        fn walk(
+            tree: &Tree,
+            input: iced::advanced::widget::tree::Tag,
+            path: &mut Vec<(usize, iced::advanced::widget::tree::Tag)>,
+            found: &mut Vec<Vec<(usize, iced::advanced::widget::tree::Tag)>>,
+        ) {
+            if tree.tag == input {
+                found.push(path.clone());
+            }
+            for (index, child) in tree.children.iter().enumerate() {
+                path.push((index, child.tag));
+                walk(child, input, path, found);
+                path.pop();
+            }
+        }
+
+        let probe: iced::Element<'_, Message> = iced::widget::text_input("", "").into();
+        let input = Tree::new(&probe).tag;
+        let view = app.view(app.main_window);
+        let mut found = Vec::new();
+        walk(&Tree::new(&view), input, &mut Vec::new(), &mut found);
+        found
+    }
+
+    #[test]
+    fn the_composer_keeps_its_focus_as_things_appear_around_it() {
+        let mut app = connected_app();
+        let general = ChannelInfo {
+            id: "general".into(),
+            name: "general".into(),
+            kind: ChannelKind::ChannelText as i32,
+            ..ChannelInfo::default()
+        };
+        let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![general])));
+        let _ = app.update(core_update(ClientUpdate::UsersUpdated(vec![UserInfo {
+            id: "bob".into(),
+            display_name: "Bob".into(),
+            ..UserInfo::default()
+        }])));
+        let composer = text_input_paths(&app);
+        assert_eq!(composer.len(), 1);
+
+        let steps = [
+            Message::ChatDraftChanged("@".into()),
+            Message::CopyInvitePressed("entmoot://invite".into()),
+            Message::FilesHovered(app.main_window),
+            core_update(ClientUpdate::UploadStarted {
+                upload_id: 1,
+                channel_id: "general".into(),
+                filename: "a.png".into(),
+                size_bytes: 1,
+            }),
+            Message::StartReply {
+                channel_id: "general".into(),
+                message_id: "m1".into(),
+                author_name: "Bob".into(),
+                snippet: "hi".into(),
+            },
+        ];
+        for step in steps {
+            let label = format!("{step:?}");
+            let _ = app.update(step);
+            assert_eq!(text_input_paths(&app), composer, "after {label}");
+        }
+        let conn = app.connected.as_ref().unwrap();
+        assert!(conn.mention_suggestions().is_some() && app.status_toast.is_some());
+    }
+
     #[test]
     fn status_toasts_fade_out() {
         let mut app = connected_app();
