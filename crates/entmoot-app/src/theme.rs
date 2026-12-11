@@ -410,3 +410,27 @@ pub fn image_viewer_style(_theme: &Theme) -> container::Style {
         ..container::Style::default()
     }
 }
+
+/// Selectable screen/window preview card in the Share Screen picker modal.
+pub fn share_preview_card(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let bg = if selected {
+            Color::from_rgb(0.16, 0.22, 0.34)
+        } else {
+            match status {
+                button::Status::Hovered => Color::from_rgb(0.20, 0.23, 0.29),
+                _ => BG_SIDEBAR,
+            }
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: TEXT_PRIMARY,
+            border: Border {
+                color: if selected { ACCENT } else { BORDER_SUBTLE },
+                width: if selected { 2.0 } else { 1.0 },
+                radius: 8.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}

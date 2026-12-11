@@ -3,6 +3,7 @@
 //! Note: Windows-only code is not compiled on Linux hosts; changes here should be verified on a
 //! Windows toolchain before release.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -25,8 +26,12 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+    GetMonitorInfoW, HALFTONE, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFOEXW, ReleaseDC, SRCCOPY,
+    SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
+use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -34,13 +39,14 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, WS_EX_TOOLWINDOW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, Interface, Ref};
 
 use super::{
     CaptureConfig, CaptureError, CaptureSessionInfo, CaptureSourceKind, CaptureStopHandle,
-    CaptureTargetInfo, LatestCaptureSlot, ScreenCaptureStream, normalize_even_dimensions,
+    CaptureTargetInfo, CaptureThumbnail, LatestCaptureSlot, ScreenCaptureStream,
+    fit_thumbnail_size, normalize_even_dimensions,
 };
 use crate::{PixelFormat, VideoFrame};
 
@@ -545,4 +551,281 @@ fn copy_frame_to_slot(
         });
     }
     unsafe { ctx.Unmap(staging, 0) };
+}
+
+/// `PW_RENDERFULLCONTENT`: asks DWM to compose hardware-accelerated windows (browsers, Electron,
+/// DirectComposition) into the target DC.
+const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(0x0000_0002);
+
+struct ScreenDcGuard(HDC);
+
+impl Drop for ScreenDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe { ReleaseDC(None, self.0) };
+        }
+    }
+}
+
+struct MemDcGuard(HDC);
+
+impl Drop for MemDcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { DeleteDC(self.0) };
+        }
+    }
+}
+
+struct SelectedBitmapGuard {
+    dc: HDC,
+    prev: HGDIOBJ,
+    bitmap: HBITMAP,
+}
+
+impl Drop for SelectedBitmapGuard {
+    fn drop(&mut self) {
+        if !self.prev.is_invalid() {
+            unsafe { SelectObject(self.dc, self.prev) };
+        }
+        if !self.bitmap.is_invalid() {
+            let _ = unsafe { DeleteObject(self.bitmap.into()) };
+        }
+    }
+}
+
+/// Captures small RGBA preview thumbnails for Windows displays (`StretchBlt` from virtual desktop)
+/// and visible non-minimized windows (`PrintWindow` + `StretchBlt`) without triggering WGC's
+/// capture border.
+pub fn capture_target_thumbnails(
+    targets: &[CaptureTargetInfo],
+    max_width: u32,
+    max_height: u32,
+) -> HashMap<String, CaptureThumbnail> {
+    let mut out = HashMap::new();
+    let screen_dc = ScreenDcGuard(unsafe { GetDC(None) });
+    if screen_dc.0.is_invalid() {
+        return out;
+    }
+
+    for target in targets {
+        let thumb = match target.kind {
+            CaptureSourceKind::Monitor => target
+                .id
+                .strip_prefix("monitor:")
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|raw| {
+                    capture_monitor_thumbnail(
+                        screen_dc.0,
+                        HMONITOR(raw as *mut std::ffi::c_void),
+                        max_width,
+                        max_height,
+                    )
+                }),
+            CaptureSourceKind::Window => target
+                .id
+                .strip_prefix("window:")
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|raw| {
+                    capture_window_thumbnail(
+                        screen_dc.0,
+                        HWND(raw as *mut std::ffi::c_void),
+                        max_width,
+                        max_height,
+                    )
+                }),
+        };
+        if let Some(thumb) = thumb {
+            out.insert(target.id.clone(), thumb);
+        }
+    }
+
+    out
+}
+
+fn capture_monitor_thumbnail(
+    screen_dc: HDC,
+    hmon: HMONITOR,
+    max_width: u32,
+    max_height: u32,
+) -> Option<CaptureThumbnail> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(hmon, (&mut info.monitorInfo) as *mut _) }.as_bool() {
+        return None;
+    }
+    let rc = info.monitorInfo.rcMonitor;
+    let src_w = (rc.right - rc.left).max(0) as u32;
+    let src_h = (rc.bottom - rc.top).max(0) as u32;
+    let (thumb_w, thumb_h) = fit_thumbnail_size(src_w, src_h, max_width, max_height)?;
+
+    stretch_dc_to_thumbnail(
+        screen_dc,
+        rc.left,
+        rc.top,
+        src_w as i32,
+        src_h as i32,
+        thumb_w,
+        thumb_h,
+    )
+}
+
+fn capture_window_thumbnail(
+    screen_dc: HDC,
+    hwnd: HWND,
+    max_width: u32,
+    max_height: u32,
+) -> Option<CaptureThumbnail> {
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        return None;
+    }
+    let mut rc = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rc) }.ok()?;
+    let src_w = (rc.right - rc.left).max(0) as u32;
+    let src_h = (rc.bottom - rc.top).max(0) as u32;
+    if src_w < 64 || src_h < 64 || src_w > 16_384 || src_h > 16_384 {
+        return None;
+    }
+    let (thumb_w, thumb_h) = fit_thumbnail_size(src_w, src_h, max_width, max_height)?;
+
+    let win_dc = MemDcGuard(unsafe { CreateCompatibleDC(Some(screen_dc)) });
+    if win_dc.0.is_invalid() {
+        return None;
+    }
+    let win_bmp = unsafe { CreateCompatibleBitmap(screen_dc, src_w as i32, src_h as i32) };
+    if win_bmp.is_invalid() {
+        return None;
+    }
+    let prev = unsafe { SelectObject(win_dc.0, win_bmp.into()) };
+    let _win_guard = SelectedBitmapGuard {
+        dc: win_dc.0,
+        prev,
+        bitmap: win_bmp,
+    };
+
+    if !unsafe { PrintWindow(hwnd, win_dc.0, PW_RENDERFULLCONTENT) }.as_bool() {
+        return None;
+    }
+
+    let thumb =
+        stretch_dc_to_thumbnail(win_dc.0, 0, 0, src_w as i32, src_h as i32, thumb_w, thumb_h)?;
+    // Skip completely empty/black captures (some protected or exclusive fullscreen windows).
+    if thumb
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|&[r, g, b, _]| r == 0 && g == 0 && b == 0)
+    {
+        return None;
+    }
+    Some(thumb)
+}
+
+fn stretch_dc_to_thumbnail(
+    src_dc: HDC,
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    thumb_w: u32,
+    thumb_h: u32,
+) -> Option<CaptureThumbnail> {
+    let mem_dc = MemDcGuard(unsafe { CreateCompatibleDC(Some(src_dc)) });
+    if mem_dc.0.is_invalid() {
+        return None;
+    }
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: thumb_w as i32,
+            // Negative height selects a top-down DIB so rows match RGBA image order.
+            biHeight: -(thumb_h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+    let dib = unsafe { CreateDIBSection(Some(mem_dc.0), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+        .ok()?;
+    if dib.is_invalid() || bits.is_null() {
+        return None;
+    }
+    let prev = unsafe { SelectObject(mem_dc.0, dib.into()) };
+    let _dib_guard = SelectedBitmapGuard {
+        dc: mem_dc.0,
+        prev,
+        bitmap: dib,
+    };
+
+    unsafe {
+        SetStretchBltMode(mem_dc.0, HALFTONE);
+        let _ = SetBrushOrgEx(mem_dc.0, 0, 0, None);
+        if !StretchBlt(
+            mem_dc.0,
+            0,
+            0,
+            thumb_w as i32,
+            thumb_h as i32,
+            Some(src_dc),
+            src_x,
+            src_y,
+            src_w,
+            src_h,
+            SRCCOPY,
+        )
+        .as_bool()
+        {
+            return None;
+        }
+    }
+
+    let len = thumb_w as usize * thumb_h as usize * 4;
+    // SAFETY: `CreateDIBSection` allocated `thumb_w * thumb_h * 4` contiguous BGRA bytes.
+    let bgra = unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), len) };
+    let mut rgba = Vec::with_capacity(len);
+    for &[b, g, r, _] in bgra.as_chunks::<4>().0 {
+        rgba.extend_from_slice(&[r, g, b, 255]);
+    }
+    Some(CaptureThumbnail {
+        width: thumb_w,
+        height: thumb_h,
+        rgba: Arc::from(rgba),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_thumbnails_capture_non_empty_rgba() {
+        let targets = list_capture_targets().expect("list_capture_targets should succeed");
+        let monitors: Vec<_> = targets
+            .into_iter()
+            .filter(|t| t.kind == CaptureSourceKind::Monitor)
+            .collect();
+        if monitors.is_empty() {
+            // Headless CI runner without displays.
+            return;
+        }
+        let thumbs = capture_target_thumbnails(&monitors, 320, 180);
+        assert_eq!(
+            thumbs.len(),
+            monitors.len(),
+            "every monitor should produce a preview thumbnail"
+        );
+        for mon in &monitors {
+            let thumb = thumbs.get(&mon.id).expect("monitor thumbnail missing");
+            assert!(thumb.width > 0 && thumb.width <= 320);
+            assert!(thumb.height > 0 && thumb.height <= 180);
+            assert_eq!(
+                thumb.rgba.len(),
+                thumb.width as usize * thumb.height as usize * 4
+            );
+        }
+    }
 }

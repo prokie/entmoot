@@ -21,9 +21,9 @@ use thiserror::Error;
 
 pub use capture::{
     CaptureConfig, CaptureError, CaptureRecv, CaptureSessionInfo, CaptureSourceKind,
-    CaptureStopHandle, CaptureTargetInfo, LatestCaptureSlot, ScreenCaptureStream,
-    VideoCaptureStream, WebcamConfig, WebcamDeviceInfo, list_capture_targets, list_webcam_devices,
-    start_screen_capture, start_webcam_capture,
+    CaptureStopHandle, CaptureTargetInfo, CaptureThumbnail, LatestCaptureSlot, ScreenCaptureStream,
+    VideoCaptureStream, WebcamConfig, WebcamDeviceInfo, capture_target_thumbnails,
+    list_capture_targets, list_webcam_devices, start_screen_capture, start_webcam_capture,
 };
 pub use decoder::{FfmpegVideoDecoder, VideoDecoder};
 pub use encoder::{EncodeStageTimes, FfmpegVideoEncoder, VideoEncoder, VideoEncoderConfig};

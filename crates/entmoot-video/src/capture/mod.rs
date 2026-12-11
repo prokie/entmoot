@@ -21,6 +21,7 @@ pub mod windows_mf;
 #[cfg(target_os = "windows")]
 pub mod windows_wgc;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -53,6 +54,36 @@ pub struct CaptureTargetInfo {
     pub height: u32,
     /// Owning process ID for window targets (enables auto-selecting paired per-app audio).
     pub process_id: Option<u32>,
+}
+
+/// Downscaled RGBA snapshot of a selectable capture target for the Share Screen picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureThumbnail {
+    /// Thumbnail width in pixels.
+    pub width: u32,
+    /// Thumbnail height in pixels.
+    pub height: u32,
+    /// Tightly packed 8-bit `RGBA` pixel data (`width * height * 4` bytes).
+    pub rgba: Arc<[u8]>,
+}
+
+/// Computes aspect-preserving thumbnail dimensions fitting inside `max_w × max_h`, never
+/// upscaling above `src_w × src_h`.
+pub(crate) fn fit_thumbnail_size(
+    src_w: u32,
+    src_h: u32,
+    max_w: u32,
+    max_h: u32,
+) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 || max_w == 0 || max_h == 0 {
+        return None;
+    }
+    let scale = (f64::from(max_w) / f64::from(src_w))
+        .min(f64::from(max_h) / f64::from(src_h))
+        .min(1.0);
+    let w = ((f64::from(src_w) * scale).round() as u32).clamp(1, max_w);
+    let h = ((f64::from(src_h) * scale).round() as u32).clamp(1, max_h);
+    Some((w, h))
 }
 
 /// Configuration for starting an OS screen or window capture session.
@@ -336,6 +367,27 @@ pub fn list_capture_targets() -> Result<Vec<CaptureTargetInfo>, CaptureError> {
     }
 }
 
+/// Captures small RGBA preview thumbnails for `targets` fitting within `max_width × max_height`,
+/// keyed by [`CaptureTargetInfo::id`].
+///
+/// Best-effort: targets that are minimized, closed, or refuse capture are omitted. On Linux this
+/// returns an empty map because the XDG Desktop Portal renders its own native previews.
+pub fn capture_target_thumbnails(
+    targets: &[CaptureTargetInfo],
+    max_width: u32,
+    max_height: u32,
+) -> HashMap<String, CaptureThumbnail> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_wgc::capture_target_thumbnails(targets, max_width, max_height)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (targets, max_width, max_height);
+        HashMap::new()
+    }
+}
+
 /// Starts a native OS screen or window capture session.
 pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<VideoCaptureStream, CaptureError> {
     #[cfg(target_os = "linux")]
@@ -442,5 +494,13 @@ mod tests {
         assert_eq!(normalize_even_dimensions(1201, 799), Some((1200, 798)));
         assert_eq!(normalize_even_dimensions(1920, 1080), Some((1920, 1080)));
         assert_eq!(normalize_even_dimensions(1, 100), None);
+    }
+
+    #[test]
+    fn fit_thumbnail_size_preserves_aspect_without_upscaling() {
+        assert_eq!(fit_thumbnail_size(2560, 1440, 320, 180), Some((320, 180)));
+        assert_eq!(fit_thumbnail_size(1440, 2560, 320, 180), Some((101, 180)));
+        assert_eq!(fit_thumbnail_size(200, 100, 320, 180), Some((200, 100)));
+        assert_eq!(fit_thumbnail_size(0, 100, 320, 180), None);
     }
 }

@@ -539,6 +539,8 @@ struct EntmootApp {
     audio_devices: Vec<AudioDeviceInfo>,
     webcam_devices: Vec<WebcamDeviceInfo>,
     capture_targets: Vec<CaptureTargetInfo>,
+    /// Preview thumbnails for the open Share Screen picker, keyed by target ID.
+    capture_thumbnails: HashMap<String, iced::widget::image::Handle>,
     app_audio_sources: Vec<AudioAppSource>,
     capture_device_id: Option<String>,
     playback_device_id: Option<String>,
@@ -620,6 +622,7 @@ impl EntmootApp {
                 audio_devices: Vec::new(),
                 webcam_devices: Vec::new(),
                 capture_targets: Vec::new(),
+                capture_thumbnails: HashMap::new(),
                 app_audio_sources: Vec::new(),
                 capture_device_id: None,
                 playback_device_id: None,
@@ -934,8 +937,12 @@ impl EntmootApp {
                     }
                 ) && (self.confirm_remove_saved.take().is_some()
                     || self.connected.as_mut().is_some_and(|conn| {
+                        let closed_share = conn.share_dialog.take().is_some();
+                        if closed_share {
+                            self.capture_thumbnails.clear();
+                        }
                         conn.channel_dialog.take().is_some()
-                            || conn.share_dialog.take().is_some()
+                            || closed_share
                             || std::mem::take(&mut conn.confirm_leave)
                     }))
                 {
@@ -1435,17 +1442,19 @@ impl EntmootApp {
                     can_open
                 });
                 if opened {
-                    self.send_cmd(ClientCommand::RefreshVideoSources);
+                    self.capture_thumbnails.clear();
+                    self.send_cmd(ClientCommand::RefreshShareSources);
                 }
             }
             Message::ShareDialog(msg) => match msg {
                 ShareDialogMsg::Refresh => {
-                    self.send_cmd(ClientCommand::RefreshVideoSources);
+                    self.send_cmd(ClientCommand::RefreshShareSources);
                 }
                 ShareDialogMsg::Close => {
                     if let Some(conn) = self.connected.as_mut() {
                         conn.share_dialog = None;
                     }
+                    self.capture_thumbnails.clear();
                 }
                 ShareDialogMsg::Tab(tab) => {
                     if let Some(conn) = self.connected.as_mut()
@@ -1498,6 +1507,7 @@ impl EntmootApp {
                         Some(dialog.build_config(self.screen_quality))
                     });
                     if let Some(cfg) = config {
+                        self.capture_thumbnails.clear();
                         self.send_cmd(ClientCommand::StartScreenShare(cfg));
                     }
                 }
@@ -2069,6 +2079,7 @@ impl EntmootApp {
             ClientUpdate::Disconnected { reason } => {
                 self.connecting_target = None;
                 self.connected = None;
+                self.capture_thumbnails.clear();
                 self.show_join_panel = true;
                 // A call on a background server continues.
                 if self.background.is_none() {
@@ -2216,6 +2227,7 @@ impl EntmootApp {
             }
             ClientUpdate::VoiceLeft => {
                 let mut mark_read = None;
+                self.capture_thumbnails.clear();
                 // A background server is kept only for its call.
                 if self.background.take().is_none()
                     && let Some(conn) = self.connected.as_mut()
@@ -2299,6 +2311,27 @@ impl EntmootApp {
                     && let Some(dialog) = conn.share_dialog.as_mut()
                 {
                     dialog.sync_sources(&self.capture_targets, &self.app_audio_sources);
+                }
+            }
+            ClientUpdate::CaptureThumbnails(thumbs) => {
+                if self
+                    .connected
+                    .as_ref()
+                    .is_some_and(|conn| conn.share_dialog.is_some())
+                {
+                    self.capture_thumbnails = thumbs
+                        .into_iter()
+                        .map(|(id, t)| {
+                            (
+                                id,
+                                iced::widget::image::Handle::from_rgba(
+                                    t.width,
+                                    t.height,
+                                    t.rgba.to_vec(),
+                                ),
+                            )
+                        })
+                        .collect();
                 }
             }
             ClientUpdate::ScreenShareStarted {

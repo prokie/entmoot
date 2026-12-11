@@ -1,8 +1,11 @@
-//! Modal dialog letting the user pick a screen/window and stream audio before sharing.
+//! Modal dialog letting the user pick a screen/window (with live preview thumbnails on Windows)
+//! and stream audio before sharing.
 
-use entmoot_client_core::CaptureSourceKind;
-use iced::widget::{Column, Space, button, container, pick_list, row, rule, scrollable, text};
-use iced::{Alignment, Element, Length};
+use entmoot_client_core::{CaptureSourceKind, CaptureTargetInfo};
+use iced::widget::{
+    Column, Row, Space, button, column, container, image, pick_list, row, rule, scrollable, text,
+};
+use iced::{Alignment, ContentFit, Element, Length};
 
 use crate::share_dialog::{ShareDialog, ShareDialogMsg, ShareTab, truncate_label};
 use crate::{EntmootApp, Message, theme};
@@ -29,7 +32,8 @@ impl EntmootApp {
             .align_y(Alignment::Center),
         );
 
-        if !self.capture_targets.is_empty() {
+        let has_targets = !self.capture_targets.is_empty();
+        if has_targets {
             let screen_count = self
                 .capture_targets
                 .iter()
@@ -56,48 +60,35 @@ impl EntmootApp {
                 .spacing(8),
             );
 
-            let mut list = Column::new().spacing(6);
-            let mut shown = 0usize;
-            for target in self
+            let tab_targets: Vec<&CaptureTargetInfo> = self
                 .capture_targets
                 .iter()
                 .filter(|t| t.kind == dialog.tab.kind())
-            {
-                shown += 1;
-                let selected = dialog.selected_target_id.as_deref() == Some(target.id.as_str());
-                let size_label = format!("{}×{}", target.width, target.height);
-                let title = match target.kind {
-                    CaptureSourceKind::Monitor => target.name.clone(),
-                    CaptureSourceKind::Window => truncate_label(&target.name, 54),
-                };
-                let mut item_row = row![
-                    text(title).size(13).color(theme::TEXT_PRIMARY),
-                    Space::new().width(Length::Fill),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center);
-                if target.kind == CaptureSourceKind::Window {
-                    item_row = item_row.push(text(size_label).size(11).color(theme::TEXT_MUTED));
-                }
-                list = list.push(
-                    button(item_row)
-                        .width(Length::Fill)
-                        .padding([8, 12])
-                        .style(theme::toggle_button(false, selected))
-                        .on_press(dialog_msg(ShareDialogMsg::SelectTarget(target.id.clone()))),
-                );
-            }
-            if shown == 0 {
+                .collect();
+
+            let mut grid = Column::new().spacing(10).width(Length::Fill);
+            if tab_targets.is_empty() {
                 let empty_msg = match dialog.tab {
                     ShareTab::Screens => "No displays found.",
                     ShareTab::Windows => "No shareable windows found.",
                 };
-                list = list.push(text(empty_msg).size(12).color(theme::TEXT_MUTED));
+                grid = grid.push(text(empty_msg).size(12).color(theme::TEXT_MUTED));
+            } else {
+                for pair in tab_targets.chunks(2) {
+                    let mut grid_row = Row::new().spacing(10).width(Length::Fill);
+                    for target in pair {
+                        grid_row = grid_row.push(self.view_share_target_card(dialog, target));
+                    }
+                    if pair.len() == 1 {
+                        grid_row = grid_row.push(Space::new().width(Length::Fill));
+                    }
+                    grid = grid.push(grid_row);
+                }
             }
 
             body = body.push(
-                container(scrollable(list).width(Length::Fill))
-                    .max_height(260)
+                container(scrollable(grid).width(Length::Fill))
+                    .max_height(360)
                     .width(Length::Fill),
             );
         } else {
@@ -176,8 +167,57 @@ impl EntmootApp {
         container(body)
             .padding(22)
             .width(Length::Fill)
-            .max_width(540)
+            .max_width(if has_targets { 680 } else { 540 })
             .style(theme::card_style)
+            .into()
+    }
+
+    /// One clickable preview tile representing a display monitor or application window.
+    fn view_share_target_card<'a>(
+        &'a self,
+        dialog: &'a ShareDialog,
+        target: &'a CaptureTargetInfo,
+    ) -> Element<'a, Message> {
+        let selected = dialog.selected_target_id.as_deref() == Some(target.id.as_str());
+        let size_label = format!("{}×{}", target.width, target.height);
+
+        let preview: Element<'a, Message> = match self.capture_thumbnails.get(&target.id) {
+            Some(handle) => container(
+                image(handle.clone())
+                    .content_fit(ContentFit::Contain)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .center_x(Length::Fill)
+            .center_y(140)
+            .style(theme::video_tile_style)
+            .into(),
+            None => container(text(size_label.clone()).size(12).color(theme::TEXT_MUTED))
+                .center_x(Length::Fill)
+                .center_y(140)
+                .style(theme::image_placeholder_style)
+                .into(),
+        };
+
+        let title = match target.kind {
+            CaptureSourceKind::Monitor => target.name.clone(),
+            CaptureSourceKind::Window => truncate_label(&target.name, 34),
+        };
+        let mut caption = row![
+            text(title).size(12).color(theme::TEXT_PRIMARY),
+            Space::new().width(Length::Fill),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        if target.kind == CaptureSourceKind::Window {
+            caption = caption.push(text(size_label).size(11).color(theme::TEXT_MUTED));
+        }
+
+        button(column![preview, caption].spacing(8).width(Length::Fill))
+            .width(Length::Fill)
+            .padding(8)
+            .style(theme::share_preview_card(selected))
+            .on_press(dialog_msg(ShareDialogMsg::SelectTarget(target.id.clone())))
             .into()
     }
 }

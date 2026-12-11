@@ -23,7 +23,7 @@ pub use client::{
     ChannelChanges, ClientError, ClientSession, PathTelemetry, PendingGopStream, ServerEvent,
     VideoGopReceiver, VideoGopSender, VideoStreamTransport, VoiceDatagramTransport,
 };
-pub use entmoot_video::{CaptureSourceKind, CaptureTargetInfo, WebcamDeviceInfo};
+pub use entmoot_video::{CaptureSourceKind, CaptureTargetInfo, CaptureThumbnail, WebcamDeviceInfo};
 pub use identity::{ClientIdentity, IdentityError};
 pub use ptt::{GlobalPttListener, PttKey, PttStatus};
 pub use runtime::{ClientCommand, ClientUpdate, run_client_actor};

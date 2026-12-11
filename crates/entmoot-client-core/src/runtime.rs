@@ -23,10 +23,10 @@ use entmoot_proto::wire::{
     VoiceChannelParticipants, VoiceParticipant, chat_event, voice_room_event,
 };
 use entmoot_video::{
-    CaptureConfig, CaptureError, CaptureTargetInfo, FfmpegVideoEncoder, VideoCapabilities,
-    VideoCaptureStream, VideoEncoder, VideoEncoderConfig, WebcamConfig, WebcamDeviceInfo,
-    list_capture_targets, list_webcam_devices, probe_capabilities, start_screen_capture,
-    start_webcam_capture,
+    CaptureConfig, CaptureError, CaptureTargetInfo, CaptureThumbnail, FfmpegVideoEncoder,
+    VideoCapabilities, VideoCaptureStream, VideoEncoder, VideoEncoderConfig, WebcamConfig,
+    WebcamDeviceInfo, capture_target_thumbnails, list_capture_targets, list_webcam_devices,
+    probe_capabilities, start_screen_capture, start_webcam_capture,
 };
 use rand::RngExt;
 use tokio::sync::mpsc;
@@ -241,6 +241,9 @@ pub enum ClientCommand {
     },
     /// Re-enumerate OS screen capture targets (Windows WGC) and per-app audio capture sources.
     RefreshVideoSources,
+    /// Re-enumerate OS screen capture targets and audio sources, and capture preview thumbnails
+    /// for the Share Screen picker.
+    RefreshShareSources,
     /// Open OS screen/window capture and begin publishing a live video (+ optional audio) stream.
     StartScreenShare(ScreenShareConfig),
     /// Stop the local user's active screen/game stream.
@@ -447,6 +450,9 @@ pub enum ClientUpdate {
         /// Probed local video encoder and decoder capabilities.
         capabilities: VideoCapabilities,
     },
+    /// Preview RGBA thumbnails for selectable capture targets (keyed by [`CaptureTargetInfo::id`]),
+    /// emitted after [`ClientCommand::RefreshShareSources`].
+    CaptureThumbnails(HashMap<String, CaptureThumbnail>),
     /// Local screen share started successfully and is publishing to the SFU.
     ScreenShareStarted {
         /// SFU stream descriptor assigned to the local screen share.
@@ -1371,7 +1377,7 @@ impl ActorState {
         }
     }
 
-    async fn emit_video_sources(&self) {
+    async fn emit_video_sources(&self) -> Vec<CaptureTargetInfo> {
         let caps = self.video_capabilities.clone();
         let enumerated = tokio::task::spawn_blocking(|| {
             let capture_targets = list_capture_targets().unwrap_or_default();
@@ -1387,13 +1393,34 @@ impl ActorState {
         if let Ok((capture_targets, webcam_devices, app_audio_sources)) = enumerated {
             self.update_tx
                 .emit(ClientUpdate::VideoSourcesUpdated {
-                    capture_targets,
+                    capture_targets: capture_targets.clone(),
                     webcam_devices,
                     app_audio_sources,
                     capabilities: caps,
                 })
                 .await;
+            return capture_targets;
         }
+        Vec::new()
+    }
+
+    async fn emit_share_sources_with_thumbnails(&self) {
+        let targets = self.emit_video_sources().await;
+        if targets.is_empty() {
+            return;
+        }
+        let update_tx = self.update_tx.clone();
+        tokio::spawn(async move {
+            let thumbs =
+                tokio::task::spawn_blocking(move || capture_target_thumbnails(&targets, 320, 180))
+                    .await
+                    .unwrap_or_default();
+            if !thumbs.is_empty() {
+                update_tx
+                    .emit(ClientUpdate::CaptureThumbnails(thumbs))
+                    .await;
+            }
+        });
     }
 
     async fn emit_device_list(&self) {
@@ -2166,7 +2193,11 @@ impl ActorState {
             }
 
             ClientCommand::RefreshVideoSources => {
-                self.emit_video_sources().await;
+                let _ = self.emit_video_sources().await;
+            }
+
+            ClientCommand::RefreshShareSources => {
+                self.emit_share_sources_with_thumbnails().await;
             }
 
             ClientCommand::StartScreenShare(config) => {
