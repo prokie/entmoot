@@ -24,6 +24,8 @@ const GRID_MAX_HEIGHT: f32 = 300.0;
 const TILE_WIDTH: f32 = 164.0;
 /// How long a recently triggered clip stays highlighted in the modal.
 const RECENT_PLAY_HIGHLIGHT: Duration = Duration::from_secs(4);
+/// Thickness of a playing clip's progress bar, and of the gap kept for it while idle.
+const PROGRESS_GIRTH: f32 = 2.0;
 /// Maximum visible name length before the Unicode ellipsis.
 const TILE_NAME_MAX_CHARS: usize = 16;
 
@@ -206,12 +208,13 @@ impl EntmootApp {
                     .on_input(Message::SoundboardFilterChanged),
             );
         }
-        if !in_voice_here {
-            body = body.push(
-                text("Join a voice channel on this server to play clips. Previews still play.")
-                    .size(12)
-                    .color(theme::TEXT_MUTED),
-            );
+        // Always one line, so the modal keeps its height when a play is announced.
+        let (status, status_color) = if !in_voice_here {
+            (
+                "Join a voice channel on this server to play clips. Previews still play."
+                    .to_owned(),
+                theme::TEXT_MUTED,
+            )
         } else if let Some((sound_id, user_id, at)) = &conn.last_soundboard_played
             && at.elapsed() < RECENT_PLAY_HIGHLIGHT
             && let Some(sound) = conn.soundboard_sounds.iter().find(|s| &s.id == sound_id)
@@ -221,14 +224,27 @@ impl EntmootApp {
                 .iter()
                 .find(|u| &u.id == user_id)
                 .map_or("Someone", |u| u.display_name.as_str());
-            body = body.push(
-                text(format!("{who} played \"{}\"", sound.name))
-                    .size(12)
-                    .color(theme::SPEAKING_GREEN),
-            );
-        }
-
+            (
+                format!("{who} played \"{}\"", sound.name),
+                theme::SPEAKING_GREEN,
+            )
+        } else {
+            (
+                "Click a clip to play it to everyone in your voice channel.".to_owned(),
+                theme::TEXT_MUTED,
+            )
+        };
         body = body
+            .push(
+                container(
+                    text(status)
+                        .size(12)
+                        .color(status_color)
+                        .wrapping(Wrapping::None),
+                )
+                .width(Length::Fill)
+                .clip(true),
+            )
             .push(
                 container(grid)
                     .max_height(GRID_MAX_HEIGHT)
@@ -290,14 +306,15 @@ impl EntmootApp {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let mut tile_content = column![play_row].spacing(5);
-        if let Some(progress) = playback_progress {
-            tile_content = tile_content.push(
-                progress_bar(0.0..=1.0, progress)
-                    .girth(2)
-                    .style(theme::level_meter_style(theme::ACCENT)),
-            );
-        }
+        // The bar's row is kept while idle, so a tile keeps its height as a clip plays.
+        let progress: Element<'a, Message> = match playback_progress {
+            Some(progress) => progress_bar(0.0..=1.0, progress)
+                .girth(PROGRESS_GIRTH)
+                .style(theme::level_meter_style(theme::ACCENT))
+                .into(),
+            None => Space::new().height(PROGRESS_GIRTH).into(),
+        };
+        let tile_content = column![play_row, progress].spacing(5);
         let mut play_btn = button(tile_content)
             .padding([8, 10])
             .width(Length::Fill)

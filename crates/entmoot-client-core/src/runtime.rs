@@ -44,7 +44,7 @@ use crate::video::WebcamShareConfig;
 
 use self::avatar::AvatarEvent;
 use self::connection::{ActiveConnection, ReconnectDone, Servers, Slot, next_server_event};
-use self::soundboard::SoundboardEvent;
+use self::soundboard::{PlayingClips, SoundboardEvent};
 use self::video::{LocalStream, PendingPublish};
 
 pub use self::messages::{ClientCommand, ClientUpdate, Departure, ListedInvite};
@@ -164,6 +164,8 @@ pub async fn run_client_actor(
         sound_player,
         soundboard_pcm_cache: HashMap::new(),
         soundboard_loading: HashSet::new(),
+        soundboard_call_clips: PlayingClips::default(),
+        soundboard_previews: PlayingClips::default(),
         last_deafen_cue: None,
         ptt_listener: None,
         channels,
@@ -299,6 +301,10 @@ struct ActorState {
     soundboard_pcm_cache: HashMap<String, Arc<[f32]>>,
     /// Blob hashes currently being downloaded/decoded for soundboard playback.
     soundboard_loading: HashSet<String>,
+    /// Clips playing in our voice call, so one played again before it ends is dropped.
+    soundboard_call_clips: PlayingClips,
+    /// Clips we are previewing, so one previewed again before it ends is dropped.
+    soundboard_previews: PlayingClips,
     /// When a deafen/undeafen cue last played, to avoid stacking an unmute cue on top of
     /// undeafen when unmuting automatically clears deafen.
     last_deafen_cue: Option<Instant>,

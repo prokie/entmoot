@@ -1,9 +1,11 @@
 //! Soundboard clip uploads, disk/memory caching, and local playback: for voice rooms, and
 //! previews only we hear.
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use entmoot_audio::decode_audio_clip;
 use entmoot_proto::blob::BlobHash;
@@ -28,6 +30,24 @@ pub(super) enum ClipPlayback {
     Call,
     /// We preview it, alone: heard whatever the call and the soundboard's mute.
     Preview,
+}
+
+/// Clips still playing, by id, with when each ends, so a clip played again before it ends
+/// does not start over itself.
+#[derive(Debug, Default)]
+pub(super) struct PlayingClips(HashMap<String, Instant>);
+
+impl PlayingClips {
+    /// Starts clip `sound_id`, `duration` long, at `now`, unless it is still playing.
+    /// Returns whether it started.
+    fn start(&mut self, sound_id: &str, duration: Duration, now: Instant) -> bool {
+        self.0.retain(|_, ends| *ends > now);
+        if self.0.contains_key(sound_id) {
+            return false;
+        }
+        self.0.insert(sound_id.to_owned(), now + duration);
+        true
+    }
 }
 
 /// Results sent back into the actor loop from background soundboard decode/transfer tasks.
@@ -153,12 +173,23 @@ impl ActorState {
         }
     }
 
+    /// Plays clip `sound_id`, played in our call on the server in `slot`, unless it is still
+    /// playing there: every client drops the same repeat, so no one hears it over itself.
     pub(super) async fn handle_soundboard_played(
         &mut self,
         slot: Slot,
         sound_id: String,
         triggered_by_user_id: String,
     ) {
+        let clip = self.find_clip(slot, &sound_id);
+        if let Some((_, duration)) = &clip
+            && !self
+                .soundboard_call_clips
+                .start(&sound_id, *duration, Instant::now())
+        {
+            debug!(%sound_id, "dropped soundboard play of a clip still playing in the call");
+            return;
+        }
         self.update_tx
             .emit(ClientUpdate::SoundboardPlayed {
                 sound_id: sound_id.clone(),
@@ -169,19 +200,27 @@ impl ActorState {
         if !self.call_hears_soundboard() {
             return;
         }
-        let Some(blob_hash) = self.clip_blob_hash(slot, &sound_id) else {
+        let Some((blob_hash, _)) = clip else {
             debug!(%sound_id, "soundboard clip not found in local soundboard list");
             return;
         };
         self.play_clip(slot, blob_hash, ClipPlayback::Call);
     }
 
-    /// Plays clip `sound_id` of the viewed server to us alone, loading it first if needed.
+    /// Plays clip `sound_id` of the viewed server to us alone, loading it first if needed,
+    /// unless its last preview is still playing.
     pub(super) fn preview_soundboard_sound(&mut self, sound_id: &str) {
-        let Some(blob_hash) = self.clip_blob_hash(Slot::Viewed, sound_id) else {
+        let Some((blob_hash, duration)) = self.find_clip(Slot::Viewed, sound_id) else {
             debug!(%sound_id, "soundboard clip to preview not found");
             return;
         };
+        if !self
+            .soundboard_previews
+            .start(sound_id, duration, Instant::now())
+        {
+            debug!(%sound_id, "soundboard clip is still previewing");
+            return;
+        }
         debug!(%sound_id, "previewing soundboard clip");
         self.play_clip(Slot::Viewed, blob_hash, ClipPlayback::Preview);
     }
@@ -194,14 +233,19 @@ impl ActorState {
             && self.config.soundboard_volume > 0.001
     }
 
-    /// The blob of clip `sound_id` on the server in `slot`.
-    fn clip_blob_hash(&mut self, slot: Slot, sound_id: &str) -> Option<String> {
+    /// The blob and length of clip `sound_id` on the server in `slot`.
+    fn find_clip(&mut self, slot: Slot, sound_id: &str) -> Option<(String, Duration)> {
         self.servers
             .get_mut(slot)?
             .soundboard_sounds
             .iter()
             .find(|s| s.id == sound_id)
-            .map(|s| s.blob_hash.clone())
+            .map(|s| {
+                (
+                    s.blob_hash.clone(),
+                    Duration::from_millis(u64::from(s.duration_ms)),
+                )
+            })
     }
 
     /// Plays clip `blob_hash` of the server in `slot` for `playback`: at once if it is in
@@ -405,4 +449,25 @@ async fn load_or_download_clip(
     })
     .await
     .map_err(|e| format!("Soundboard decode task failed: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clip_does_not_start_again_until_it_has_ended() {
+        let mut playing = PlayingClips::default();
+        let start = Instant::now();
+        let length = Duration::from_millis(2_400);
+
+        assert!(playing.start("airhorn", length, start));
+        assert!(!playing.start("airhorn", length, start + Duration::from_millis(300)));
+        assert!(!playing.start("airhorn", length, start + Duration::from_millis(2_399)));
+        assert!(
+            playing.start("drumroll", length, start + Duration::from_millis(300)),
+            "other clips still play alongside it"
+        );
+        assert!(playing.start("airhorn", length, start + length));
+    }
 }
