@@ -100,8 +100,9 @@ pub(crate) struct ServerSettings {
     pub(crate) invites: Option<Vec<ListedInvite>>,
     /// The people banned; `None` until the core lists them.
     pub(crate) bans: Option<Vec<BanInfo>>,
-    /// The text filtering the Members page's list by name.
-    pub(crate) member_filter: String,
+    /// The text filtering the shown page's list (members or clips) by name; cleared when
+    /// another page is shown.
+    pub(crate) filter: String,
 }
 
 impl ServerSettings {
@@ -111,7 +112,7 @@ impl ServerSettings {
             page,
             invites: None,
             bans: None,
-            member_filter: String::new(),
+            filter: String::new(),
         }
     }
 }
@@ -964,9 +965,15 @@ impl EntmootApp {
             return;
         }
         conn.server_menu_open = false;
-        conn.server_settings
-            .get_or_insert_with(|| ServerSettings::new(page))
-            .page = page;
+        // Its Manage button leads from the soundboard to its page here.
+        conn.soundboard_open = false;
+        let settings = conn
+            .server_settings
+            .get_or_insert_with(|| ServerSettings::new(page));
+        if settings.page != page {
+            settings.page = page;
+            settings.filter.clear();
+        }
         self.settings_page = None;
         self.show_join_panel = false;
         if page == ServerSettingsPage::InvitesAndBans {

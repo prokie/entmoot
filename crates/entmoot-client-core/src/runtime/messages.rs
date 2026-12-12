@@ -126,6 +126,12 @@ pub enum ClientCommand {
         /// Soundboard clip ID to trigger.
         sound_id: String,
     },
+    /// Play one of the viewed server's soundboard clips to us alone, at the soundboard volume,
+    /// in or out of a voice call. Plays even while the soundboard is muted, as it was asked for.
+    PreviewSoundboardSound {
+        /// Soundboard clip ID to preview.
+        sound_id: String,
+    },
     /// Re-enumerate available PipeWire / WASAPI audio input and output devices.
     RefreshDevices,
     /// Start local mic -> DSP -> VAD/PTT -> Opus -> speaker loopback test in Settings.

@@ -91,13 +91,20 @@ pub(crate) enum ServerSettingsPage {
     Overview,
     /// Everyone on the server and their roles, which Admins and Owners change here.
     Members,
+    /// The server's soundboard clips: previewed, added and deleted here.
+    Soundboard,
     /// The invites that can still be used, and the people banned (Admins and Owners).
     InvitesAndBans,
 }
 
 impl ServerSettingsPage {
     /// Every page, in the order the sidebar lists them.
-    pub(crate) const ALL: [Self; 3] = [Self::Overview, Self::Members, Self::InvitesAndBans];
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Overview,
+        Self::Members,
+        Self::Soundboard,
+        Self::InvitesAndBans,
+    ];
 }
 
 /// Which main view fills the stage while connected to a server.
@@ -145,15 +152,16 @@ pub(crate) enum Message {
     DisconnectPressed,
     /// Tries to reconnect to the viewed server now, rather than after the current delay.
     RetryReconnect,
-    /// Opens (`true`) or closes the viewed server's menu (invite, soundboard, server settings,
-    /// disconnect, leave).
+    /// Opens (`true`) or closes the viewed server's menu (invite, server settings, disconnect,
+    /// leave).
     ShowServerMenu(bool),
     /// Opens the viewed server's settings at a page, or shows that page of the open ones.
     ShowServerSettings(ServerSettingsPage),
     /// Closes the viewed server's settings (Done, or Esc), back to the channel they covered.
     CloseServerSettings,
-    /// The text filtering the member list of the viewed server's settings.
-    MemberFilterChanged(String),
+    /// The text filtering the list (members or clips) on the shown page of the viewed server's
+    /// settings.
+    ServerSettingsFilterChanged(String),
     /// Opens (`true`) or closes the dialog confirming that we leave the viewed server.
     ShowLeaveServer(bool),
     /// Opens a voice participant's menu, right-clicked in the sidebar or on the stage.
@@ -304,7 +312,7 @@ pub(crate) enum Message {
     SoundVolumeReleased,
     /// Plays a sample notification sound from Settings.
     PreviewSound(SoundEffect),
-    /// Opens (`true`) or closes the server soundboard modal.
+    /// Opens (`true`) or closes the soundboard modal, which plays clips in our voice call.
     ShowSoundboard(bool),
     /// Updates the new soundboard clip name input.
     SoundboardNameChanged(String),
@@ -320,6 +328,8 @@ pub(crate) enum Message {
     DeleteSoundboardSound(String),
     /// Plays a soundboard clip to everyone in the active voice channel.
     PlaySoundboardSound(String),
+    /// Plays a soundboard clip of the viewed server to us alone, in a call or not.
+    PreviewSoundboardSound(String),
     /// Locally mutes or unmutes server soundboard playback.
     ToggleSoundboardMuted,
     /// Moves the soundboard volume slider; saved on release.

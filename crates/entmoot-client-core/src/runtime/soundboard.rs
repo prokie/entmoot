@@ -1,4 +1,5 @@
-//! Soundboard clip uploads, disk/memory caching, and local playback for voice rooms.
+//! Soundboard clip uploads, disk/memory caching, and local playback: for voice rooms, and
+//! previews only we hear.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -19,13 +20,23 @@ use super::{ActorState, ClientUpdate};
 /// Maximum number of decoded stereo 48 kHz soundboard clips kept hot in RAM.
 const MAX_CACHED_CLIPS: usize = 32;
 
+/// Why a soundboard clip is played, which decides whether it still plays once it has loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClipPlayback {
+    /// Someone played it in our voice call: heard while we are in one, undeafened, with the
+    /// soundboard unmuted.
+    Call,
+    /// We preview it, alone: heard whatever the call and the soundboard's mute.
+    Preview,
+}
+
 /// Results sent back into the actor loop from background soundboard decode/transfer tasks.
 pub(super) enum SoundboardEvent {
     /// A clip blob was loaded (from disk cache or server) and decoded to 48 kHz stereo PCM.
     ClipReady {
         blob_hash: String,
         result: Result<Arc<[f32]>, String>,
-        play_after_load: bool,
+        playback: ClipPlayback,
     },
     /// A local audio file was validated, decoded, and uploaded as a blob, ready to register via RPC.
     UploadPrepared {
@@ -155,32 +166,56 @@ impl ActorState {
             })
             .await;
 
-        if self.self_deafened
-            || self.config.soundboard_muted
-            || self.config.soundboard_volume <= 0.001
-        {
+        if !self.call_hears_soundboard() {
             return;
         }
-
-        let Some(conn) = self.servers.get_mut(slot) else {
+        let Some(blob_hash) = self.clip_blob_hash(slot, &sound_id) else {
+            debug!(%sound_id, "soundboard clip not found in local soundboard list");
             return;
         };
-        let Some(blob_hash) = conn
+        self.play_clip(slot, blob_hash, ClipPlayback::Call);
+    }
+
+    /// Plays clip `sound_id` of the viewed server to us alone, loading it first if needed.
+    pub(super) fn preview_soundboard_sound(&mut self, sound_id: &str) {
+        let Some(blob_hash) = self.clip_blob_hash(Slot::Viewed, sound_id) else {
+            debug!(%sound_id, "soundboard clip to preview not found");
+            return;
+        };
+        debug!(%sound_id, "previewing soundboard clip");
+        self.play_clip(Slot::Viewed, blob_hash, ClipPlayback::Preview);
+    }
+
+    /// Whether clips played in our voice call are heard: not while deafened, with the
+    /// soundboard muted, or at no volume.
+    fn call_hears_soundboard(&self) -> bool {
+        !self.self_deafened
+            && !self.config.soundboard_muted
+            && self.config.soundboard_volume > 0.001
+    }
+
+    /// The blob of clip `sound_id` on the server in `slot`.
+    fn clip_blob_hash(&mut self, slot: Slot, sound_id: &str) -> Option<String> {
+        self.servers
+            .get_mut(slot)?
             .soundboard_sounds
             .iter()
             .find(|s| s.id == sound_id)
             .map(|s| s.blob_hash.clone())
-        else {
-            debug!(%sound_id, "soundboard clip not found in local soundboard list");
-            return;
-        };
+    }
 
+    /// Plays clip `blob_hash` of the server in `slot` for `playback`: at once if it is in
+    /// memory, else once it has been read from disk or downloaded, and decoded.
+    fn play_clip(&mut self, slot: Slot, blob_hash: String, playback: ClipPlayback) {
         if let Some(samples) = self.soundboard_pcm_cache.get(&blob_hash) {
             self.sound_player
                 .play_soundboard(Arc::clone(samples), self.config.soundboard_volume);
             return;
         }
-
+        let Some(conn) = self.servers.get_mut(slot) else {
+            return;
+        };
+        // Already loading: it plays once, for whichever asked first.
         if !self.soundboard_loading.insert(blob_hash.clone()) {
             return;
         }
@@ -193,7 +228,7 @@ impl ActorState {
                 .send(SoundboardEvent::ClipReady {
                     blob_hash,
                     result,
-                    play_after_load: true,
+                    playback,
                 })
                 .await;
         });
@@ -204,18 +239,20 @@ impl ActorState {
             SoundboardEvent::ClipReady {
                 blob_hash,
                 result,
-                play_after_load,
+                playback,
             } => {
                 self.soundboard_loading.remove(&blob_hash);
                 match result {
                     Ok(samples) => {
                         self.insert_soundboard_cache(blob_hash, Arc::clone(&samples));
-                        if play_after_load
-                            && self.servers.voice().is_some()
-                            && !self.self_deafened
-                            && !self.config.soundboard_muted
-                            && self.config.soundboard_volume > 0.001
-                        {
+                        // The call may have ended, or the soundboard been muted, meanwhile.
+                        let play = match playback {
+                            ClipPlayback::Call => {
+                                self.servers.voice().is_some() && self.call_hears_soundboard()
+                            }
+                            ClipPlayback::Preview => true,
+                        };
+                        if play {
                             self.sound_player
                                 .play_soundboard(samples, self.config.soundboard_volume);
                         }

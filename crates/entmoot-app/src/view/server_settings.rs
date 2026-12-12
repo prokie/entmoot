@@ -1,12 +1,13 @@
-//! Server Settings: the viewed server's overview, its members, and its invites and bans, one page
-//! at a time, picked from the list the sidebar shows while they are open. The pages are built
+//! Server Settings: the viewed server's overview, its members, its soundboard, and its invites
+//! and bans, one page at a time, picked from the list the sidebar shows while they are open. The pages are built
 //! from the settings' header, cards and rows (see `settings`), so the two read alike.
 
 use std::cmp::Reverse;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use entmoot_client_core::ListedInvite;
-use entmoot_proto::wire::{BanInfo, Role, UserInfo};
+use entmoot_proto::wire::{BanInfo, Role, SoundboardSoundInfo, UserInfo};
+use entmoot_proto::{MAX_SOUNDBOARD_DURATION_MS, MAX_SOUNDBOARD_SOUNDS, is_valid_soundboard_name};
 use iced::widget::text::Wrapping;
 use iced::widget::{
     Column, Row, Space, button, column, container, image, row, text, text_input, tooltip,
@@ -21,6 +22,7 @@ use super::settings::{
     page_header, secondary_button, setting_row, settings_page,
 };
 use super::sidebar::server_monogram;
+use super::soundboard::format_duration_ms;
 use super::{CHANNEL_LIST_SPACING, avatar, hairline, with_tooltip};
 use crate::chat::format_timestamp_ms;
 use crate::{ConnectedServerState, EntmootApp, Message, ServerSettings, ServerSettingsPage, theme};
@@ -35,8 +37,8 @@ const PRESENCE_DOT_SIZE: f32 = 12.0;
 const LIST_SPACING: f32 = 6.0;
 /// Space above and below the hairline between two invites or two bans.
 const LIST_ROW_GAP: f32 = 8.0;
-/// Width of the field filtering the member list.
-const MEMBER_FILTER_WIDTH: f32 = 200.0;
+/// Width of the field filtering the member or clip list.
+const LIST_FILTER_WIDTH: f32 = 200.0;
 /// Width of the icon over an empty list.
 const EMPTY_ICON_SIZE: f32 = 32.0;
 /// Bytes of the certificate fingerprint on each of its lines, so it fits beside its label.
@@ -47,6 +49,7 @@ fn page_title(page: ServerSettingsPage) -> &'static str {
     match page {
         ServerSettingsPage::Overview => "Overview",
         ServerSettingsPage::Members => "Members",
+        ServerSettingsPage::Soundboard => "Soundboard",
         ServerSettingsPage::InvitesAndBans => "Invites & Bans",
     }
 }
@@ -61,6 +64,10 @@ fn page_description(page: ServerSettingsPage, server_name: &str) -> String {
         ServerSettingsPage::Members => {
             format!("Everyone who has joined {server_name}, and the role each holds.")
         }
+        ServerSettingsPage::Soundboard => format!(
+            "Short clips anyone in a voice channel on {server_name} can play to everyone there. \
+             Preview one to hear it alone."
+        ),
         ServerSettingsPage::InvitesAndBans => {
             format!("Who can still join {server_name} with an invite, and who never can.")
         }
@@ -72,6 +79,7 @@ fn page_icon(page: ServerSettingsPage) -> Icon {
     match page {
         ServerSettingsPage::Overview => Icon::Server,
         ServerSettingsPage::Members => Icon::Users,
+        ServerSettingsPage::Soundboard => Icon::AudioLines,
         ServerSettingsPage::InvitesAndBans => Icon::Shield,
     }
 }
@@ -136,7 +144,11 @@ impl EntmootApp {
                 self.view_server_profile_card(conn),
                 view_connection_card(conn),
             ],
-            ServerSettingsPage::Members => vec![view_members_card(conn, &settings.member_filter)],
+            ServerSettingsPage::Members => vec![view_members_card(conn, &settings.filter)],
+            ServerSettingsPage::Soundboard => vec![
+                view_clips_card(conn, &settings.filter),
+                view_add_clip_card(conn),
+            ],
             ServerSettingsPage::InvitesAndBans => vec![
                 view_invites_card(conn, settings.invites.as_deref()),
                 view_bans_card(conn, settings.bans.as_deref()),
@@ -269,10 +281,10 @@ fn copyable<'a>(
 /// Members, the online before the offline.
 fn view_members_card<'a>(conn: &'a ConnectedServerState, filter: &'a str) -> Element<'a, Message> {
     let search = text_input("Search members", filter)
-        .on_input(Message::MemberFilterChanged)
+        .on_input(Message::ServerSettingsFilterChanged)
         .size(BODY_SIZE)
         .padding([6, 10])
-        .width(MEMBER_FILTER_WIDTH);
+        .width(LIST_FILTER_WIDTH);
     let query = filter.trim().to_lowercase();
     let mut members: Vec<&UserInfo> = conn
         .users
@@ -377,6 +389,194 @@ fn member_row<'a>(conn: &'a ConnectedServerState, user: &'a UserInfo) -> Element
             ));
     }
     member.into()
+}
+
+/// The server's clips whose names contain `filter`, each with a button previewing it, and one
+/// deleting it where we may.
+fn view_clips_card<'a>(conn: &'a ConnectedServerState, filter: &'a str) -> Element<'a, Message> {
+    let search = text_input("Search clips", filter)
+        .on_input(Message::ServerSettingsFilterChanged)
+        .size(BODY_SIZE)
+        .padding([6, 10])
+        .width(LIST_FILTER_WIDTH);
+    let query = filter.trim().to_lowercase();
+    let clips: Vec<&SoundboardSoundInfo> = conn
+        .soundboard_sounds
+        .iter()
+        .filter(|s| query.is_empty() || s.name.to_lowercase().contains(&query))
+        .collect();
+    let list = if clips.is_empty() {
+        let note = if query.is_empty() {
+            "No clips yet. Add the first one below.".to_string()
+        } else {
+            format!("No clip's name contains “{}”.", filter.trim())
+        };
+        empty_state(Some(Icon::AudioLines), note)
+    } else {
+        hairline_list(clips.into_iter().map(|sound| clip_row(conn, sound)))
+    };
+    card_with_header(
+        header_with(
+            "Clips",
+            format!(
+                "{} of {MAX_SOUNDBOARD_SOUNDS} clips",
+                conn.soundboard_sounds.len()
+            ),
+            search,
+        ),
+        column![list],
+    )
+}
+
+/// Clip `sound` in the clip list: a button previewing it, its name, length and who added it,
+/// and a button deleting it where we may.
+fn clip_row<'a>(
+    conn: &'a ConnectedServerState,
+    sound: &'a SoundboardSoundInfo,
+) -> Element<'a, Message> {
+    let added_by = match &sound.created_by_user_id {
+        Some(id) => member_name(conn, id),
+        None => "a former member",
+    };
+    let mut clip = row![
+        preview_button(&sound.id),
+        column![
+            text(&sound.name).size(BODY_SIZE).color(theme::TEXT_PRIMARY),
+            text(format!(
+                "{} · Added by {added_by}",
+                format_duration_ms(sound.duration_ms)
+            ))
+            .size(NOTE_SIZE)
+            .color(theme::TEXT_MUTED),
+        ]
+        .spacing(2),
+        Space::new().width(Length::Fill),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    if conn.can_delete_soundboard_sound(sound) {
+        clip = clip.push(
+            button(text("Delete").size(12))
+                .padding([5, 10])
+                .style(theme::soft_danger_button)
+                .on_press(Message::DeleteSoundboardSound(sound.id.clone())),
+        );
+    }
+    clip.into()
+}
+
+/// A button playing clip `sound_id` to us alone.
+pub(super) fn preview_button<'a>(sound_id: &str) -> Element<'a, Message> {
+    with_tooltip(
+        button(icons::icon(Icon::Headphones, 15.0, theme::ICON))
+            .padding(6)
+            .style(theme::icon_button(false))
+            .on_press(Message::PreviewSoundboardSound(sound_id.to_string())),
+        "Preview",
+        tooltip::Position::Top,
+    )
+}
+
+/// The form adding a clip: an audio file, and the name it is shown by.
+fn view_add_clip_card(conn: &ConnectedServerState) -> Element<'_, Message> {
+    let header = header_with(
+        "Add a Clip",
+        format!(
+            "MP3, WAV, OGG or FLAC, up to {} seconds. Everyone on {} can play it.",
+            MAX_SOUNDBOARD_DURATION_MS / 1_000,
+            conn.server_name
+        ),
+        Space::new(),
+    );
+    if conn.soundboard_sounds.len() >= MAX_SOUNDBOARD_SOUNDS {
+        return card_with_header(
+            header,
+            column![
+                text(format!(
+                    "The soundboard is full ({MAX_SOUNDBOARD_SOUNDS} clips). Delete a clip to \
+                     add another."
+                ))
+                .size(NOTE_SIZE)
+                .color(theme::TEXT_MUTED)
+            ],
+        );
+    }
+
+    let uploading = conn.soundboard_uploading;
+    let mut choose = button(
+        row![
+            icons::icon(Icon::AudioLines, 13.0, theme::TEXT_PRIMARY),
+            text("Choose Audio…").size(12),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 10])
+    .style(theme::toggle_button(false, false));
+    if !uploading {
+        choose = choose.on_press(Message::PickSoundboardFile);
+    }
+    let chosen = conn
+        .soundboard_pending_file
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .and_then(|name| name.to_str());
+    let file = row![
+        choose,
+        container(
+            text(chosen.unwrap_or("No file chosen"))
+                .size(BODY_SIZE)
+                .color(if chosen.is_some() {
+                    theme::TEXT_PRIMARY
+                } else {
+                    theme::TEXT_MUTED
+                })
+                .wrapping(Wrapping::None),
+        )
+        .width(Length::Fill)
+        .clip(true),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+
+    let can_submit = !uploading
+        && chosen.is_some()
+        && is_valid_soundboard_name(conn.soundboard_name_input.trim());
+    let mut name = text_input("Clip name", &conn.soundboard_name_input)
+        .size(BODY_SIZE)
+        .padding([6, 10])
+        .width(Length::Fill);
+    if !uploading {
+        name = name.on_input(Message::SoundboardNameChanged);
+        if can_submit {
+            name = name.on_submit(Message::SubmitSoundboardSound);
+        }
+    }
+    let label = if uploading {
+        "Uploading…"
+    } else {
+        "Add Clip"
+    };
+    let add = if can_submit {
+        button(text(label).size(12))
+            .padding([5, 14])
+            .style(theme::primary_button(false))
+            .on_press(Message::SubmitSoundboardSound)
+    } else {
+        button(text(label).size(12))
+            .padding([5, 14])
+            .style(theme::toggle_button(false, false))
+    };
+    card_with_header(
+        header,
+        column![
+            setting_row("Audio File", file),
+            setting_row(
+                "Name",
+                row![name, add].spacing(8).align_y(Alignment::Center)
+            ),
+        ],
+    )
 }
 
 /// The invites that can still be used, with a button making another.

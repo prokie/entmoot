@@ -10,8 +10,8 @@ use crate::{ConnectedServerState, EntmootApp, Message, ServerSettingsPage, theme
 
 impl EntmootApp {
     /// The menu under the sidebar's server name, for quick actions: the server's address,
-    /// connection state and TLS fingerprint (copied when clicked), then invite, the soundboard
-    /// and the server's settings, which hold its administration; then disconnect and leave.
+    /// connection state and TLS fingerprint (copied when clicked), then invite and the server's
+    /// settings, which hold its administration and soundboard; then disconnect and leave.
     pub(super) fn view_server_menu<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
@@ -75,12 +75,6 @@ impl EntmootApp {
                 "Invite People",
                 false,
                 Some(Message::CreateInvitePressed)
-            ),
-            menu_item(
-                Icon::AudioLines,
-                "Soundboard",
-                false,
-                (!reconnecting).then_some(Message::ShowSoundboard(true))
             ),
             menu_item(
                 Icon::Settings,

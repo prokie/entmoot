@@ -369,6 +369,9 @@ impl ActorState {
             ClientCommand::PlaySoundboardSound { sound_id } => {
                 self.play_soundboard_sound(sound_id).await;
             }
+            ClientCommand::PreviewSoundboardSound { sound_id } => {
+                self.preview_soundboard_sound(&sound_id);
+            }
             ClientCommand::RefreshDevices => self.emit_device_list().await,
             ClientCommand::StartMicTest => self.start_mic_test().await,
             ClientCommand::StopMicTest => self.stop_mic_test().await,

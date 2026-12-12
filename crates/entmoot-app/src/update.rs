@@ -207,13 +207,13 @@ impl EntmootApp {
             }
             Message::ShowServerSettings(page) => self.show_server_settings(page),
             Message::CloseServerSettings => self.close_server_settings(),
-            Message::MemberFilterChanged(filter) => {
+            Message::ServerSettingsFilterChanged(filter) => {
                 if let Some(settings) = self
                     .connected
                     .as_mut()
                     .and_then(|conn| conn.server_settings.as_mut())
                 {
-                    settings.member_filter = filter;
+                    settings.filter = filter;
                 }
             }
             Message::ShowLeaveServer(open) => {
@@ -720,6 +720,9 @@ impl EntmootApp {
             }
             Message::PlaySoundboardSound(sound_id) => {
                 self.send_cmd(ClientCommand::PlaySoundboardSound { sound_id });
+            }
+            Message::PreviewSoundboardSound(sound_id) => {
+                self.send_cmd(ClientCommand::PreviewSoundboardSound { sound_id });
             }
             Message::ToggleSoundboardMuted => {
                 self.soundboard_muted = !self.soundboard_muted;

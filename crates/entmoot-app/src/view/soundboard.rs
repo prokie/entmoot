@@ -1,9 +1,11 @@
-//! Server soundboard modal: playback grid, local mute & volume controls, and clip upload form.
+//! Soundboard modal, opened from the voice dock to play clips in our call: local mute and
+//! volume, and the clips, each previewed to us alone from its corner. Clips are added and
+//! deleted in Server Settings → Soundboard.
 
 use std::time::Duration;
 
 use entmoot_proto::wire::SoundboardSoundInfo;
-use entmoot_proto::{MAX_SOUNDBOARD_DURATION_MS, MAX_SOUNDBOARD_SOUNDS, is_valid_soundboard_name};
+use entmoot_proto::{MAX_SOUNDBOARD_DURATION_MS, MAX_SOUNDBOARD_SOUNDS};
 use iced::widget::text::Wrapping;
 use iced::widget::{
     Row, Space, button, column, container, hover, progress_bar, row, scrollable, slider, text,
@@ -12,8 +14,9 @@ use iced::widget::{
 use iced::{Alignment, Element, Font, Length};
 
 use super::icons::{self, Icon};
-use super::{danger_icon_button, hairline, modal_close_button, with_tooltip};
-use crate::{ConnectedServerState, EntmootApp, Message, theme};
+use super::server_settings::preview_button;
+use super::{modal_close_button, with_tooltip};
+use crate::{ConnectedServerState, EntmootApp, Message, ServerSettingsPage, theme};
 
 /// Maximum height of the scrollable sound grid inside the modal.
 const GRID_MAX_HEIGHT: f32 = 300.0;
@@ -25,7 +28,7 @@ const RECENT_PLAY_HIGHLIGHT: Duration = Duration::from_secs(4);
 const TILE_NAME_MAX_CHARS: usize = 16;
 
 impl EntmootApp {
-    /// The server soundboard modal: volume/mute controls, sound grid, and add-clip footer.
+    /// The soundboard modal: volume and mute, then the clips, played in our call when pressed.
     pub(super) fn view_soundboard_modal<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
@@ -45,6 +48,21 @@ impl EntmootApp {
             .padding([3, 7])
             .style(theme::video_overlay_pill_style),
             Space::new().width(Length::Fill),
+            with_tooltip(
+                button(
+                    row![
+                        icons::icon(Icon::Settings, 13.0, theme::ICON),
+                        text("Manage").size(12),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([4, 8])
+                .style(theme::subtle_action_button)
+                .on_press(manage_clips()),
+                "Add and delete clips in Server Settings",
+                tooltip::Position::Bottom,
+            ),
             modal_close_button(Message::ShowSoundboard(false)),
         ]
         .spacing(8)
@@ -111,11 +129,16 @@ impl EntmootApp {
                         .size(14)
                         .color(theme::TEXT_PRIMARY),
                     text(format!(
-                        "Add a short MP3, WAV, OGG, or FLAC clip (up to {}s) below.",
+                        "Add short MP3, WAV, OGG or FLAC clips (up to {}s) in Server Settings.",
                         MAX_SOUNDBOARD_DURATION_MS / 1_000
                     ))
                     .size(12)
                     .color(theme::TEXT_MUTED),
+                    Space::new().height(4),
+                    button(text("Add Clips").size(12))
+                        .padding([5, 12])
+                        .style(theme::toggle_button(false, false))
+                        .on_press(manage_clips()),
                 ]
                 .spacing(6)
                 .align_x(Alignment::Center),
@@ -155,8 +178,7 @@ impl EntmootApp {
                                 && conn.animation_now.saturating_duration_since(*at)
                                     < RECENT_PLAY_HIGHLIGHT
                         });
-                self.view_soundboard_tile(
-                    conn,
+                Self::view_soundboard_tile(
                     sound,
                     in_voice_here && !reconnecting,
                     playback_progress,
@@ -186,7 +208,7 @@ impl EntmootApp {
         }
         if !in_voice_here {
             body = body.push(
-                text("Join a voice channel on this server to play clips.")
+                text("Join a voice channel on this server to play clips. Previews still play.")
                     .size(12)
                     .color(theme::TEXT_MUTED),
             );
@@ -212,8 +234,6 @@ impl EntmootApp {
                     .max_height(GRID_MAX_HEIGHT)
                     .width(Length::Fill),
             )
-            .push(hairline())
-            .push(Self::view_soundboard_upload_footer(conn, reconnecting))
             .spacing(12);
 
         container(body)
@@ -224,9 +244,9 @@ impl EntmootApp {
             .into()
     }
 
+    /// Clip `sound`, played in our call when pressed if `can_play`, with its preview button
+    /// shown while hovered.
     fn view_soundboard_tile<'a>(
-        &'a self,
-        conn: &'a ConnectedServerState,
         sound: &'a SoundboardSoundInfo,
         can_play: bool,
         playback_progress: Option<f32>,
@@ -286,109 +306,20 @@ impl EntmootApp {
             play_btn = play_btn.on_press(Message::PlaySoundboardSound(sound.id.clone()));
         }
 
-        let mut tile: Element<'a, Message> = play_btn.into();
-        if conn.can_delete_soundboard_sound(sound) && conn.reconnect_attempt.is_none() {
-            let delete = danger_icon_button(
-                Icon::Trash2,
-                "Delete clip",
-                Message::DeleteSoundboardSound(sound.id.clone()),
-                tooltip::Position::Top,
-            );
-            let overlay = container(delete)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::End)
-                .align_y(Alignment::Start)
-                .padding(3);
-            tile = hover(tile, overlay);
-        }
-
-        container(tile).width(TILE_WIDTH).into()
+        // Previewing works out of a call too, while the tile itself cannot play.
+        let overlay = container(preview_button(&sound.id))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::Center)
+            .padding([0, 4]);
+        container(hover(play_btn, overlay)).width(TILE_WIDTH).into()
     }
+}
 
-    fn view_soundboard_upload_footer(
-        conn: &ConnectedServerState,
-        reconnecting: bool,
-    ) -> Element<'_, Message> {
-        if conn.soundboard_sounds.len() >= MAX_SOUNDBOARD_SOUNDS {
-            return text(format!(
-                "Soundboard limit reached ({MAX_SOUNDBOARD_SOUNDS} clips). Delete a clip to add another."
-            ))
-            .size(12)
-            .color(theme::TEXT_MUTED)
-            .into();
-        }
-
-        let file_label = conn
-            .soundboard_pending_file
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-            .unwrap_or("Choose Audio…");
-
-        let mut choose_btn = button(
-            container(
-                row![
-                    icons::icon(Icon::AudioLines, 13.0, theme::TEXT_PRIMARY),
-                    text(file_label).size(12).wrapping(Wrapping::None),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .max_width(150)
-            .clip(true),
-        )
-        .padding([7, 10])
-        .style(theme::toggle_button(false, false));
-        if !conn.soundboard_uploading && !reconnecting {
-            choose_btn = choose_btn.on_press(Message::PickSoundboardFile);
-        }
-
-        let name_ok = is_valid_soundboard_name(conn.soundboard_name_input.trim());
-        let can_submit = !conn.soundboard_uploading
-            && !reconnecting
-            && conn.soundboard_pending_file.is_some()
-            && name_ok;
-
-        let mut name_input = text_input("Clip name", &conn.soundboard_name_input)
-            .size(13)
-            .padding([6, 10])
-            .width(Length::Fill);
-        if !conn.soundboard_uploading {
-            name_input = name_input.on_input(Message::SoundboardNameChanged);
-            if can_submit {
-                name_input = name_input.on_submit(Message::SubmitSoundboardSound);
-            }
-        }
-
-        let mut add_btn = button(
-            text(if conn.soundboard_uploading {
-                "Uploading…"
-            } else {
-                "Add"
-            })
-            .size(13),
-        )
-        .padding([6, 14])
-        .style(theme::send_button(can_submit));
-        if can_submit {
-            add_btn = add_btn.on_press(Message::SubmitSoundboardSound);
-        }
-
-        column![
-            row![choose_btn, name_input, add_btn]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            text(format!(
-                "MP3, WAV, OGG, or FLAC • up to {} seconds • shared with everyone on this server",
-                MAX_SOUNDBOARD_DURATION_MS / 1_000
-            ))
-            .size(11)
-            .color(theme::TEXT_MUTED),
-        ]
-        .spacing(6)
-        .into()
-    }
+/// Shows the soundboard's page of Server Settings, where clips are added and deleted.
+fn manage_clips() -> Message {
+    Message::ShowServerSettings(ServerSettingsPage::Soundboard)
 }
 
 fn ellipsize_name(name: &str, max_chars: usize) -> String {
@@ -403,7 +334,8 @@ fn ellipsize_name(name: &str, max_chars: usize) -> String {
     }
 }
 
-fn format_duration_ms(ms: u32) -> String {
+/// A clip's length, `ms` milliseconds, to a tenth of a second: `2.4s`.
+pub(super) fn format_duration_ms(ms: u32) -> String {
     let tenths = (ms.max(100) + 50) / 100;
     format!("{}.{}s", tenths / 10, tenths % 10)
 }

@@ -449,9 +449,9 @@ fn the_member_list_filters_and_moderates_whom_we_may() {
     let _ = app.view(app.main_window);
 
     // The filter is kept until the settings close, and an empty result draws too.
-    let _ = app.update(Message::MemberFilterChanged("AN".into()));
+    let _ = app.update(Message::ServerSettingsFilterChanged("AN".into()));
     let _ = app.view(app.main_window);
-    let _ = app.update(Message::MemberFilterChanged("nobody".into()));
+    let _ = app.update(Message::ServerSettingsFilterChanged("nobody".into()));
     let _ = app.view(app.main_window);
     let filter = |app: &EntmootApp| {
         app.connected
@@ -459,7 +459,7 @@ fn the_member_list_filters_and_moderates_whom_we_may() {
             .unwrap()
             .server_settings
             .as_ref()
-            .map(|s| s.member_filter.clone())
+            .map(|s| s.filter.clone())
     };
     assert_eq!(filter(&app).as_deref(), Some("nobody"));
 

@@ -487,10 +487,13 @@ fn dragging_voice_users_moves_them_or_joins_for_self() {
 }
 
 #[test]
-fn soundboard_modal_controls_uploads_and_delete_permissions() {
+fn soundboard_plays_previews_uploads_and_deletes_by_permission() {
     use std::path::PathBuf;
 
+    use entmoot_proto::MAX_SOUNDBOARD_SOUNDS;
     use entmoot_proto::wire::SoundboardSoundInfo;
+
+    use crate::ServerSettingsPage;
 
     let mut app = connected_app();
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -542,6 +545,38 @@ fn soundboard_modal_controls_uploads_and_delete_permissions() {
         .clear();
     app.connected.as_mut().unwrap().soundboard_name_input = "old draft".into();
 
+    // Previewing plays a clip to us alone, from the modal or Server Settings.
+    let _ = app.update(Message::PreviewSoundboardSound("s2".into()));
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::PreviewSoundboardSound { sound_id }] if sound_id == "s2"
+    ));
+
+    // The modal's Manage button swaps it for Server Settings → Soundboard, where clips are
+    // added and deleted.
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Soundboard));
+    let conn = app.connected.as_ref().unwrap();
+    assert!(!conn.soundboard_open);
+    assert_eq!(
+        conn.server_settings.as_ref().map(|s| s.page),
+        Some(ServerSettingsPage::Soundboard)
+    );
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::ServerSettingsFilterChanged("air".into()));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Members));
+    assert_eq!(
+        app.connected
+            .as_ref()
+            .unwrap()
+            .server_settings
+            .as_ref()
+            .map(|s| s.filter.as_str()),
+        Some(""),
+        "each page's search starts empty"
+    );
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Soundboard));
+
     // Picking a file auto-fills the clip name from its stem, then submits CreateSoundboardSound.
     let _ = app.update(Message::SoundboardFilePicked(Some(PathBuf::from(
         "victory_fanfare.mp3",
@@ -550,8 +585,10 @@ fn soundboard_modal_controls_uploads_and_delete_permissions() {
         app.connected.as_ref().unwrap().soundboard_name_input,
         "victory_fanfare"
     );
+    let _ = app.view(app.main_window);
     let _ = app.update(Message::SubmitSoundboardSound);
     assert!(app.connected.as_ref().unwrap().soundboard_uploading);
+    let _ = app.view(app.main_window);
     assert!(sent_commands(&mut rx).iter().any(|c| matches!(
         c,
         ClientCommand::CreateSoundboardSound { name, .. } if name == "victory_fanfare"
@@ -596,7 +633,19 @@ fn soundboard_modal_controls_uploads_and_delete_permissions() {
         ClientCommand::SetSoundboardVolume(v) if (*v - 0.45).abs() < 1e-5
     )));
 
-    // Esc closes the soundboard modal.
+    // A full soundboard takes no more clips.
+    app.connected.as_mut().unwrap().soundboard_sounds = (0..MAX_SOUNDBOARD_SOUNDS)
+        .map(|n| SoundboardSoundInfo {
+            id: format!("clip{n}"),
+            name: format!("Clip {n}"),
+            ..other_clip.clone()
+        })
+        .collect();
+    let _ = app.view(app.main_window);
+
+    // Esc closes the soundboard modal, before the settings under it.
+    let _ = app.update(Message::ShowSoundboard(true));
+    let _ = app.view(app.main_window);
     let _ = app.update(Message::KeyboardEvent(keyboard::Event::KeyPressed {
         key: Key::Named(keyboard::key::Named::Escape),
         modified_key: Key::Named(keyboard::key::Named::Escape),
@@ -606,5 +655,7 @@ fn soundboard_modal_controls_uploads_and_delete_permissions() {
         text: None,
         repeat: false,
     }));
-    assert!(!app.connected.as_ref().unwrap().soundboard_open);
+    let conn = app.connected.as_ref().unwrap();
+    assert!(!conn.soundboard_open);
+    assert!(conn.server_settings.is_some());
 }
