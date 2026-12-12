@@ -24,7 +24,7 @@ use crate::channel_dialog::ChannelDialog;
 use crate::channel_drag::ChannelDrag;
 use crate::chat::ChatStore;
 use crate::mentions::{self, MentionPick};
-use crate::message::{ActiveStage, AdminTab, Message, ParticipantMenu, SettingsPage};
+use crate::message::{ActiveStage, Message, ParticipantMenu, ServerSettingsPage, SettingsPage};
 use crate::share_dialog::ShareDialog;
 use crate::stats::RateMeter;
 use crate::video_stage::VideoStageState;
@@ -91,14 +91,29 @@ pub(crate) struct ConfirmRemoval {
     pub(crate) ban: bool,
 }
 
-/// The Invites & Bans dialog, with the viewed server's invites and bans as last listed.
+/// A server's settings, shown in place of its channel while open, with its invites and bans as
+/// last listed.
 #[derive(Debug, Clone)]
-pub(crate) struct AdminDialog {
-    pub(crate) tab: AdminTab,
+pub(crate) struct ServerSettings {
+    pub(crate) page: ServerSettingsPage,
     /// The invites that can still be used; `None` until the core lists them.
     pub(crate) invites: Option<Vec<ListedInvite>>,
     /// The people banned; `None` until the core lists them.
     pub(crate) bans: Option<Vec<BanInfo>>,
+    /// The text filtering the Members page's list by name.
+    pub(crate) member_filter: String,
+}
+
+impl ServerSettings {
+    /// The settings at `page`, with nothing listed yet.
+    fn new(page: ServerSettingsPage) -> Self {
+        Self {
+            page,
+            invites: None,
+            bans: None,
+            member_filter: String::new(),
+        }
+    }
 }
 
 /// A paste into the composer: the channel's draft before it and after it.
@@ -154,8 +169,10 @@ pub(crate) struct ConnectedServerState {
     pub(crate) confirm_leave: bool,
     /// The dialog confirming that we remove or ban a member, while open.
     pub(crate) confirm_removal: Option<ConfirmRemoval>,
-    /// The Invites & Bans dialog, while open.
-    pub(crate) admin_dialog: Option<AdminDialog>,
+    /// The member the open dialog asks to confirm we make an Owner, by user ID.
+    pub(crate) confirm_owner: Option<String>,
+    /// This server's settings, while they are shown in place of its channel.
+    pub(crate) server_settings: Option<ServerSettings>,
     /// Soundboard clips available on this server.
     pub(crate) soundboard_sounds: Vec<SoundboardSoundInfo>,
     /// Whether the soundboard modal is open.
@@ -590,9 +607,12 @@ impl ConnectedServerState {
         self.voice_user_drag = None;
         self.share_dialog = None;
         self.confirm_leave = false;
+        self.confirm_owner = None;
         self.soundboard_open = false;
         self.soundboard_uploading = false;
         self.server_menu_open = false;
+        // Its pages act on the server, and its lists would go stale.
+        self.server_settings = None;
         self.participant_menu = None;
     }
 
@@ -609,9 +629,11 @@ impl ConnectedServerState {
         self.voice_user_drag = None;
         self.share_dialog = None;
         self.confirm_leave = false;
+        self.confirm_owner = None;
         self.soundboard_open = false;
         self.soundboard_uploading = false;
         self.server_menu_open = false;
+        self.server_settings = None;
         self.participant_menu = None;
         self.profile = None;
         self.files_hovering = false;
@@ -906,8 +928,12 @@ impl EntmootApp {
         self.background.as_mut().or(self.connected.as_mut())
     }
 
-    /// Shows the settings at `page`, refreshing the devices it lists.
+    /// Shows the settings at `page`, in place of the viewed server's settings if they are open,
+    /// refreshing the devices it lists.
     pub(crate) fn show_settings_page(&mut self, page: SettingsPage) {
+        if let Some(conn) = self.connected.as_mut() {
+            conn.server_settings = None;
+        }
         if self.settings_page == Some(page) {
             return;
         }
@@ -925,13 +951,56 @@ impl EntmootApp {
         self.mark_visible_channel_read();
     }
 
+    /// Shows the viewed server's settings at `page`, in place of its channel, the join panel
+    /// or the settings. Invites & Bans, only for Admins and Owners, lists both again.
+    pub(crate) fn show_server_settings(&mut self, page: ServerSettingsPage) {
+        let Some(conn) = self.connected.as_mut() else {
+            return;
+        };
+        // The menu offers no settings while reconnecting, and Invites & Bans only to admins.
+        if conn.reconnect_attempt.is_some()
+            || (page == ServerSettingsPage::InvitesAndBans && !conn.can_manage_channels())
+        {
+            return;
+        }
+        conn.server_menu_open = false;
+        conn.server_settings
+            .get_or_insert_with(|| ServerSettings::new(page))
+            .page = page;
+        self.settings_page = None;
+        self.show_join_panel = false;
+        if page == ServerSettingsPage::InvitesAndBans {
+            self.send_cmd(ClientCommand::ListInvites);
+            self.send_cmd(ClientCommand::ListBans);
+        }
+    }
+
+    /// Closes the viewed server's settings, back to the channel they covered.
+    pub(crate) fn close_server_settings(&mut self) {
+        if self
+            .connected
+            .as_mut()
+            .is_some_and(|conn| conn.server_settings.take().is_some())
+        {
+            self.mark_visible_channel_read();
+        }
+    }
+
+    /// Closes the settings and the viewed server's settings, for a view that takes their place.
+    pub(crate) fn close_all_settings(&mut self) {
+        self.settings_page = None;
+        if let Some(conn) = self.connected.as_mut() {
+            conn.server_settings = None;
+        }
+    }
+
     /// The text channel currently displayed on screen, if any.
     pub(crate) fn visible_text_channel_id(&self) -> Option<String> {
         if self.show_join_panel || self.settings_page.is_some() {
             return None;
         }
         let conn = self.connected.as_ref()?;
-        if conn.active_stage != ActiveStage::TextChat {
+        if conn.active_stage != ActiveStage::TextChat || conn.server_settings.is_some() {
             return None;
         }
         conn.selected_text_channel.clone()

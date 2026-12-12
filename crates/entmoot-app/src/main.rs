@@ -41,12 +41,13 @@ use iced::{Size, Theme, window};
 #[cfg(test)]
 pub(crate) use message::MentionKey;
 pub(crate) use message::{
-    ActiveStage, AdminTab, DeviceOption, MenuPlace, Message, ParticipantMenu, SettingsPage,
+    ActiveStage, DeviceOption, MenuPlace, Message, ParticipantMenu, ServerSettingsPage,
+    SettingsPage,
 };
 #[cfg(test)]
 pub(crate) use state::FullscreenState;
 pub(crate) use state::{
-    AdminDialog, ConfirmRemoval, ConnectedServerState, EntmootApp, LocalVideoState,
+    ConfirmRemoval, ConnectedServerState, EntmootApp, LocalVideoState, ServerSettings,
 };
 
 pub(crate) const CHAT_TIMELINE_ID: Id = Id::new("chat-timeline");

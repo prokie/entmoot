@@ -15,7 +15,9 @@ use super::{
 };
 use crate::attachments;
 use crate::channel_drag::DropEdge;
-use crate::{ActiveStage, EntmootApp, Message, SettingsPage, TOAST_FADE, TOAST_SHOWN};
+use crate::{
+    ActiveStage, EntmootApp, Message, ServerSettingsPage, SettingsPage, TOAST_FADE, TOAST_SHOWN,
+};
 
 #[test]
 fn a_put_off_update_banner_returns_only_with_news() {
@@ -76,6 +78,160 @@ fn settings_pages_switch_and_close_with_escape() {
         repeat: false,
     }));
     assert_eq!(app.settings_page, None);
+}
+
+/// The page of the viewed server's settings, while they are open.
+fn server_settings_page(app: &EntmootApp) -> Option<ServerSettingsPage> {
+    app.connected
+        .as_ref()
+        .and_then(|conn| conn.server_settings.as_ref())
+        .map(|settings| settings.page)
+}
+
+fn escape_pressed() -> Message {
+    let escape = Key::Named(keyboard::key::Named::Escape);
+    Message::KeyboardEvent(keyboard::Event::KeyPressed {
+        key: escape.clone(),
+        modified_key: escape,
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    })
+}
+
+#[test]
+fn server_settings_open_from_the_menu_and_close_back_to_the_channel() {
+    let (mut app, _) = EntmootApp::boot();
+    let _ = app.update(connected_to("10.0.0.1"));
+    app.connected.as_mut().unwrap().self_user.role = Role::Owner as i32;
+    assert_eq!(app.visible_text_channel_id().as_deref(), Some("general"));
+
+    let _ = app.update(Message::ShowServerMenu(true));
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Overview));
+    assert!(!app.connected.as_ref().unwrap().server_menu_open);
+    assert_eq!(
+        server_settings_page(&app),
+        Some(ServerSettingsPage::Overview)
+    );
+    assert_eq!(
+        app.visible_text_channel_id(),
+        None,
+        "the page covers the channel"
+    );
+    for page in ServerSettingsPage::ALL {
+        let _ = app.update(Message::ShowServerSettings(page));
+        assert_eq!(server_settings_page(&app), Some(page));
+        let _ = app.view(app.main_window);
+    }
+
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Overview));
+    let _ = app.update(Message::CopyServerAddress);
+    assert_eq!(
+        app.status_toast.as_ref().map(|t| t.text.as_str()),
+        Some("Address copied to clipboard")
+    );
+
+    let _ = app.update(Message::CloseServerSettings);
+    assert_eq!(server_settings_page(&app), None);
+    assert_eq!(app.visible_text_channel_id().as_deref(), Some("general"));
+
+    // Esc closes them too, after a dialog over them.
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Members));
+    let _ = app.update(Message::ShowProfile(Some("me".into())));
+    let _ = app.update(escape_pressed());
+    assert_eq!(
+        server_settings_page(&app),
+        Some(ServerSettingsPage::Members)
+    );
+    let _ = app.update(escape_pressed());
+    assert_eq!(server_settings_page(&app), None);
+    assert_eq!(app.visible_text_channel_id().as_deref(), Some("general"));
+}
+
+#[test]
+fn server_settings_and_settings_take_each_others_place() {
+    let mut app = connected_app();
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Members));
+    let _ = app.update(Message::ToggleSettings(SettingsPage::Profile));
+    assert_eq!(app.settings_page, Some(SettingsPage::Profile));
+    assert_eq!(server_settings_page(&app), None);
+    let _ = app.view(app.main_window);
+
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Overview));
+    assert_eq!(app.settings_page, None);
+    assert_eq!(
+        server_settings_page(&app),
+        Some(ServerSettingsPage::Overview)
+    );
+    let _ = app.view(app.main_window);
+
+    // The audio button opens its page in their place too, and so does the join panel.
+    let _ = app.update(Message::ToggleSettings(SettingsPage::Audio));
+    assert_eq!(server_settings_page(&app), None);
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Overview));
+    let _ = app.update(Message::ShowJoinView);
+    assert_eq!(server_settings_page(&app), None);
+    assert!(app.show_join_panel);
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Overview));
+    assert!(!app.show_join_panel);
+}
+
+#[test]
+fn switching_servers_or_disconnecting_leaves_server_settings() {
+    let (mut app, _) = EntmootApp::boot();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+    let _ = app.update(connected_to("10.0.0.1"));
+    let _ = app.update(joined_lounge());
+
+    // Picking another server in the rail closes them at once, before it connects.
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Members));
+    let _ = app.update(Message::ConnectSavedServer(1));
+    assert_eq!(server_settings_page(&app), None);
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Members));
+    let _ = app.update(connected_to("10.0.0.2"));
+    assert_eq!(server_settings_page(&app), None);
+    assert!(
+        app.background
+            .as_ref()
+            .is_some_and(|call| call.server_settings.is_none()),
+        "the call's server keeps none in the background"
+    );
+
+    // Going back to the call's server shows its channel, not its old settings.
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Overview));
+    let _ = app.update(connected_to("10.0.0.1"));
+    assert_eq!(app.connected.as_ref().unwrap().host, "10.0.0.1");
+    assert_eq!(server_settings_page(&app), None);
+    sent_commands(&mut rx);
+
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Overview));
+    let _ = app.update(Message::DisconnectPressed);
+    assert_eq!(server_settings_page(&app), None);
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::Disconnect]
+    ));
+}
+
+#[test]
+fn a_lost_connection_closes_server_settings_until_it_is_back() {
+    let mut app = connected_app();
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Overview));
+    let _ = app.update(core_update(ClientUpdate::ConnectionLost {
+        host: "127.0.0.1".into(),
+        port: 4433,
+    }));
+    assert_eq!(server_settings_page(&app), None);
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Overview));
+    assert_eq!(
+        server_settings_page(&app),
+        None,
+        "the menu offers none meanwhile"
+    );
+    let _ = app.view(app.main_window);
 }
 
 #[test]

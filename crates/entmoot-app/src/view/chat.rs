@@ -44,8 +44,8 @@ const SEMIBOLD: Font = Font {
     weight: font::Weight::Semibold,
     ..Font::DEFAULT
 };
-/// How opaque an offline member's row in the members drawer is.
-const OFFLINE_OPACITY: f32 = 0.5;
+/// How opaque an offline member's row in the members drawer (and Server Settings → Members) is.
+pub(super) const OFFLINE_OPACITY: f32 = 0.5;
 /// Space either side of a chat message's row.
 const ROW_PADDING_X: f32 = 18.0;
 /// Width of a chat message's avatar, and of the empty gutter of one grouped under it.

@@ -83,13 +83,21 @@ pub(crate) struct ParticipantMenu {
     pub(crate) place: MenuPlace,
 }
 
-/// A tab of the Invites & Bans dialog.
+/// A page of the viewed server's settings, picked from the list the sidebar shows while they
+/// are open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AdminTab {
-    /// The invites that can still be used.
-    Invites,
-    /// The people banned from the server.
-    Bans,
+pub(crate) enum ServerSettingsPage {
+    /// The server's avatar, address and certificate fingerprint.
+    Overview,
+    /// Everyone on the server and their roles, which Admins and Owners change here.
+    Members,
+    /// The invites that can still be used, and the people banned (Admins and Owners).
+    InvitesAndBans,
+}
+
+impl ServerSettingsPage {
+    /// Every page, in the order the sidebar lists them.
+    pub(crate) const ALL: [Self; 3] = [Self::Overview, Self::Members, Self::InvitesAndBans];
 }
 
 /// Which main view fills the stage while connected to a server.
@@ -137,8 +145,15 @@ pub(crate) enum Message {
     DisconnectPressed,
     /// Tries to reconnect to the viewed server now, rather than after the current delay.
     RetryReconnect,
-    /// Opens (`true`) or closes the viewed server's menu (invite, disconnect, leave).
+    /// Opens (`true`) or closes the viewed server's menu (invite, soundboard, server settings,
+    /// disconnect, leave).
     ShowServerMenu(bool),
+    /// Opens the viewed server's settings at a page, or shows that page of the open ones.
+    ShowServerSettings(ServerSettingsPage),
+    /// Closes the viewed server's settings (Done, or Esc), back to the channel they covered.
+    CloseServerSettings,
+    /// The text filtering the member list of the viewed server's settings.
+    MemberFilterChanged(String),
     /// Opens (`true`) or closes the dialog confirming that we leave the viewed server.
     ShowLeaveServer(bool),
     /// Opens a voice participant's menu, right-clicked in the sidebar or on the stage.
@@ -149,15 +164,21 @@ pub(crate) enum Message {
     ShowProfile(Option<String>),
     /// Copies a member's public key, as hex, from their profile card.
     CopyMemberKey(String),
-    /// Copies the TLS certificate fingerprint of the server we view, from its menu.
+    /// Copies the TLS certificate fingerprint of the server we view, from its menu or settings.
     CopyServerFingerprint,
+    /// Copies the address (`host:port`) of the server we view, from its settings.
+    CopyServerAddress,
     /// Removes the member with this user ID from their voice channel (Admins and Owners).
     KickFromVoice(String),
-    /// Gives a member another role (Admins and Owners).
+    /// Gives a member another role (Admins and Owners). Making them an Owner asks first.
     SetMemberRole {
         user_id: String,
         role: Role,
     },
+    /// Makes the member an Owner, as confirmed in its dialog.
+    ConfirmMakeOwner,
+    /// Closes that dialog without changing their role.
+    CancelMakeOwner,
     /// Opens the dialog confirming that we remove the member with this user ID from the server,
     /// banning them with `ban`.
     AskRemoveMember {
@@ -168,11 +189,7 @@ pub(crate) enum Message {
     CancelRemoveMember,
     /// Removes the member, as confirmed in its dialog.
     ConfirmRemoveMember,
-    /// Opens (`true`) or closes the Invites & Bans dialog (Admins and Owners).
-    ShowAdminDialog(bool),
-    /// Shows a tab of the Invites & Bans dialog.
-    ShowAdminTab(AdminTab),
-    /// Copies the URI of an invite listed in the Invites & Bans dialog.
+    /// Copies the URI of an invite listed in Server Settings → Invites & Bans.
     CopyListedInvite(String),
     /// Revokes the invite with this code.
     RevokeInvite(String),

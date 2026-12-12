@@ -12,7 +12,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Font, Length};
 
 use super::icons::{self, Icon};
-use super::{danger_icon_button, divider, modal_close_button, with_tooltip};
+use super::{danger_icon_button, hairline, modal_close_button, with_tooltip};
 use crate::{ConnectedServerState, EntmootApp, Message, theme};
 
 /// Maximum height of the scrollable sound grid inside the modal.
@@ -212,7 +212,7 @@ impl EntmootApp {
                     .max_height(GRID_MAX_HEIGHT)
                     .width(Length::Fill),
             )
-            .push(divider())
+            .push(hairline())
             .push(Self::view_soundboard_upload_footer(conn, reconnecting))
             .spacing(12);
 
@@ -234,6 +234,12 @@ impl EntmootApp {
     ) -> Element<'a, Message> {
         let duration_label = format_duration_ms(sound.duration_ms);
         let playing = playback_progress.is_some();
+        // Faded back while it cannot play, under the note saying why.
+        let (name_color, detail_color) = if can_play {
+            (theme::TEXT_PRIMARY, theme::TEXT_MUTED)
+        } else {
+            (theme::TEXT_MUTED, theme::TEXT_HINT)
+        };
         let play_row = row![
             icons::icon(
                 Icon::Play,
@@ -243,19 +249,19 @@ impl EntmootApp {
                 } else if can_play {
                     theme::TEXT_PRIMARY
                 } else {
-                    theme::TEXT_MUTED
+                    theme::TEXT_HINT
                 },
             ),
             column![
                 with_tooltip(
                     text(ellipsize_name(&sound.name, TILE_NAME_MAX_CHARS))
                         .size(13)
-                        .color(theme::TEXT_PRIMARY)
+                        .color(name_color)
                         .wrapping(Wrapping::None),
                     sound.name.as_str(),
                     tooltip::Position::Top,
                 ),
-                text(duration_label).size(11).color(theme::TEXT_MUTED),
+                text(duration_label).size(11).color(detail_color),
             ]
             .spacing(1)
             .width(Length::Fill)

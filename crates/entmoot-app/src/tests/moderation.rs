@@ -1,4 +1,5 @@
-//! Participant menus, voice moderation, member roles, removals, and Invites & Bans dialog tests.
+//! Participant menus, voice moderation, member roles, removals, and Server Settings → Invites &
+//! Bans tests.
 
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use iced::keyboard::{self, Key, Location};
 use tokio::sync::mpsc;
 
 use super::{connected_app, connected_to, core_update, in_voice_with, sent_commands};
-use crate::{AdminTab, EntmootApp, MenuPlace, Message, ParticipantMenu};
+use crate::{EntmootApp, MenuPlace, Message, ParticipantMenu, ServerSettingsPage};
 
 #[test]
 fn only_admins_and_owners_kick_and_never_above_their_rank() {
@@ -248,7 +249,74 @@ fn removing_a_member_asks_first() {
 }
 
 #[test]
-fn the_invites_and_bans_dialog_lists_both_and_closes_when_we_are_demoted() {
+fn making_someone_an_owner_asks_first() {
+    let mut app = connected_app();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+    in_voice_with(&mut app, Role::Owner, &[("ann", Role::Member)]);
+    let confirming = |app: &EntmootApp| app.connected.as_ref().unwrap().confirm_owner.clone();
+    let make = |role| Message::SetMemberRole {
+        user_id: "ann".into(),
+        role,
+    };
+
+    // Admin takes one click.
+    let _ = app.update(make(Role::Admin));
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::SetMemberRole {
+            role: Role::Admin,
+            ..
+        }]
+    ));
+
+    // Owner asks over the profile card, which Cancel and Esc go back to.
+    let _ = app.update(Message::ShowProfile(Some("ann".into())));
+    let _ = app.update(make(Role::Owner));
+    assert_eq!(confirming(&app).as_deref(), Some("ann"));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::CancelMakeOwner);
+    assert_eq!(confirming(&app), None);
+    let _ = app.update(make(Role::Owner));
+    let escape = Key::Named(keyboard::key::Named::Escape);
+    let _ = app.update(Message::KeyboardEvent(keyboard::Event::KeyPressed {
+        key: escape.clone(),
+        modified_key: escape,
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    }));
+    assert_eq!(confirming(&app), None);
+    assert_eq!(
+        app.connected.as_ref().unwrap().profile.as_deref(),
+        Some("ann")
+    );
+    assert!(sent_commands(&mut rx).is_empty());
+
+    let _ = app.update(make(Role::Owner));
+    let _ = app.update(Message::ConfirmMakeOwner);
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::SetMemberRole { user_id, role: Role::Owner }] if user_id == "ann"
+    ));
+    assert_eq!(confirming(&app), None);
+
+    // No longer an Owner ourselves, the open dialog closes unsent.
+    let _ = app.update(make(Role::Owner));
+    let me = app.connected.as_ref().unwrap().self_user.clone();
+    let _ = app.update(core_update(ClientUpdate::UserUpdated(UserInfo {
+        role: Role::Admin as i32,
+        ..me
+    })));
+    assert_eq!(confirming(&app), None);
+    let _ = app.update(Message::ConfirmMakeOwner);
+    assert!(sent_commands(&mut rx).is_empty());
+}
+
+#[test]
+fn invites_and_bans_lists_both_and_hides_when_we_are_demoted() {
     let (mut app, _) = EntmootApp::boot();
     let (tx, mut rx) = mpsc::unbounded_channel();
     app.cmd_tx = Some(tx);
@@ -261,10 +329,21 @@ fn the_invites_and_bans_dialog_lists_both_and_closes_when_we_are_demoted() {
     };
     app.connected.as_mut().unwrap().self_user = me.clone();
     sent_commands(&mut rx);
+    let settings = |app: &EntmootApp| {
+        app.connected
+            .as_ref()
+            .unwrap()
+            .server_settings
+            .clone()
+            .unwrap()
+    };
 
-    let _ = app.update(Message::ShowServerMenu(true));
-    let _ = app.view(app.main_window);
-    let _ = app.update(Message::ShowAdminDialog(true));
+    // The overview lists nothing; Invites & Bans lists both.
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Overview));
+    assert!(sent_commands(&mut rx).is_empty());
+    let _ = app.update(Message::ShowServerSettings(
+        ServerSettingsPage::InvitesAndBans,
+    ));
     let sent = sent_commands(&mut rx);
     assert!(
         matches!(
@@ -294,18 +373,10 @@ fn the_invites_and_bans_dialog_lists_both_and_closes_when_we_are_demoted() {
         ..BanInfo::default()
     }])));
     let _ = app.view(app.main_window);
-    let _ = app.update(Message::ShowAdminTab(AdminTab::Bans));
-    let _ = app.view(app.main_window);
-    let dialog = app
-        .connected
-        .as_ref()
-        .unwrap()
-        .admin_dialog
-        .as_ref()
-        .unwrap();
-    assert_eq!(dialog.tab, AdminTab::Bans);
-    assert_eq!(dialog.invites.as_ref().map(Vec::len), Some(1));
-    assert_eq!(dialog.bans.as_ref().map(Vec::len), Some(1));
+    let shown = settings(&app);
+    assert_eq!(shown.page, ServerSettingsPage::InvitesAndBans);
+    assert_eq!(shown.invites.as_ref().map(Vec::len), Some(1));
+    assert_eq!(shown.bans.as_ref().map(Vec::len), Some(1));
 
     let _ = app.update(Message::Unban("max".into()));
     let _ = app.update(Message::RevokeInvite("abcdefghijkl".into()));
@@ -319,15 +390,20 @@ fn the_invites_and_bans_dialog_lists_both_and_closes_when_we_are_demoted() {
         "{sent:?}"
     );
 
-    // Made a member, we lose the dialog.
+    // Made a member, we are moved to the overview and the lists are dropped.
     let _ = app.update(core_update(ClientUpdate::UserUpdated(UserInfo {
         role: Role::Member as i32,
         ..me
     })));
-    assert!(app.connected.as_ref().unwrap().admin_dialog.is_none());
-    let _ = app.update(Message::ShowAdminDialog(true));
-    assert!(app.connected.as_ref().unwrap().admin_dialog.is_none());
+    let shown = settings(&app);
+    assert_eq!(shown.page, ServerSettingsPage::Overview);
+    assert!(shown.invites.is_none() && shown.bans.is_none());
+    let _ = app.update(Message::ShowServerSettings(
+        ServerSettingsPage::InvitesAndBans,
+    ));
+    assert_eq!(settings(&app).page, ServerSettingsPage::Overview);
     assert!(sent_commands(&mut rx).is_empty());
+    let _ = app.view(app.main_window);
 }
 
 #[test]
@@ -337,7 +413,9 @@ fn an_invite_made_in_invites_and_bans_joins_its_list() {
     app.cmd_tx = Some(tx);
     let _ = app.update(connected_to("10.0.0.1"));
     app.connected.as_mut().unwrap().self_user.role = Role::Owner as i32;
-    let _ = app.update(Message::ShowAdminDialog(true));
+    let _ = app.update(Message::ShowServerSettings(
+        ServerSettingsPage::InvitesAndBans,
+    ));
     sent_commands(&mut rx);
 
     let _ = app.update(Message::CreateInvitePressed);
@@ -348,13 +426,70 @@ fn an_invite_made_in_invites_and_bans_joins_its_list() {
     let _ = app.update(core_update(ClientUpdate::InviteCreated {
         uri: InviteUri::new("10.0.0.1", 4433, None, Some("inv_abc".into())),
     }));
-    // The list is fetched again instead of the invite card showing behind the dialog.
+    // The list is fetched again instead of the invite card showing above the page.
     assert!(matches!(
         sent_commands(&mut rx).as_slice(),
         [ClientCommand::ListInvites]
     ));
     assert_eq!(app.connected.as_ref().unwrap().latest_invite, None);
     let _ = app.view(app.main_window);
+}
+
+#[test]
+fn the_member_list_filters_and_moderates_whom_we_may() {
+    let mut app = connected_app();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+    in_voice_with(
+        &mut app,
+        Role::Admin,
+        &[("ann", Role::Member), ("olive", Role::Owner)],
+    );
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Members));
+    let _ = app.view(app.main_window);
+
+    // The filter is kept until the settings close, and an empty result draws too.
+    let _ = app.update(Message::MemberFilterChanged("AN".into()));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::MemberFilterChanged("nobody".into()));
+    let _ = app.view(app.main_window);
+    let filter = |app: &EntmootApp| {
+        app.connected
+            .as_ref()
+            .unwrap()
+            .server_settings
+            .as_ref()
+            .map(|s| s.member_filter.clone())
+    };
+    assert_eq!(filter(&app).as_deref(), Some("nobody"));
+
+    // A member's row opens their profile over the page, and asks before removing them.
+    let _ = app.update(Message::ShowProfile(Some("ann".into())));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::AskRemoveMember {
+        user_id: "ann".into(),
+        ban: true,
+    });
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::ConfirmRemoveMember);
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::RemoveMember { user_id, ban: true }] if user_id == "ann"
+    ));
+    assert_eq!(
+        app.connected
+            .as_ref()
+            .unwrap()
+            .server_settings
+            .as_ref()
+            .map(|s| s.page),
+        Some(ServerSettingsPage::Members),
+        "the page stays open behind the dialogs"
+    );
+
+    let _ = app.update(Message::CloseServerSettings);
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Members));
+    assert_eq!(filter(&app).as_deref(), Some(""));
 }
 
 #[test]

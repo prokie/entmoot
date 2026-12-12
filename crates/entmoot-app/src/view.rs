@@ -11,6 +11,7 @@ mod image_viewer;
 mod profile;
 mod reorder;
 mod server_menu;
+mod server_settings;
 mod settings;
 mod share_dialog;
 mod sidebar;
@@ -26,8 +27,8 @@ use iced::widget::{Column, Space, button, column, container, row, scrollable, te
 use iced::{Alignment, Color, Element, Length, Padding, window};
 
 use self::widgets::{
-    danger_icon_button, divider, dock_button, dropdown, hangup_button, header_bar, menu_divider,
-    menu_item, modal, modal_close_button, with_tooltip,
+    danger_icon_button, divider, dock_button, dropdown, hairline, hangup_button, header_bar,
+    menu_divider, menu_item, modal, modal_close_button, with_tooltip,
 };
 use crate::channel_dialog::ChannelDialogMsg;
 use crate::share_dialog::ShareDialogMsg;
@@ -92,10 +93,10 @@ impl EntmootApp {
                 Self::view_remove_member_dialog(conn, confirm),
                 Message::CancelRemoveMember,
             ),
-            Some(conn) if let Some(dialog) = &conn.admin_dialog => modal(
+            Some(conn) if let Some(user_id) = &conn.confirm_owner => modal(
                 shell,
-                Self::view_admin_dialog(conn, dialog),
-                Message::ShowAdminDialog(false),
+                Self::view_make_owner_dialog(conn, user_id),
+                Message::CancelMakeOwner,
             ),
             Some(conn) if conn.soundboard_open => modal(
                 shell,
@@ -203,6 +204,7 @@ impl EntmootApp {
         if let Some(conn) = &self.connected
             && let Some(inv_uri) = &conn.latest_invite
             && self.settings_page.is_none()
+            && conn.server_settings.is_none()
         {
             has_banners = true;
             banners = banners.push(
@@ -239,6 +241,7 @@ impl EntmootApp {
         if self.settings_page.is_none()
             && !self.show_join_panel
             && let Some(conn) = &self.connected
+            && conn.server_settings.is_none()
         {
             // There even without banners, so the stage keeps its place in the widget tree (and
             // with it the composer's focus and the timeline's scroll position) as banners come
@@ -264,9 +267,14 @@ impl EntmootApp {
 
         // The banners' container is there even without them, so the page's text fields keep
         // their focus as banners come and go.
-        let page = match self.settings_page {
-            Some(page) => self.view_settings(page),
-            None => self.view_join_panel(),
+        let page = if let Some(page) = self.settings_page {
+            self.view_settings(page)
+        } else if let Some(conn) = &self.connected
+            && let Some(settings) = &conn.server_settings
+        {
+            self.view_server_settings(conn, settings)
+        } else {
+            self.view_join_panel()
         };
         let content = column![
             container(banners).padding(Padding {

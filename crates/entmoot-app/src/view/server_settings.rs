@@ -1,0 +1,647 @@
+//! Server Settings: the viewed server's overview, its members, and its invites and bans, one page
+//! at a time, picked from the list the sidebar shows while they are open. The pages are built
+//! from the settings' header, cards and rows (see `settings`), so the two read alike.
+
+use std::cmp::Reverse;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use entmoot_client_core::ListedInvite;
+use entmoot_proto::wire::{BanInfo, Role, UserInfo};
+use iced::widget::text::Wrapping;
+use iced::widget::{
+    Column, Row, Space, button, column, container, image, row, text, text_input, tooltip,
+};
+use iced::{Alignment, Color, Element, Font, Length, Padding};
+
+use super::chat::OFFLINE_OPACITY;
+use super::icons::{self, Icon};
+use super::profile::{moderation_button, role_label, role_picker, short_key};
+use super::settings::{
+    BODY_SIZE, NOTE_SIZE, card, card_with_header, header_with, indented_note, nav_item,
+    page_header, secondary_button, setting_row, settings_page,
+};
+use super::sidebar::server_monogram;
+use super::{CHANNEL_LIST_SPACING, avatar, hairline, with_tooltip};
+use crate::chat::format_timestamp_ms;
+use crate::{ConnectedServerState, EntmootApp, Message, ServerSettings, ServerSettingsPage, theme};
+
+/// Width of the server's picture on the Overview page.
+const SERVER_AVATAR_SIZE: f32 = 64.0;
+/// Width of an avatar in the member and ban lists.
+const LIST_AVATAR_SIZE: f32 = 32.0;
+/// Width of the online dot on an avatar in the member list.
+const PRESENCE_DOT_SIZE: f32 = 12.0;
+/// Space between the rows of the member list.
+const LIST_SPACING: f32 = 6.0;
+/// Space above and below the hairline between two invites or two bans.
+const LIST_ROW_GAP: f32 = 8.0;
+/// Width of the field filtering the member list.
+const MEMBER_FILTER_WIDTH: f32 = 200.0;
+/// Width of the icon over an empty list.
+const EMPTY_ICON_SIZE: f32 = 32.0;
+/// Bytes of the certificate fingerprint on each of its lines, so it fits beside its label.
+const FINGERPRINT_BYTES_PER_LINE: usize = 16;
+
+/// The name of `page`, in the sidebar and above the page.
+fn page_title(page: ServerSettingsPage) -> &'static str {
+    match page {
+        ServerSettingsPage::Overview => "Overview",
+        ServerSettingsPage::Members => "Members",
+        ServerSettingsPage::InvitesAndBans => "Invites & Bans",
+    }
+}
+
+/// The line under `page`'s title, for the server called `server_name`.
+fn page_description(page: ServerSettingsPage, server_name: &str) -> String {
+    match page {
+        ServerSettingsPage::Overview => format!(
+            "How {server_name} appears to its members, and the address and certificate you \
+             connect to."
+        ),
+        ServerSettingsPage::Members => {
+            format!("Everyone who has joined {server_name}, and the role each holds.")
+        }
+        ServerSettingsPage::InvitesAndBans => {
+            format!("Who can still join {server_name} with an invite, and who never can.")
+        }
+    }
+}
+
+/// The icon beside `page`'s name in the sidebar.
+fn page_icon(page: ServerSettingsPage) -> Icon {
+    match page {
+        ServerSettingsPage::Overview => Icon::Server,
+        ServerSettingsPage::Members => Icon::Users,
+        ServerSettingsPage::InvitesAndBans => Icon::Shield,
+    }
+}
+
+/// The sidebar's title while `conn`'s settings are open: a muted eyebrow over the server's name,
+/// which tells them from the settings.
+pub(super) fn view_server_settings_title(conn: &ConnectedServerState) -> Element<'_, Message> {
+    column![
+        text("SERVER SETTINGS").size(11).color(theme::TEXT_MUTED),
+        container(
+            text(&conn.server_name)
+                .size(16)
+                .color(theme::TEXT_PRIMARY)
+                .wrapping(Wrapping::None),
+        )
+        .width(Length::Fill)
+        .clip(true),
+    ]
+    .spacing(2)
+    .into()
+}
+
+/// The pages of `conn`'s settings, listed in the sidebar while they are open, with `current`
+/// highlighted. Invites & Bans is listed for Admins and Owners only.
+pub(super) fn view_server_settings_nav<'a>(
+    conn: &ConnectedServerState,
+    current: ServerSettingsPage,
+) -> Element<'a, Message> {
+    let can_manage = conn.can_manage_channels();
+    Column::with_children(
+        ServerSettingsPage::ALL
+            .into_iter()
+            .filter(|&page| can_manage || page != ServerSettingsPage::InvitesAndBans)
+            .map(|page| {
+                nav_item(
+                    page_icon(page),
+                    page_title(page),
+                    page == current,
+                    Message::ShowServerSettings(page),
+                )
+            }),
+    )
+    .spacing(CHANNEL_LIST_SPACING)
+    .into()
+}
+
+impl EntmootApp {
+    /// `conn`'s settings, at the page `settings` shows.
+    pub(super) fn view_server_settings<'a>(
+        &'a self,
+        conn: &'a ConnectedServerState,
+        settings: &'a ServerSettings,
+    ) -> Element<'a, Message> {
+        let page = settings.page;
+        let header = page_header(
+            page_title(page),
+            page_description(page, &conn.server_name),
+            Message::CloseServerSettings,
+        );
+        let cards = match page {
+            ServerSettingsPage::Overview => vec![
+                self.view_server_profile_card(conn),
+                view_connection_card(conn),
+            ],
+            ServerSettingsPage::Members => vec![view_members_card(conn, &settings.member_filter)],
+            ServerSettingsPage::InvitesAndBans => vec![
+                view_invites_card(conn, settings.invites.as_deref()),
+                view_bans_card(conn, settings.bans.as_deref()),
+            ],
+        };
+        settings_page(header, cards)
+    }
+
+    /// The server's picture and name, how many are on it and our role there, with buttons
+    /// changing and removing the picture for Admins and Owners.
+    fn view_server_profile_card<'a>(
+        &'a self,
+        conn: &'a ConnectedServerState,
+    ) -> Element<'a, Message> {
+        let picture: Element<'a, Message> =
+            match self.server_avatars.get(&(conn.host.clone(), conn.port)) {
+                Some(handle) => image(handle.clone())
+                    .width(SERVER_AVATAR_SIZE)
+                    .height(SERVER_AVATAR_SIZE)
+                    .border_radius(SERVER_AVATAR_SIZE / 4.0)
+                    .into(),
+                None => container(text(server_monogram(&conn.server_name)).size(22))
+                    .center(SERVER_AVATAR_SIZE)
+                    .style(theme::server_badge_style)
+                    .into(),
+            };
+        let our_role = match Role::try_from(conn.self_user.role).unwrap_or(Role::Member) {
+            Role::Owner => "an Owner",
+            Role::Admin => "an Admin",
+            Role::Member => "a Member",
+        };
+        let mut details = column![
+            text(&conn.server_name).size(16).color(theme::TEXT_PRIMARY),
+            text(format!(
+                "{} · {} online · You are {our_role}",
+                member_count(conn.users.len()),
+                conn.users.iter().filter(|u| u.online).count(),
+            ))
+            .size(NOTE_SIZE)
+            .color(theme::TEXT_MUTED),
+        ]
+        .spacing(2);
+        if conn.can_manage_channels() {
+            let mut buttons =
+                row![secondary_button("Choose Image…", Message::PickServerAvatar)].spacing(8);
+            if conn.server_avatar_hash.is_some() {
+                buttons = buttons.push(
+                    button(text("Remove").size(12))
+                        .padding([5, 10])
+                        .style(theme::ghost_danger_button)
+                        .on_press(Message::RemoveServerAvatar),
+                );
+            }
+            details = details.push(Space::new().height(6)).push(buttons).push(
+                text(
+                    "Shown in every member's server list. The middle square of the image is used.",
+                )
+                .size(NOTE_SIZE)
+                .color(theme::TEXT_MUTED),
+            );
+        }
+        card(
+            "Server Profile",
+            column![
+                row![picture, details]
+                    .spacing(16)
+                    .align_y(Alignment::Center)
+            ],
+        )
+    }
+}
+
+/// The server's address, and the fingerprint of its certificate, each copied when clicked.
+fn view_connection_card(conn: &ConnectedServerState) -> Element<'_, Message> {
+    let hex = conn.fingerprint.to_colon_hex();
+    let bytes: Vec<&str> = hex.split(':').collect();
+    let lines: Vec<String> = bytes
+        .chunks(FINGERPRINT_BYTES_PER_LINE)
+        .map(|line| line.join(":"))
+        .collect();
+    card(
+        "Connection",
+        column![
+            setting_row(
+                "Address",
+                copyable(
+                    text(format!("{}:{}", conn.host, conn.port)).size(BODY_SIZE),
+                    Message::CopyServerAddress,
+                    "Copy address",
+                ),
+            ),
+            setting_row(
+                "TLS Fingerprint",
+                copyable(
+                    text(lines.join("\n")).size(12).font(Font::MONOSPACE),
+                    Message::CopyServerFingerprint,
+                    "Copy fingerprint",
+                ),
+            ),
+            indented_note(
+                "Pinned when you first connected: the connection is refused if the server ever \
+                 presents another certificate.",
+            ),
+        ],
+    )
+}
+
+/// `value` with a copy icon after it, sending `on_press` to copy it when clicked, and `tip` while
+/// hovered.
+fn copyable<'a>(
+    value: impl Into<Element<'a, Message>>,
+    on_press: Message,
+    tip: &'a str,
+) -> Element<'a, Message> {
+    let value = button(
+        row![
+            value.into(),
+            icons::icon(Icon::Copy, 12.0, theme::TEXT_MUTED)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding(0)
+    .style(theme::copyable_text_button)
+    .on_press(on_press);
+    with_tooltip(value, tip, tooltip::Position::Top)
+}
+
+/// Everyone on the server whose name contains `filter`, Owners first, then Admins, then
+/// Members, the online before the offline.
+fn view_members_card<'a>(conn: &'a ConnectedServerState, filter: &'a str) -> Element<'a, Message> {
+    let search = text_input("Search members", filter)
+        .on_input(Message::MemberFilterChanged)
+        .size(BODY_SIZE)
+        .padding([6, 10])
+        .width(MEMBER_FILTER_WIDTH);
+    let query = filter.trim().to_lowercase();
+    let mut members: Vec<&UserInfo> = conn
+        .users
+        .iter()
+        .filter(|u| query.is_empty() || u.display_name.to_lowercase().contains(&query))
+        .collect();
+    members.sort_by_cached_key(|u| (Reverse(u.role), !u.online, u.display_name.to_lowercase()));
+
+    let list: Element<'a, Message> = if members.is_empty() {
+        let note = if query.is_empty() {
+            "No members are listed yet.".to_string()
+        } else {
+            format!("No member's name contains “{}”.", filter.trim())
+        };
+        empty_state(Some(Icon::Users), note)
+    } else {
+        Column::with_children(members.into_iter().map(|u| member_row(conn, u)))
+            .spacing(LIST_SPACING)
+            .into()
+    };
+    let online = conn.users.iter().filter(|u| u.online).count();
+    card_with_header(
+        header_with(
+            "Members",
+            format!("{} · {online} online", member_count(conn.users.len())),
+            search,
+        ),
+        column![list],
+    )
+}
+
+/// Member `user` in the member list: their avatar, name, role and whether they are online,
+/// opening their profile when clicked; then the roles we may give them, and buttons removing
+/// and banning them where we may.
+fn member_row<'a>(conn: &'a ConnectedServerState, user: &'a UserInfo) -> Element<'a, Message> {
+    let opacity = if user.online { 1.0 } else { OFFLINE_OPACITY };
+    let face = avatar::with_presence_dot_on(
+        avatar::faded_member_avatar(
+            conn,
+            &user.id,
+            &user.display_name,
+            LIST_AVATAR_SIZE,
+            opacity,
+        ),
+        LIST_AVATAR_SIZE,
+        user.online,
+        PRESENCE_DOT_SIZE,
+        theme::BG_CARD,
+    );
+    let mut standing = format!(
+        "{} · {}",
+        role_label(user.role),
+        if user.online { "Online" } else { "Offline" }
+    );
+    if user.id == conn.self_user.id {
+        standing.push_str(" · You");
+    }
+    let identity = button(
+        row![
+            face,
+            column![
+                text(&user.display_name).size(BODY_SIZE).color(Color {
+                    a: opacity,
+                    ..theme::TEXT_PRIMARY
+                }),
+                text(standing).size(NOTE_SIZE).color(theme::TEXT_MUTED),
+            ]
+            .spacing(2),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([4, 6])
+    .style(theme::channel_button(false))
+    .on_press(Message::ShowProfile(Some(user.id.clone())));
+
+    let mut member = Row::new()
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .push(identity);
+    let roles = conn.assignable_roles(&user.id);
+    if !roles.is_empty() {
+        member = member.push(role_picker(&user.id, user.role, roles));
+    }
+    if conn.can_manage_member(&user.id) {
+        // Both ask first. Ban, which lasts, shows its weight at rest in Revoke's muted red.
+        let ask = |ban| Message::AskRemoveMember {
+            user_id: user.id.clone(),
+            ban,
+        };
+        member = member
+            .push(moderation_button(
+                "Remove",
+                theme::ghost_danger_button,
+                ask(false),
+            ))
+            .push(moderation_button(
+                "Ban",
+                theme::soft_danger_button,
+                ask(true),
+            ));
+    }
+    member.into()
+}
+
+/// The invites that can still be used, with a button making another.
+fn view_invites_card<'a>(
+    conn: &'a ConnectedServerState,
+    invites: Option<&'a [ListedInvite]>,
+) -> Element<'a, Message> {
+    let new_invite = button(
+        row![
+            icons::icon(Icon::Plus, 13.0, theme::TEXT_PRIMARY),
+            text("New Invite").size(13),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding([7, 14])
+    .style(theme::primary_button(false))
+    .on_press(Message::CreateInvitePressed);
+    card_with_header(
+        header_with(
+            "Invites",
+            "Invites that still let someone join. New Invite makes one for a Member, for 5 uses \
+             within 24 hours.",
+            new_invite,
+        ),
+        column![invite_list(conn, invites)],
+    )
+}
+
+/// The people banned from the server.
+fn view_bans_card<'a>(
+    conn: &'a ConnectedServerState,
+    bans: Option<&'a [BanInfo]>,
+) -> Element<'a, Message> {
+    card_with_header(
+        header_with(
+            "Bans",
+            "No invite lets these people back in until their ban is lifted.",
+            Space::new(),
+        ),
+        column![ban_list(conn, bans)],
+    )
+}
+
+/// The usable invites, newest first, each with buttons copying and revoking it; `None` while
+/// loading.
+fn invite_list<'a>(
+    conn: &'a ConnectedServerState,
+    invites: Option<&'a [ListedInvite]>,
+) -> Element<'a, Message> {
+    let Some(invites) = invites else {
+        return empty_state(None, "Loading invites…");
+    };
+    if invites.is_empty() {
+        return empty_state(
+            Some(Icon::UserPlus),
+            "No invite can be used right now. New Invite makes one.",
+        );
+    }
+    let now = now_ms();
+    hairline_list(invites.iter().map(|invite| {
+        let info = &invite.info;
+        let code: String = info.code.chars().take(8).collect();
+        let creator = match &info.created_by_user_id {
+            Some(id) => format!("Created by {}", member_name(conn, id)),
+            None => "Created by the server".to_string(),
+        };
+        let details = column![
+            row![
+                text(format!("{} invite", role_label(info.role)))
+                    .size(BODY_SIZE)
+                    .color(theme::TEXT_PRIMARY),
+                text(format!("{code}…"))
+                    .size(NOTE_SIZE)
+                    .font(Font::MONOSPACE)
+                    .color(theme::TEXT_MUTED),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(format!(
+                "{} · {} · {creator}",
+                uses_text(info.uses, info.max_uses),
+                expiry_text(info.expires_at_ms, now)
+            ))
+            .size(NOTE_SIZE)
+            .color(theme::TEXT_MUTED),
+        ]
+        .spacing(2);
+        row![
+            details,
+            Space::new().width(Length::Fill),
+            button(text("Copy").size(12))
+                .padding([5, 10])
+                .style(theme::toggle_button(false, false))
+                .on_press(Message::CopyListedInvite(invite.uri.to_string())),
+            button(text("Revoke").size(12))
+                .padding([5, 10])
+                .style(theme::soft_danger_button)
+                .on_press(Message::RevokeInvite(info.code.clone())),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    }))
+}
+
+/// The people banned, each with a button lifting the ban; `None` while loading.
+fn ban_list<'a>(
+    conn: &'a ConnectedServerState,
+    bans: Option<&'a [BanInfo]>,
+) -> Element<'a, Message> {
+    let Some(bans) = bans else {
+        return empty_state(None, "Loading bans…");
+    };
+    if bans.is_empty() {
+        return empty_state(Some(Icon::Shield), "Nobody is banned.");
+    }
+    hairline_list(bans.iter().map(|ban| {
+        let mut name = row![
+            text(&ban.display_name)
+                .size(BODY_SIZE)
+                .color(theme::TEXT_PRIMARY)
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if let Some(key) = short_key(&ban.public_key) {
+            name = name.push(
+                text(key)
+                    .size(NOTE_SIZE)
+                    .font(Font::MONOSPACE)
+                    .color(theme::TEXT_MUTED),
+            );
+        }
+        let by = match &ban.banned_by_user_id {
+            Some(id) => format!("Banned by {}", member_name(conn, id)),
+            None => "Banned".to_string(),
+        };
+        row![
+            avatar::member_avatar(conn, &ban.user_id, &ban.display_name, LIST_AVATAR_SIZE),
+            column![
+                name,
+                text(format!("{by} · {}", format_timestamp_ms(ban.banned_at_ms)))
+                    .size(NOTE_SIZE)
+                    .color(theme::TEXT_MUTED),
+            ]
+            .spacing(2),
+            Space::new().width(Length::Fill),
+            button(text("Unban").size(12))
+                .padding([5, 10])
+                .style(theme::toggle_button(false, false))
+                .on_press(Message::Unban(ban.user_id.clone())),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+    }))
+}
+
+/// `rows` of an invite or ban list, flat on their card with hairlines between them, so a long
+/// list stays compact.
+fn hairline_list<'a>(rows: impl Iterator<Item = Element<'a, Message>>) -> Element<'a, Message> {
+    let mut list = Column::new();
+    for (index, row) in rows.enumerate() {
+        if index > 0 {
+            list = list.push(hairline());
+        }
+        // The first row starts level with the card's other content; the rest have room above
+        // the hairline over them.
+        list = list.push(container(row).width(Length::Fill).padding(Padding {
+            top: if index == 0 { 0.0 } else { LIST_ROW_GAP },
+            bottom: LIST_ROW_GAP,
+            ..Padding::ZERO
+        }));
+    }
+    list.into()
+}
+
+/// What an empty or loading list shows in its place: `note`, under a faint `icon` if any,
+/// centred.
+fn empty_state<'a>(icon: Option<Icon>, note: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+    let mut content = Column::new().spacing(10).align_x(Alignment::Center);
+    if let Some(icon) = icon {
+        content = content.push(icons::icon(icon, EMPTY_ICON_SIZE, theme::TEXT_HINT));
+    }
+    container(content.push(text(note).size(BODY_SIZE).color(theme::TEXT_MUTED)))
+        .center_x(Length::Fill)
+        .padding([16, 0])
+        .into()
+}
+
+/// `count` members, in words.
+fn member_count(count: usize) -> String {
+    match count {
+        1 => "1 member".to_string(),
+        n => format!("{n} members"),
+    }
+}
+
+/// The name of member `user_id`, or a stand-in once they are no member.
+fn member_name<'a>(conn: &'a ConnectedServerState, user_id: &str) -> &'a str {
+    conn.users
+        .iter()
+        .find(|u| u.id == user_id)
+        .map_or("a former member", |u| u.display_name.as_str())
+}
+
+/// How much of an invite allowing `max_uses` uses (`0` = any number) is used.
+fn uses_text(uses: u32, max_uses: u32) -> String {
+    match max_uses {
+        0 => format!("{uses} used, no limit"),
+        1 => format!("{uses} of 1 use"),
+        _ => format!("{uses} of {max_uses} uses"),
+    }
+}
+
+/// When an invite expiring at `expires_at_ms` does, as seen at `now_ms`.
+fn expiry_text(expires_at_ms: Option<i64>, now_ms: i64) -> String {
+    const MINUTE: i64 = 60_000;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    let Some(at) = expires_at_ms else {
+        return "never expires".to_string();
+    };
+    let left = at.saturating_sub(now_ms);
+    if left < HOUR {
+        format!("expires in {} min", (left / MINUTE).max(1))
+    } else if left < 2 * DAY {
+        format!("expires in {} h", left / HOUR)
+    } else {
+        format!("expires in {} days", left / DAY)
+    }
+}
+
+/// The current time in Unix milliseconds.
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invite_uses_and_expiry_read_naturally() {
+        assert_eq!(uses_text(3, 0), "3 used, no limit");
+        assert_eq!(uses_text(0, 1), "0 of 1 use");
+        assert_eq!(uses_text(2, 5), "2 of 5 uses");
+
+        let hour = 3_600_000;
+        assert_eq!(expiry_text(None, 0), "never expires");
+        assert_eq!(expiry_text(Some(10_000), 0), "expires in 1 min");
+        assert_eq!(
+            expiry_text(Some(23 * hour + 59 * 60_000), 0),
+            "expires in 23 h"
+        );
+        assert_eq!(expiry_text(Some(47 * hour), 0), "expires in 47 h");
+        assert_eq!(expiry_text(Some(7 * 24 * hour), 0), "expires in 7 days");
+    }
+
+    #[test]
+    fn member_counts_read_naturally() {
+        assert_eq!(member_count(1), "1 member");
+        assert_eq!(member_count(0), "0 members");
+        assert_eq!(member_count(12), "12 members");
+    }
+}

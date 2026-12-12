@@ -6,12 +6,12 @@ use iced::{Alignment, Element, Font, Length};
 
 use super::icons::{self, Icon};
 use super::{SIDEBAR_PADDING, SIDEBAR_WIDTH, menu_divider, menu_item, with_tooltip};
-use crate::{ConnectedServerState, EntmootApp, Message, theme};
+use crate::{ConnectedServerState, EntmootApp, Message, ServerSettingsPage, theme};
 
 impl EntmootApp {
-    /// The menu under the sidebar's server name: the server's address, connection state and
-    /// TLS fingerprint (copied when clicked), then invite, the Invites & Bans dialog for Admins
-    /// and Owners, disconnect and leave.
+    /// The menu under the sidebar's server name, for quick actions: the server's address,
+    /// connection state and TLS fingerprint (copied when clicked), then invite, the soundboard
+    /// and the server's settings, which hold its administration; then disconnect and leave.
     pub(super) fn view_server_menu<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
@@ -67,7 +67,7 @@ impl EntmootApp {
         .align_y(Alignment::Center)
         .padding([6, 10]);
 
-        let mut items = column![
+        let items = column![
             details,
             menu_divider(),
             menu_item(
@@ -82,44 +82,28 @@ impl EntmootApp {
                 false,
                 (!reconnecting).then_some(Message::ShowSoundboard(true))
             ),
-        ]
-        .spacing(4);
-        if conn.can_manage_channels() {
-            items = items.push(menu_item(
-                Icon::Shield,
-                "Invites & Bans",
+            menu_item(
+                Icon::Settings,
+                "Server Settings",
                 false,
-                (!reconnecting).then_some(Message::ShowAdminDialog(true)),
-            ));
-            items = items.push(menu_item(
-                Icon::Pencil,
-                "Change Server Avatar",
-                false,
-                (!reconnecting).then_some(Message::PickServerAvatar),
-            ));
-            if conn.server_avatar_hash.is_some() {
-                items = items.push(menu_item(
-                    Icon::Trash2,
-                    "Remove Server Avatar",
-                    false,
-                    (!reconnecting).then_some(Message::RemoveServerAvatar),
-                ));
-            }
-        }
-        items = items
-            .push(menu_item(
+                (!reconnecting)
+                    .then_some(Message::ShowServerSettings(ServerSettingsPage::Overview))
+            ),
+            menu_item(
                 Icon::Unplug,
                 "Disconnect",
                 false,
-                Some(Message::DisconnectPressed),
-            ))
-            .push(menu_divider())
-            .push(menu_item(
+                Some(Message::DisconnectPressed)
+            ),
+            menu_divider(),
+            menu_item(
                 Icon::LogOut,
                 "Leave Server",
                 true,
-                (!reconnecting).then_some(Message::ShowLeaveServer(true)),
-            ));
+                (!reconnecting).then_some(Message::ShowLeaveServer(true))
+            ),
+        ]
+        .spacing(4);
         container(items)
             .padding(6)
             .width(SIDEBAR_WIDTH - 2.0 * SIDEBAR_PADDING)

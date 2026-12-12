@@ -117,7 +117,16 @@ pub(super) fn header_bar<'a>(content: impl Into<Element<'a, Message>>) -> Elemen
     .into()
 }
 
-/// A faint one-pixel line across the available width.
+/// A one-pixel line across a card or dialog, between its parts or the rows of a list.
+pub(super) fn hairline<'a>() -> Element<'a, Message> {
+    container(Space::new())
+        .width(Length::Fill)
+        .height(1)
+        .style(theme::hairline_style)
+        .into()
+}
+
+/// A faint one-pixel line across the available width, between the window's panels.
 pub(super) fn divider<'a>() -> Element<'a, Message> {
     container(Space::new())
         .width(Length::Fill)

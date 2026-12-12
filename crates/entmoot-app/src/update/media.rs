@@ -13,7 +13,7 @@ impl EntmootApp {
     pub(super) fn handle_join_voice_channel(&mut self, channel_id: String) {
         self.error_banner = None;
         self.show_join_panel = false;
-        self.settings_page = None;
+        self.close_all_settings();
         let already_in_channel = self
             .connected
             .as_ref()

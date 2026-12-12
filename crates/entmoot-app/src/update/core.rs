@@ -8,14 +8,14 @@ use entmoot_client_core::{
     VoiceTelemetrySnapshot,
 };
 use entmoot_proto::blob::BlobHash;
-use entmoot_proto::wire::{ChannelKind, UserInfo, VideoStreamKind, VoiceChannelParticipants};
+use entmoot_proto::wire::{ChannelKind, Role, UserInfo, VideoStreamKind, VoiceChannelParticipants};
 use iced::Task;
 use iced::widget::operation;
 
 use crate::COMPOSER_INPUT_ID;
 use crate::attachments::{self, ImageCache, PendingUploads, SaveState};
 use crate::chat::{ChatStore, MESSAGE_PAGE_LIMIT};
-use crate::message::{ActiveStage, Message};
+use crate::message::{ActiveStage, Message, ServerSettingsPage};
 use crate::state::{ConnectedServerState, EntmootApp, LocalVideoState, MentionPicker};
 use crate::stats::Counter;
 use crate::subscription::parse_markdown;
@@ -93,7 +93,7 @@ impl EntmootApp {
             } => {
                 self.connecting_target = None;
                 self.show_join_panel = false;
-                self.settings_page = None;
+                self.close_all_settings();
                 self.saved_servers = saved_servers;
                 if server_avatar_hash.is_none() {
                     self.server_avatars.remove(&(host.clone(), port));
@@ -202,7 +202,8 @@ impl EntmootApp {
                     share_dialog: None,
                     confirm_leave: false,
                     confirm_removal: None,
-                    admin_dialog: None,
+                    confirm_owner: None,
+                    server_settings: None,
                     soundboard_sounds,
                     soundboard_open: false,
                     soundboard_filter_input: String::new(),
@@ -345,6 +346,7 @@ impl EntmootApp {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.users.retain(|u| u.id != user_id);
                     conn.confirm_removal.take_if(|c| c.user_id == user_id);
+                    conn.confirm_owner.take_if(|id| *id == user_id);
                 }
                 self.sync_images();
             }
@@ -358,8 +360,18 @@ impl EntmootApp {
                             ..user.clone()
                         };
                         if !conn.can_manage_channels() {
-                            conn.admin_dialog = None;
+                            // Invites & Bans is for Admins and Owners only.
+                            if let Some(settings) = conn.server_settings.as_mut() {
+                                settings.invites = None;
+                                settings.bans = None;
+                                if settings.page == ServerSettingsPage::InvitesAndBans {
+                                    settings.page = ServerSettingsPage::Overview;
+                                }
+                            }
                             conn.confirm_removal = None;
+                        }
+                        if conn.self_user.role != Role::Owner as i32 {
+                            conn.confirm_owner = None;
                         }
                     }
                     let renamed = conn.chat.set_members(std::slice::from_ref(&user));
@@ -666,7 +678,8 @@ impl EntmootApp {
                 if self
                     .connected
                     .as_ref()
-                    .is_some_and(|conn| conn.admin_dialog.is_some())
+                    .and_then(|conn| conn.server_settings.as_ref())
+                    .is_some_and(|settings| settings.page == ServerSettingsPage::InvitesAndBans)
                 {
                     // Made in Invites & Bans, whose list shows it first once listed again.
                     self.send_cmd(ClientCommand::ListInvites);
@@ -676,21 +689,21 @@ impl EntmootApp {
                 }
             }
             ClientUpdate::InvitesListed(invites) => {
-                if let Some(dialog) = self
+                if let Some(settings) = self
                     .connected
                     .as_mut()
-                    .and_then(|conn| conn.admin_dialog.as_mut())
+                    .and_then(|conn| conn.server_settings.as_mut())
                 {
-                    dialog.invites = Some(invites);
+                    settings.invites = Some(invites);
                 }
             }
             ClientUpdate::BansListed(bans) => {
-                if let Some(dialog) = self
+                if let Some(settings) = self
                     .connected
                     .as_mut()
-                    .and_then(|conn| conn.admin_dialog.as_mut())
+                    .and_then(|conn| conn.server_settings.as_mut())
                 {
-                    dialog.bans = Some(bans);
+                    settings.bans = Some(bans);
                 }
             }
             ClientUpdate::MessagesLoaded {

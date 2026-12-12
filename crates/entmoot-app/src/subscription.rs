@@ -25,18 +25,21 @@ impl EntmootApp {
             Subscription::run(client_actor_stream),
             window::close_events().map(Message::WindowClosed),
         ];
-        // Push-to-Talk and Esc (to leave a fullscreen stream, close a dialog or the settings, or
-        // cancel a channel drag) need key events.
+        // Push-to-Talk and Esc (to leave a fullscreen stream, close a dialog, the settings or the
+        // server's settings, or cancel a channel drag) need key events.
         let dialog_open = self.connected.as_ref().is_some_and(|c| {
             c.channel_dialog.is_some()
                 || c.channel_drag.is_some()
                 || c.voice_user_drag.is_some()
                 || c.share_dialog.is_some()
                 || c.confirm_leave
+                || c.confirm_removal.is_some()
+                || c.confirm_owner.is_some()
                 || c.server_menu_open
                 || c.soundboard_open
                 || c.participant_menu.is_some()
                 || c.profile.is_some()
+                || c.server_settings.is_some()
         });
         if self.input_mode == SavedInputMode::PushToTalk
             || self.fullscreen.is_some()

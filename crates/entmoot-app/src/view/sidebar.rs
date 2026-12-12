@@ -13,12 +13,28 @@ use super::icons::{self, Icon};
 use super::reorder::reorderable;
 use super::{
     CHANNEL_ACTION_SIZE, CHANNEL_LIST_SPACING, HEADER_BAR_HEIGHT, RAIL_WIDTH, SERVER_HEADER_HEIGHT,
-    SIDEBAR_PADDING, SIDEBAR_WIDTH, avatar, divider, dock_button, hangup_button, settings, video,
-    with_tooltip,
+    SIDEBAR_PADDING, SIDEBAR_WIDTH, avatar, divider, dock_button, hangup_button, server_settings,
+    settings, video, with_tooltip,
 };
 use crate::{
     ActiveStage, ConnectedServerState, EntmootApp, MenuPlace, Message, SettingsPage, theme,
 };
+
+/// The initials of server `name`, shown in place of its picture until it has one: `EN` if it has
+/// none.
+pub(super) fn server_monogram(name: &str) -> String {
+    let monogram: String = name
+        .split_whitespace()
+        .filter_map(|w| w.chars().next())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase();
+    if monogram.is_empty() {
+        "EN".to_string()
+    } else {
+        monogram
+    }
+}
 
 impl EntmootApp {
     /// A section heading in the channel list, with a button creating a channel of `kind` for
@@ -157,19 +173,7 @@ impl EntmootApp {
                         .border_radius(11.0)
                         .into()
                 } else {
-                    let monogram: String = srv
-                        .name
-                        .split_whitespace()
-                        .filter_map(|w| w.chars().next())
-                        .take(2)
-                        .collect::<String>()
-                        .to_uppercase();
-                    let label = if monogram.is_empty() {
-                        "EN".to_string()
-                    } else {
-                        monogram
-                    };
-                    container(text(label).size(15))
+                    container(text(server_monogram(&srv.name)).size(15))
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .center_x(Length::Fill)
@@ -229,6 +233,22 @@ impl EntmootApp {
                 )
                 .push(divider());
             body = body.push(settings::view_settings_nav(page));
+        } else if let Some(conn) = &self.connected
+            && let Some(server_settings) = &conn.server_settings
+        {
+            // The server's settings take the place of its channels, under its name.
+            sidebar = sidebar
+                .push(
+                    container(server_settings::view_server_settings_title(conn))
+                        .width(Length::Fill)
+                        .center_y(HEADER_BAR_HEIGHT)
+                        .padding([0.0, SIDEBAR_PADDING + 10.0]),
+                )
+                .push(divider());
+            body = body.push(server_settings::view_server_settings_nav(
+                conn,
+                server_settings.page,
+            ));
         } else if let Some(conn) = &self.connected {
             // The server menu (see `view_server_menu`) opens just below this button.
             let menu_open = conn.server_menu_open;

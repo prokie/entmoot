@@ -110,14 +110,18 @@ pub fn elevated_card_style(_theme: &Theme) -> container::Style {
 }
 
 /// A soundboard tile that distinguishes active playback and responds to hover.
+/// A tile faded back while it cannot be pressed (outside a voice channel).
 pub fn soundboard_tile_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let disabled = status == button::Status::Disabled;
         button::Style {
             background: Some(Background::Color(if active {
                 Color::from_rgb(0.20, 0.25, 0.34)
             } else if hovered {
                 Color::from_rgb(0.23, 0.26, 0.32)
+            } else if disabled {
+                Color::TRANSPARENT
             } else {
                 BG_CARD
             })),
@@ -127,6 +131,11 @@ pub fn soundboard_tile_button(active: bool) -> impl Fn(&Theme, button::Status) -
                     Color::from_rgb(0.40, 0.49, 0.65)
                 } else if hovered {
                     Color::from_rgb(0.34, 0.39, 0.48)
+                } else if disabled {
+                    Color {
+                        a: 0.5,
+                        ..BORDER_SUBTLE
+                    }
                 } else {
                     BORDER_SUBTLE
                 },
@@ -200,6 +209,20 @@ pub fn server_pill_button(active: bool) -> impl Fn(&Theme, button::Status) -> bu
     }
 }
 
+/// A server's picture without an image: its initials on a rounded square, as in the rail.
+pub fn server_badge_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_STAGE)),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: BORDER_SUBTLE,
+            width: 1.0,
+            radius: 16.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
 pub fn channel_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
         let bg = if active {
@@ -263,18 +286,6 @@ pub fn header_bar_style(_theme: &Theme) -> container::Style {
 pub fn divider_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(DIVIDER)),
-        ..container::Style::default()
-    }
-}
-
-pub fn message_card_style(_theme: &Theme) -> container::Style {
-    container::Style {
-        background: Some(Background::Color(Color::from_rgb(0.16, 0.18, 0.22))),
-        border: Border {
-            color: Color::from_rgb(0.21, 0.24, 0.30),
-            width: 1.0,
-            radius: 8.0.into(),
-        },
         ..container::Style::default()
     }
 }
@@ -594,6 +605,18 @@ pub fn afk_tag_style(_theme: &Theme) -> container::Style {
 }
 
 /// A thin line between groups of a dropdown menu's items.
+/// A hairline between the parts of a card or dialog, such as the rows of a list: drawn from the
+/// card's edge colour, as [`DIVIDER`] would vanish on a card's background.
+pub fn hairline_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color {
+            a: 0.7,
+            ..BORDER_SUBTLE
+        })),
+        ..container::Style::default()
+    }
+}
+
 pub fn menu_divider_style(_theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(BORDER_SUBTLE)),

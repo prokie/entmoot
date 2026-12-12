@@ -4,7 +4,8 @@
 //! Every page is built from the same rows, so the pages read alike: a label column on the left,
 //! segmented controls for mutually exclusive choices, switches for independent on/off settings,
 //! sliders with their value right-aligned at a fixed width, and solid green kept for a page's
-//! main action.
+//! main action. The server's settings (see `server_settings`) share the page list, header,
+//! cards and rows.
 
 use entmoot_client_core::{
     AudioDeviceKind, NoiseSuppressionMode, PttKey, PttStatus, SavedInputMode, SoundEffect,
@@ -28,9 +29,11 @@ const LABEL_WIDTH: f32 = 140.0;
 /// length while the value changes.
 const VALUE_WIDTH: f32 = 72.0;
 /// Text size of labels, values and controls in the cards.
-const BODY_SIZE: f32 = 13.0;
+pub(super) const BODY_SIZE: f32 = 13.0;
 /// Text size of the descriptions under settings.
-const NOTE_SIZE: f32 = 12.0;
+pub(super) const NOTE_SIZE: f32 = 12.0;
+/// Widest a settings page grows.
+const PAGE_MAX_WIDTH: f32 = 760.0;
 /// Range of the voice activity threshold slider, in dBFS. The level meter behind the slider
 /// uses the same scale, so the slider's handle marks the threshold on the meter.
 const VAD_RANGE_DBFS: (f32, f32) = (-65.0, -10.0);
@@ -79,42 +82,93 @@ fn page_icon(page: SettingsPage) -> Icon {
 /// The settings pages, listed in the sidebar while the settings are open, with `current`
 /// highlighted.
 pub(super) fn view_settings_nav<'a>(current: SettingsPage) -> Element<'a, Message> {
-    let mut nav = Column::new().spacing(CHANNEL_LIST_SPACING);
-    for page in SettingsPage::ALL {
-        let active = page == current;
-        nav = nav.push(
-            button(
-                row![
-                    icons::icon(
-                        page_icon(page),
-                        16.0,
-                        if active {
-                            theme::TEXT_PRIMARY
-                        } else {
-                            theme::ICON
-                        },
-                    ),
-                    text(page_title(page)).size(14),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([7, 10])
-            .style(theme::channel_button(active))
-            .on_press(Message::ShowSettingsPage(page)),
-        );
-    }
-    nav.into()
+    Column::with_children(SettingsPage::ALL.into_iter().map(|page| {
+        nav_item(
+            page_icon(page),
+            page_title(page),
+            page == current,
+            Message::ShowSettingsPage(page),
+        )
+    }))
+    .spacing(CHANNEL_LIST_SPACING)
+    .into()
+}
+
+/// A page in the sidebar's list of settings pages: its `icon` and `label`, highlighted while
+/// `active`.
+pub(super) fn nav_item<'a>(
+    icon: Icon,
+    label: &'a str,
+    active: bool,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let color = if active {
+        theme::TEXT_PRIMARY
+    } else {
+        theme::ICON
+    };
+    button(
+        row![icons::icon(icon, 16.0, color), text(label).size(14)]
+            .spacing(10)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([7, 10])
+    .style(theme::channel_button(active))
+    .on_press(on_press)
+    .into()
+}
+
+/// The top of a settings page: its `title` and `description`, with Esc and Done (sending
+/// `on_done`) at the top right. Top-aligned, so Done stays put however many lines the
+/// description takes.
+pub(super) fn page_header<'a>(
+    title: &'a str,
+    description: impl text::IntoFragment<'a>,
+    on_done: Message,
+) -> Element<'a, Message> {
+    row![
+        column![
+            text(title).size(22).color(theme::TEXT_PRIMARY),
+            text(description).size(13).color(theme::TEXT_MUTED),
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+        row![
+            container(text("Esc").size(11))
+                .padding([1, 6])
+                .style(theme::keycap_style),
+            button(text("Done").size(13))
+                .padding([6, 16])
+                .style(theme::done_button)
+                .on_press(on_done),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Start)
+    .into()
+}
+
+/// A settings page: `header`, then `cards` stacked under it.
+pub(super) fn settings_page<'a>(
+    header: Element<'a, Message>,
+    cards: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Column::with_children(std::iter::once(header).chain(cards))
+        .spacing(14)
+        .max_width(PAGE_MAX_WIDTH)
+        .into()
 }
 
 /// A card holding a group of settings under `title`.
-fn card<'a>(title: &'a str, body: Column<'a, Message>) -> Element<'a, Message> {
+pub(super) fn card<'a>(title: &'a str, body: Column<'a, Message>) -> Element<'a, Message> {
     card_with_header(text(title).size(16).color(theme::TEXT_PRIMARY).into(), body)
 }
 
 /// A card holding a group of settings under `header`.
-fn card_with_header<'a>(
+pub(super) fn card_with_header<'a>(
     header: Element<'a, Message>,
     body: Column<'a, Message>,
 ) -> Element<'a, Message> {
@@ -127,9 +181,9 @@ fn card_with_header<'a>(
 
 /// A card's header: its `title` and a `note` under it, then `trailing` (such as a button or a
 /// switch) at the right.
-fn header_with<'a>(
+pub(super) fn header_with<'a>(
     title: &'a str,
-    note: &'a str,
+    note: impl text::IntoFragment<'a>,
     trailing: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     row![
@@ -156,7 +210,7 @@ fn row_label<'a>(label: &'a str) -> Element<'a, Message> {
 }
 
 /// A setting's row: `label` in the label column, then `control`.
-fn setting_row<'a>(
+pub(super) fn setting_row<'a>(
     label: &'a str,
     control: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
@@ -174,7 +228,7 @@ fn indented<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message
 }
 
 /// A muted description, past the label column.
-fn indented_note<'a>(note: impl text::IntoFragment<'a>) -> Element<'a, Message> {
+pub(super) fn indented_note<'a>(note: impl text::IntoFragment<'a>) -> Element<'a, Message> {
     indented(text(note).size(NOTE_SIZE).color(theme::TEXT_MUTED))
 }
 
@@ -262,7 +316,7 @@ pub(super) fn switch_setting<'a>(
 }
 
 /// A secondary button, such as Refresh Devices.
-fn secondary_button<'a>(label: &'a str, message: Message) -> Element<'a, Message> {
+pub(super) fn secondary_button<'a>(label: &'a str, message: Message) -> Element<'a, Message> {
     button(text(label).size(12))
         .padding([5, 10])
         .style(theme::toggle_button(false, false))
@@ -440,31 +494,11 @@ impl EntmootApp {
 
     /// The settings screen showing `page`.
     pub(super) fn view_settings(&self, page: SettingsPage) -> Element<'_, Message> {
-        // Top-aligned, so Done stays put however many lines the description takes.
-        let header = row![
-            column![
-                text(page_title(page)).size(22).color(theme::TEXT_PRIMARY),
-                text(page_description(page))
-                    .size(13)
-                    .color(theme::TEXT_MUTED),
-            ]
-            .spacing(4)
-            .width(Length::Fill),
-            row![
-                container(text("Esc").size(11))
-                    .padding([1, 6])
-                    .style(theme::keycap_style),
-                button(text("Done").size(13))
-                    .padding([6, 16])
-                    .style(theme::done_button)
-                    .on_press(Message::CloseSettings),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Start);
-
+        let header = page_header(
+            page_title(page),
+            page_description(page),
+            Message::CloseSettings,
+        );
         let cards = match page {
             SettingsPage::Profile => vec![self.view_display_name_card(), self.view_avatar_card()],
             SettingsPage::Audio => vec![
@@ -496,11 +530,7 @@ impl EntmootApp {
             SettingsPage::Notifications => vec![self.view_sounds_card()],
             SettingsPage::Updates => vec![self.view_update_settings()],
         };
-
-        Column::with_children(std::iter::once(header.into()).chain(cards))
-            .spacing(14)
-            .max_width(760)
-            .into()
+        settings_page(header, cards)
     }
 
     /// Our display name, with Save enabled once the typed name is valid and new.
@@ -525,12 +555,9 @@ impl EntmootApp {
             "Display Name",
             column![
                 row![input, save].spacing(8).align_y(Alignment::Center),
-                text(format!(
-                    "1 to {MAX_DISPLAY_NAME_CHARS} characters. Saving renames you on the servers \
-                     you are connected to, and on the others when you next connect."
-                ))
-                .size(NOTE_SIZE)
-                .color(theme::TEXT_MUTED),
+                text(format!("1 to {MAX_DISPLAY_NAME_CHARS} characters."))
+                    .size(NOTE_SIZE)
+                    .color(theme::TEXT_MUTED),
             ],
         )
     }

@@ -27,8 +27,8 @@ use iced::{Task, clipboard, window};
 use crate::channel_dialog::{ChannelDialog, ChannelDialogMsg, DialogOutcome};
 use crate::channel_drag::ChannelDrag;
 use crate::mentions;
-use crate::message::{ActiveStage, AdminTab, Message};
-use crate::state::{AdminDialog, ConfirmRemoval, EntmootApp, VoiceUserDrag};
+use crate::message::{ActiveStage, Message};
+use crate::state::{ConfirmRemoval, EntmootApp, VoiceUserDrag};
 use crate::{CHANNEL_NAME_INPUT_ID, COMPOSER_INPUT_ID, RESTART_AFTER_EXIT};
 
 impl EntmootApp {
@@ -82,7 +82,7 @@ impl EntmootApp {
             Message::WindowClosed(id) => return self.handle_window_closed(id),
             Message::ShowJoinView => {
                 self.show_join_panel = true;
-                self.settings_page = None;
+                self.close_all_settings();
             }
             Message::ToggleSettings(page) => {
                 if self.settings_page == Some(page) {
@@ -119,9 +119,6 @@ impl EntmootApp {
             }
             Message::RemoveAvatar => self.send_cmd(ClientCommand::SetAvatar { path: None }),
             Message::PickServerAvatar => {
-                if let Some(conn) = self.connected.as_mut() {
-                    conn.server_menu_open = false;
-                }
                 return Task::perform(
                     rfd::AsyncFileDialog::new()
                         .set_title("Choose server avatar")
@@ -136,9 +133,6 @@ impl EntmootApp {
                 }
             }
             Message::RemoveServerAvatar => {
-                if let Some(conn) = self.connected.as_mut() {
-                    conn.server_menu_open = false;
-                }
                 self.send_cmd(ClientCommand::SetServerAvatar { path: None });
             }
             Message::InviteUriChanged(v) => {
@@ -163,7 +157,8 @@ impl EntmootApp {
             Message::ConnectSavedServer(idx) => {
                 self.error_banner = None;
                 self.status_toast = None;
-                self.settings_page = None;
+                // Another server's settings never show this one's.
+                self.close_all_settings();
                 let Some(srv) = self.saved_servers.get(idx) else {
                     return Task::none();
                 };
@@ -184,6 +179,7 @@ impl EntmootApp {
             Message::DisconnectPressed => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.server_menu_open = false;
+                    conn.server_settings = None;
                 }
                 self.send_cmd(ClientCommand::Disconnect);
             }
@@ -207,6 +203,17 @@ impl EntmootApp {
             Message::ShowServerMenu(open) => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.server_menu_open = open;
+                }
+            }
+            Message::ShowServerSettings(page) => self.show_server_settings(page),
+            Message::CloseServerSettings => self.close_server_settings(),
+            Message::MemberFilterChanged(filter) => {
+                if let Some(settings) = self
+                    .connected
+                    .as_mut()
+                    .and_then(|conn| conn.server_settings.as_mut())
+                {
+                    settings.member_filter = filter;
                 }
             }
             Message::ShowLeaveServer(open) => {
@@ -235,6 +242,13 @@ impl EntmootApp {
                 self.show_toast("Key copied to clipboard");
                 return clipboard::write(key);
             }
+            Message::CopyServerAddress => {
+                if let Some(conn) = self.connected.as_ref() {
+                    let address = format!("{}:{}", conn.host, conn.port);
+                    self.show_toast("Address copied to clipboard");
+                    return clipboard::write(address);
+                }
+            }
             Message::CopyServerFingerprint => {
                 if let Some(conn) = self.connected.as_mut() {
                     conn.server_menu_open = false;
@@ -253,10 +267,31 @@ impl EntmootApp {
                 }
             }
             Message::SetMemberRole { user_id, role } => {
-                if let Some(conn) = self.connected.as_ref()
+                if let Some(conn) = self.connected.as_mut()
                     && conn.assignable_roles(&user_id).contains(&role)
                 {
-                    self.send_cmd(ClientCommand::SetMemberRole { user_id, role });
+                    // An Owner can do anything, to us too: one click is too easily a misclick.
+                    if role == Role::Owner {
+                        conn.confirm_owner = Some(user_id);
+                    } else {
+                        self.send_cmd(ClientCommand::SetMemberRole { user_id, role });
+                    }
+                }
+            }
+            Message::ConfirmMakeOwner => {
+                if let Some(conn) = self.connected.as_mut()
+                    && let Some(user_id) = conn.confirm_owner.take()
+                    && conn.assignable_roles(&user_id).contains(&Role::Owner)
+                {
+                    self.send_cmd(ClientCommand::SetMemberRole {
+                        user_id,
+                        role: Role::Owner,
+                    });
+                }
+            }
+            Message::CancelMakeOwner => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.confirm_owner = None;
                 }
             }
             Message::AskRemoveMember { user_id, ban } => {
@@ -279,30 +314,6 @@ impl EntmootApp {
                     && conn.can_manage_member(&user_id)
                 {
                     self.send_cmd(ClientCommand::RemoveMember { user_id, ban });
-                }
-            }
-            Message::ShowAdminDialog(open) => {
-                if let Some(conn) = self.connected.as_mut() {
-                    conn.server_menu_open = false;
-                    conn.admin_dialog =
-                        (open && conn.can_manage_channels()).then_some(AdminDialog {
-                            tab: AdminTab::Invites,
-                            invites: None,
-                            bans: None,
-                        });
-                    if conn.admin_dialog.is_some() {
-                        self.send_cmd(ClientCommand::ListInvites);
-                        self.send_cmd(ClientCommand::ListBans);
-                    }
-                }
-            }
-            Message::ShowAdminTab(tab) => {
-                if let Some(dialog) = self
-                    .connected
-                    .as_mut()
-                    .and_then(|conn| conn.admin_dialog.as_mut())
-                {
-                    dialog.tab = tab;
                 }
             }
             Message::CopyListedInvite(uri) => {
@@ -355,7 +366,7 @@ impl EntmootApp {
                 {
                     conn.active_stage = ActiveStage::VoiceStage;
                     self.show_join_panel = false;
-                    self.settings_page = None;
+                    self.close_all_settings();
                 }
             }
             Message::ToggleMembersDrawer => {
@@ -908,7 +919,7 @@ impl EntmootApp {
                     }
                     conn.participant_menu.take().is_some()
                         || conn.confirm_removal.take().is_some()
-                        || conn.admin_dialog.take().is_some()
+                        || conn.confirm_owner.take().is_some()
                         || conn.profile.take().is_some()
                         || conn.channel_dialog.take().is_some()
                         || conn.channel_drag.take().is_some()
@@ -923,6 +934,15 @@ impl EntmootApp {
         }
         if is_escape && self.settings_page.is_some() {
             self.close_settings();
+            return Task::none();
+        }
+        if is_escape
+            && self
+                .connected
+                .as_ref()
+                .is_some_and(|conn| conn.server_settings.is_some())
+        {
+            self.close_server_settings();
             return Task::none();
         }
         if self.input_mode == SavedInputMode::PushToTalk {

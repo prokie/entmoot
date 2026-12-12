@@ -294,7 +294,11 @@ impl EntmootApp {
 }
 
 /// A segmented control giving member `user_id`, who has `current` role, one of `roles`.
-fn role_picker<'a>(user_id: &'a str, current: i32, roles: &[Role]) -> Element<'a, Message> {
+pub(super) fn role_picker<'a>(
+    user_id: &'a str,
+    current: i32,
+    roles: &[Role],
+) -> Element<'a, Message> {
     let mut bar = Row::new().spacing(2);
     for &role in roles {
         let selected = role as i32 == current;
@@ -367,7 +371,7 @@ fn copyable_key<'a>(short: String, public_key: &[u8]) -> Element<'a, Message> {
 }
 
 /// A compact ghost button for a moderation action, tinted by `style` while hovered.
-fn moderation_button<'a>(
+pub(super) fn moderation_button<'a>(
     label: &'a str,
     style: fn(&Theme, button::Status) -> button::Style,
     on_press: Message,
