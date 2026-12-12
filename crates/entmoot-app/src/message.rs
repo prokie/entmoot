@@ -291,6 +291,8 @@ pub(crate) enum Message {
     ShowSoundboard(bool),
     /// Updates the new soundboard clip name input.
     SoundboardNameChanged(String),
+    /// Updates the soundboard clip filter.
+    SoundboardFilterChanged(String),
     /// Opens the file picker to select an audio file for the soundboard.
     PickSoundboardFile,
     /// An audio file was selected for the soundboard (`None` if cancelled).

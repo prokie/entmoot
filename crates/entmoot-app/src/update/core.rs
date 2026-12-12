@@ -205,6 +205,7 @@ impl EntmootApp {
                     admin_dialog: None,
                     soundboard_sounds,
                     soundboard_open: false,
+                    soundboard_filter_input: String::new(),
                     soundboard_name_input: String::new(),
                     soundboard_pending_file: None,
                     soundboard_uploading: false,

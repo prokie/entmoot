@@ -530,6 +530,17 @@ fn soundboard_modal_controls_uploads_and_delete_permissions() {
     let _ = app.update(Message::ShowSoundboard(true));
     assert!(app.connected.as_ref().unwrap().soundboard_open);
     let _ = app.view(app.main_window);
+    let _ = app.update(Message::SoundboardFilterChanged("rim".into()));
+    assert_eq!(
+        app.connected.as_ref().unwrap().soundboard_filter_input,
+        "rim"
+    );
+    app.connected
+        .as_mut()
+        .unwrap()
+        .soundboard_filter_input
+        .clear();
+    app.connected.as_mut().unwrap().soundboard_name_input = "old draft".into();
 
     // Picking a file auto-fills the clip name from its stem, then submits CreateSoundboardSound.
     let _ = app.update(Message::SoundboardFilePicked(Some(PathBuf::from(

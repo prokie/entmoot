@@ -109,6 +109,35 @@ pub fn elevated_card_style(_theme: &Theme) -> container::Style {
     }
 }
 
+/// A soundboard tile that distinguishes active playback and responds to hover.
+pub fn soundboard_tile_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        button::Style {
+            background: Some(Background::Color(if active {
+                Color::from_rgb(0.20, 0.25, 0.34)
+            } else if hovered {
+                Color::from_rgb(0.23, 0.26, 0.32)
+            } else {
+                BG_CARD
+            })),
+            text_color: TEXT_PRIMARY,
+            border: Border {
+                color: if active {
+                    Color::from_rgb(0.40, 0.49, 0.65)
+                } else if hovered {
+                    Color::from_rgb(0.34, 0.39, 0.48)
+                } else {
+                    BORDER_SUBTLE
+                },
+                width: 1.0,
+                radius: 7.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
 pub fn participant_card_style(speaking: bool) -> impl Fn(&Theme) -> container::Style {
     move |_theme: &Theme| container::Style {
         background: Some(Background::Color(BG_CARD)),

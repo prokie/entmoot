@@ -160,6 +160,8 @@ pub(crate) struct ConnectedServerState {
     pub(crate) soundboard_sounds: Vec<SoundboardSoundInfo>,
     /// Whether the soundboard modal is open.
     pub(crate) soundboard_open: bool,
+    /// Text used to filter clips in the soundboard.
+    pub(crate) soundboard_filter_input: String,
     /// Draft name for a new soundboard clip being uploaded.
     pub(crate) soundboard_name_input: String,
     /// Audio file chosen to upload to the soundboard.

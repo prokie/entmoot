@@ -651,6 +651,11 @@ impl EntmootApp {
                     conn.soundboard_name_input = name;
                 }
             }
+            Message::SoundboardFilterChanged(filter) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.soundboard_filter_input = filter;
+                }
+            }
             Message::PickSoundboardFile => {
                 return Task::perform(
                     rfd::AsyncFileDialog::new()
@@ -664,9 +669,7 @@ impl EntmootApp {
                 if let Some(conn) = self.connected.as_mut()
                     && let Some(path) = path
                 {
-                    if conn.soundboard_name_input.trim().is_empty()
-                        && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                    {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                         conn.soundboard_name_input = stem
                             .chars()
                             .filter(|c| !c.is_control())

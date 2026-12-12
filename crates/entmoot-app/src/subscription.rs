@@ -34,6 +34,7 @@ impl EntmootApp {
                 || c.share_dialog.is_some()
                 || c.confirm_leave
                 || c.server_menu_open
+                || c.soundboard_open
                 || c.participant_menu.is_some()
                 || c.profile.is_some()
         });
@@ -57,13 +58,29 @@ impl EntmootApp {
             subs.push(iced::time::every(tick).map(Message::ToastTick));
         }
         // Animations pause while no window of ours has focus.
-        if !self.focused_windows.is_empty()
-            && let Some(tick) = self
+        if !self.focused_windows.is_empty() {
+            let image_tick = self
                 .connected
                 .as_ref()
-                .and_then(|conn| conn.images.tick_interval())
-        {
-            subs.push(iced::time::every(tick).map(Message::AnimationTick));
+                .and_then(|conn| conn.images.tick_interval());
+            let soundboard_tick = self.connected.as_ref().and_then(|conn| {
+                let (sound_id, _, played_at) = conn.last_soundboard_played.as_ref()?;
+                let sound = conn
+                    .soundboard_sounds
+                    .iter()
+                    .find(|sound| &sound.id == sound_id)?;
+                (conn.soundboard_open
+                    && played_at.elapsed() < Duration::from_millis(u64::from(sound.duration_ms)))
+                .then_some(Duration::from_millis(50))
+            });
+            let tick = match (image_tick, soundboard_tick) {
+                (Some(image), Some(soundboard)) => Some(image.min(soundboard)),
+                (Some(image), None) => Some(image),
+                (None, soundboard) => soundboard,
+            };
+            if let Some(tick) = tick {
+                subs.push(iced::time::every(tick).map(Message::AnimationTick));
+            }
         }
         Subscription::batch(subs)
     }
