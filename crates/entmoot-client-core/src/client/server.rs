@@ -203,7 +203,7 @@ impl ClientSession {
         }
     }
 
-    /// Creates a new server invite code (requires Admin or Owner role).
+    /// Creates a new server invite code. Members may only invite members, for at most 24 hours.
     pub async fn create_invite(
         &mut self,
         role: Role,

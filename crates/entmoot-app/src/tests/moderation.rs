@@ -418,10 +418,16 @@ fn an_invite_made_in_invites_and_bans_joins_its_list() {
     ));
     sent_commands(&mut rx);
 
+    // Owners pick how long it lasts, beyond the day Members are limited to.
+    let _ = app.update(Message::InviteExpiryPicked(0));
+    let _ = app.view(app.main_window);
     let _ = app.update(Message::CreateInvitePressed);
     assert!(matches!(
         sent_commands(&mut rx).as_slice(),
-        [ClientCommand::CreateInvite { .. }]
+        [ClientCommand::CreateInvite {
+            expires_in_secs: 0,
+            ..
+        }]
     ));
     let _ = app.update(core_update(ClientUpdate::InviteCreated {
         uri: InviteUri::new("10.0.0.1", 4433, None, Some("inv_abc".into())),

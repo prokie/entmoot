@@ -27,8 +27,8 @@ use iced::{Task, clipboard, window};
 use crate::channel_dialog::{ChannelDialog, ChannelDialogMsg, DialogOutcome};
 use crate::channel_drag::ChannelDrag;
 use crate::mentions;
-use crate::message::{ActiveStage, Message};
-use crate::state::{ConfirmRemoval, EntmootApp, VoiceUserDrag};
+use crate::message::{ActiveStage, Message, ServerSettingsPage};
+use crate::state::{ConfirmRemoval, DEFAULT_INVITE_EXPIRY_SECS, EntmootApp, VoiceUserDrag};
 use crate::{CHANNEL_NAME_INPUT_ID, CLIP_RENAME_INPUT_ID, COMPOSER_INPUT_ID, RESTART_AFTER_EXIT};
 
 impl EntmootApp {
@@ -314,6 +314,15 @@ impl EntmootApp {
                     && conn.can_manage_member(&user_id)
                 {
                     self.send_cmd(ClientCommand::RemoveMember { user_id, ban });
+                }
+            }
+            Message::InviteExpiryPicked(secs) => {
+                if let Some(settings) = self
+                    .connected
+                    .as_mut()
+                    .and_then(|conn| conn.server_settings.as_mut())
+                {
+                    settings.invite_expiry_secs = secs;
                 }
             }
             Message::CopyListedInvite(uri) => {
@@ -899,13 +908,21 @@ impl EntmootApp {
             }
             Message::VoiceUserDropped => self.handle_voice_user_dropped(),
             Message::CreateInvitePressed => {
+                let mut expires_in_secs = DEFAULT_INVITE_EXPIRY_SECS;
                 if let Some(conn) = self.connected.as_mut() {
                     conn.server_menu_open = false;
+                    // The server refuses longer invites from Members.
+                    if let Some(settings) = &conn.server_settings
+                        && settings.page == ServerSettingsPage::InvitesAndBans
+                        && conn.can_manage_channels()
+                    {
+                        expires_in_secs = settings.invite_expiry_secs;
+                    }
                 }
                 self.send_cmd(ClientCommand::CreateInvite {
                     role: Role::Member,
                     max_uses: 5,
-                    expires_in_secs: 24 * 3600,
+                    expires_in_secs,
                 });
             }
             Message::CopyInvitePressed(uri) => {

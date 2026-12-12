@@ -92,6 +92,19 @@ pub(crate) struct ConfirmRemoval {
     pub(crate) ban: bool,
 }
 
+/// How long a new invite lasts when nobody picks otherwise, in seconds: the longest a Member's
+/// may.
+pub(crate) const DEFAULT_INVITE_EXPIRY_SECS: u64 = 24 * 3600;
+/// How long the invites Admins and Owners make in Server Settings may last, in seconds; 0
+/// means they never expire.
+pub(crate) const INVITE_EXPIRY_PRESETS_SECS: [u64; 5] = [
+    3600,
+    DEFAULT_INVITE_EXPIRY_SECS,
+    7 * 24 * 3600,
+    30 * 24 * 3600,
+    0,
+];
+
 /// A server's settings, shown in place of its channel while open, with its invites and bans as
 /// last listed.
 #[derive(Debug, Clone)]
@@ -107,6 +120,8 @@ pub(crate) struct ServerSettings {
     /// The soundboard clip being renamed on the Soundboard page, if any; dropped when another
     /// page is shown.
     pub(crate) clip_rename: Option<ClipRename>,
+    /// How long invites made on the Invites & Bans page last, in seconds (`0` = forever).
+    pub(crate) invite_expiry_secs: u64,
 }
 
 impl ServerSettings {
@@ -118,6 +133,7 @@ impl ServerSettings {
             bans: None,
             filter: String::new(),
             clip_rename: None,
+            invite_expiry_secs: DEFAULT_INVITE_EXPIRY_SECS,
         }
     }
 }

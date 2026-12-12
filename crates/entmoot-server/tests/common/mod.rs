@@ -81,9 +81,13 @@ impl TestServer {
         )
     }
 
-    /// An invite to join as a member, created by `inviter` and usable `uses` times.
+    /// An invite to join as a member, created by `inviter` and usable `uses` times within an
+    /// hour.
     pub async fn invite(&self, inviter: &mut ClientSession, uses: u32) -> InviteUri {
-        let invite = inviter.create_invite(Role::Member, uses, 0).await.unwrap();
+        let invite = inviter
+            .create_invite(Role::Member, uses, 3600)
+            .await
+            .unwrap();
         self.uri(Some(invite.code))
     }
 

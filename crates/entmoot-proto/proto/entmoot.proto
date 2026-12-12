@@ -344,7 +344,8 @@ message CreateInviteRequest {
   Role role = 1;
   // 0 means unlimited uses.
   uint32 max_uses = 2;
-  // 0 means no expiration.
+  // 0 means no expiration. Members may only make invites lasting at most 24 hours; Admins and
+  // Owners may pick any time, or none.
   uint64 expires_in_secs = 3;
 }
 

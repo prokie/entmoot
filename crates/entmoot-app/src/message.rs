@@ -197,6 +197,9 @@ pub(crate) enum Message {
     CancelRemoveMember,
     /// Removes the member, as confirmed in its dialog.
     ConfirmRemoveMember,
+    /// Picks how long invites made in Server Settings → Invites & Bans last, in seconds
+    /// (`0` = forever).
+    InviteExpiryPicked(u64),
     /// Copies the URI of an invite listed in Server Settings → Invites & Bans.
     CopyListedInvite(String),
     /// Revokes the invite with this code.
@@ -438,6 +441,8 @@ pub(crate) enum Message {
     VoiceUserDragLeave(String),
     /// The dragged voice participant was let go.
     VoiceUserDropped,
+    /// Makes a Member invite for 5 uses: lasting as picked in Server Settings while its Invites
+    /// & Bans page is open, and for a day otherwise.
     CreateInvitePressed,
     /// Copies the invite URI and closes its card.
     CopyInvitePressed(String),

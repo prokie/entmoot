@@ -25,6 +25,7 @@ use super::sidebar::server_monogram;
 use super::soundboard::format_duration_ms;
 use super::{CHANNEL_LIST_SPACING, avatar, hairline, with_tooltip};
 use crate::chat::format_timestamp_ms;
+use crate::state::INVITE_EXPIRY_PRESETS_SECS;
 use crate::{
     CLIP_RENAME_INPUT_ID, ClipRename, ConnectedServerState, EntmootApp, Message, ServerSettings,
     ServerSettingsPage, theme,
@@ -152,7 +153,11 @@ impl EntmootApp {
                 view_add_clip_card(conn),
             ],
             ServerSettingsPage::InvitesAndBans => vec![
-                view_invites_card(conn, settings.invites.as_deref()),
+                view_invites_card(
+                    conn,
+                    settings.invites.as_deref(),
+                    settings.invite_expiry_secs,
+                ),
                 view_bans_card(conn, settings.bans.as_deref()),
             ],
         };
@@ -645,10 +650,12 @@ fn view_add_clip_card(conn: &ConnectedServerState) -> Element<'_, Message> {
     )
 }
 
-/// The invites that can still be used, with a button making another.
+/// The invites that can still be used, with a button making another that lasts as long as
+/// `expiry_secs` (`0` = forever) and presets picking that.
 fn view_invites_card<'a>(
     conn: &'a ConnectedServerState,
     invites: Option<&'a [ListedInvite]>,
+    expiry_secs: u64,
 ) -> Element<'a, Message> {
     let new_invite = button(
         row![
@@ -665,11 +672,47 @@ fn view_invites_card<'a>(
         header_with(
             "Invites",
             "Invites that still let someone join. New Invite makes one for a Member, for 5 uses \
-             within 24 hours.",
+             within the time picked below.",
             new_invite,
         ),
-        column![invite_list(conn, invites)],
+        column![
+            setting_row("Expires After", invite_expiry_presets(expiry_secs)),
+            invite_list(conn, invites),
+        ],
     )
+}
+
+/// Buttons picking how long new invites last, with `picked` (in seconds, `0` = forever)
+/// highlighted.
+fn invite_expiry_presets<'a>(picked: u64) -> Element<'a, Message> {
+    INVITE_EXPIRY_PRESETS_SECS
+        .iter()
+        .fold(Row::new().spacing(6), |buttons, &secs| {
+            buttons.push(
+                button(text(invite_expiry_label(secs)).size(12))
+                    .padding([4, 9])
+                    .style(theme::toggle_button(false, picked == secs))
+                    .on_press(Message::InviteExpiryPicked(secs)),
+            )
+        })
+        .into()
+}
+
+/// An invite lifetime of `secs` seconds (`0` = forever) as its preset button shows it.
+fn invite_expiry_label(secs: u64) -> String {
+    const HOUR: u64 = 3600;
+    const DAY: u64 = 24 * HOUR;
+    match secs {
+        0 => "Never".to_string(),
+        s if s % DAY == 0 => match s / DAY {
+            1 => "1 day".to_string(),
+            d => format!("{d} days"),
+        },
+        s => match (s / HOUR).max(1) {
+            1 => "1 hour".to_string(),
+            h => format!("{h} hours"),
+        },
+    }
 }
 
 /// The people banned from the server.
@@ -902,6 +945,16 @@ mod tests {
         );
         assert_eq!(expiry_text(Some(47 * hour), 0), "expires in 47 h");
         assert_eq!(expiry_text(Some(7 * 24 * hour), 0), "expires in 7 days");
+    }
+
+    #[test]
+    fn invite_expiry_presets_read_naturally() {
+        let labels: Vec<String> = INVITE_EXPIRY_PRESETS_SECS
+            .iter()
+            .map(|&secs| invite_expiry_label(secs))
+            .collect();
+        assert_eq!(labels, ["1 hour", "1 day", "7 days", "30 days", "Never"]);
+        assert_eq!(invite_expiry_label(6 * 3600), "6 hours");
     }
 
     #[test]

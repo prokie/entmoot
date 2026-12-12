@@ -322,9 +322,13 @@ fn the_server_menu_closes_on_escape_and_when_an_item_is_chosen() {
     let _ = app.update(Message::ShowServerMenu(true));
     let _ = app.update(Message::CreateInvitePressed);
     assert!(!menu_open(&app));
+    // The menu's invite lasts a day, as long as a Member's may.
     assert!(matches!(
         sent_commands(&mut rx).as_slice(),
-        [ClientCommand::CreateInvite { .. }]
+        [ClientCommand::CreateInvite {
+            expires_in_secs: 86_400,
+            ..
+        }]
     ));
 
     // Leave Server swaps the menu for its confirmation dialog.

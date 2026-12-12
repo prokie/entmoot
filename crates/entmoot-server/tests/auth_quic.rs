@@ -104,15 +104,33 @@ async fn two_clients_tofu_invite_auth_and_reconnect() {
     assert!(users.iter().all(|u| u.online));
 
     // Members can invite people as members, but not as admins or owners.
-    let bobs_invite = bob.create_invite(Role::Member, 1, 0).await.unwrap();
+    let bobs_invite = bob.create_invite(Role::Member, 1, 3600).await.unwrap();
     assert_eq!(bobs_invite.role, Role::Member as i32);
     for role in [Role::Admin, Role::Owner] {
-        let forbidden = bob.create_invite(role, 1, 0).await.unwrap_err();
+        let forbidden = bob.create_invite(role, 1, 3600).await.unwrap_err();
         assert!(matches!(
             forbidden,
             ClientError::ServerRejected { ref code, .. } if code == "FORBIDDEN"
         ));
     }
+
+    // Members' invites last at most a day; Owners' as long as they like.
+    for expires_in_secs in [0, 24 * 3600 + 1] {
+        let forbidden = bob
+            .create_invite(Role::Member, 1, expires_in_secs)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            forbidden,
+            ClientError::ServerRejected { ref code, .. } if code == "FORBIDDEN"
+        ));
+    }
+    assert!(bob.create_invite(Role::Member, 1, 24 * 3600).await.is_ok());
+    let weeklong = alice
+        .create_invite(Role::Member, 1, 7 * 24 * 3600)
+        .await
+        .unwrap();
+    assert!(weeklong.expires_at_ms.is_some());
 
     // 5. Charlie attempting to reuse Bob's single-use invite is rejected as exhausted.
     let exhausted_err =

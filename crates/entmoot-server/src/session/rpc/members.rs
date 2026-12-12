@@ -117,6 +117,18 @@ impl RpcCtx<'_> {
                 "you can only invite people as members or your own role",
             );
         }
+        if !may_invite_for(role, req.expires_in_secs) {
+            warn!(
+                user_id = %user.id,
+                ?role,
+                expires_in_secs = req.expires_in_secs,
+                "refused an invite lasting longer than members may make"
+            );
+            return error_payload(
+                "FORBIDDEN",
+                "only admins and owners can make invites that last longer than 24 hours",
+            );
+        }
         match state
             .db
             .create_invite(
@@ -172,6 +184,15 @@ pub(super) fn can_invite_as(inviter: Role, invited: Role) -> bool {
     }
 }
 
+/// The longest a Member's invite may last, in seconds.
+const MEMBER_INVITE_MAX_SECS: u64 = 24 * 3600;
+
+/// Whether someone with `inviter`'s role may create an invite lasting `expires_in_secs` (`0` =
+/// forever): admins and owners for any time, members for at most [`MEMBER_INVITE_MAX_SECS`].
+pub(super) fn may_invite_for(inviter: Role, expires_in_secs: u64) -> bool {
+    is_admin_or_owner(inviter) || (1..=MEMBER_INVITE_MAX_SECS).contains(&expires_in_secs)
+}
+
 fn avatar_err_payload(user_id: &str, err: AvatarError) -> Reply {
     match err {
         AvatarError::InvalidHash(msg) => {
@@ -211,5 +232,18 @@ mod tests {
         assert!(can_invite_as(Admin, Admin));
         assert!(!can_invite_as(Admin, Owner));
         assert!(can_invite_as(Owner, Owner));
+    }
+
+    #[test]
+    fn only_admins_and_owners_make_invites_lasting_over_a_day() {
+        use Role::{Admin, Member, Owner};
+        assert!(may_invite_for(Member, 3600));
+        assert!(may_invite_for(Member, MEMBER_INVITE_MAX_SECS));
+        assert!(!may_invite_for(Member, MEMBER_INVITE_MAX_SECS + 1));
+        assert!(!may_invite_for(Member, 0));
+        for role in [Admin, Owner] {
+            assert!(may_invite_for(role, 30 * MEMBER_INVITE_MAX_SECS));
+            assert!(may_invite_for(role, 0));
+        }
     }
 }
