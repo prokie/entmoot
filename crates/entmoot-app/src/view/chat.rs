@@ -497,15 +497,16 @@ impl EntmootApp {
                 };
                 content = content.push(text(reply_label).size(11).color(theme::TEXT_MUTED));
             }
+            let author_name = text(&msg.author_name)
+                .size(14)
+                .font(SEMIBOLD)
+                .color(if is_author {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT_PRIMARY
+                });
             let mut meta_row = row![
-                text(&msg.author_name)
-                    .size(14)
-                    .font(SEMIBOLD)
-                    .color(if is_author {
-                        theme::ACCENT
-                    } else {
-                        theme::TEXT_PRIMARY
-                    }),
+                opens_profile(author_name, &msg.author_id),
                 with_tooltip(
                     text(format_timestamp_ms(msg.created_at_ms))
                         .size(11)
@@ -626,7 +627,10 @@ impl EntmootApp {
                 .height(GROUPED_ROW_MIN_HEIGHT)
                 .into()
         } else {
-            avatar::member_avatar(conn, &msg.author_id, &msg.author_name, MESSAGE_AVATAR)
+            opens_profile(
+                avatar::member_avatar(conn, &msg.author_id, &msg.author_name, MESSAGE_AVATAR),
+                &msg.author_id,
+            )
         };
         let mut row_box = container(row![gutter, content].spacing(MESSAGE_GUTTER_SPACING))
             .padding(Padding {
@@ -745,6 +749,18 @@ impl EntmootApp {
             .style(theme::sidebar_style)
             .into()
     }
+}
+
+/// `content` (a chat message's author name or avatar), opening the profile of member `user_id`
+/// when clicked.
+fn opens_profile<'a>(
+    content: impl Into<Element<'a, Message>>,
+    user_id: &str,
+) -> Element<'a, Message> {
+    mouse_area(content)
+        .on_press(Message::ShowProfile(Some(user_id.to_string())))
+        .interaction(mouse::Interaction::Pointer)
+        .into()
 }
 
 /// The start of channel `name`'s history, above its first message: its name, large, and a
