@@ -712,6 +712,15 @@ impl ActorState {
             }
         };
         info!(channel_id = %resp.channel_id, track_id = resp.assigned_voice_track_id, bitrate_kbps, "joined voice channel with live audio");
+        // Others' streams are watched from the start; the user stops watching the ones they
+        // don't want.
+        let self_user_id = &conn.session.self_user().id;
+        let remote_streams: Vec<u32> = resp
+            .active_streams
+            .iter()
+            .filter(|s| s.owner_user_id != *self_user_id)
+            .map(|s| s.video_track_id)
+            .collect();
         let video_viewers = VideoViewerManager::new(
             conn.session.video_transport(),
             self.channels.video_pli_tx.clone(),
@@ -744,6 +753,13 @@ impl ActorState {
             })
             .await;
         self.play_sound(SoundEffect::VoiceJoin);
+        for track_id in remote_streams {
+            info!(
+                track_id,
+                "watching a stream that was live when we joined voice"
+            );
+            self.watch_video_stream(track_id, true).await;
+        }
         true
     }
 
@@ -801,6 +817,8 @@ impl ActorState {
         }
 
         let mut cue: Option<SoundEffect> = None;
+        // A stream someone else started, which we watch until the user stops watching it.
+        let mut auto_watch: Option<u32> = None;
 
         match ev.event {
             Some(voice_room_event::Event::Joined(peer)) => {
@@ -862,6 +880,9 @@ impl ActorState {
                 voice
                     .active_streams
                     .retain(|s| s.video_track_id != info.video_track_id);
+                if is_new_remote {
+                    auto_watch = Some(info.video_track_id);
+                }
                 voice.active_streams.push(info);
                 if is_new_remote && !self.self_deafened {
                     cue = Some(SoundEffect::StreamStart);
@@ -947,6 +968,13 @@ impl ActorState {
 
         if let Some(effect) = cue {
             self.play_sound(effect);
+        }
+        if let Some(track_id) = auto_watch {
+            info!(
+                track_id,
+                "watching a stream that started in our voice channel"
+            );
+            self.watch_video_stream(track_id, true).await;
         }
     }
 }
