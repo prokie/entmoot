@@ -47,7 +47,7 @@ pub(crate) use message::{
 #[cfg(test)]
 pub(crate) use state::FullscreenState;
 pub(crate) use state::{
-    ConfirmRemoval, ConnectedServerState, EntmootApp, LocalVideoState, ServerSettings,
+    ClipRename, ConfirmRemoval, ConnectedServerState, EntmootApp, LocalVideoState, ServerSettings,
 };
 
 pub(crate) const CHAT_TIMELINE_ID: Id = Id::new("chat-timeline");
@@ -55,6 +55,8 @@ pub(crate) const CHAT_TIMELINE_ID: Id = Id::new("chat-timeline");
 pub(crate) const COMPOSER_INPUT_ID: Id = Id::new("chat-composer");
 /// Name field of the channel dialog, focused when the dialog opens.
 pub(crate) const CHANNEL_NAME_INPUT_ID: Id = Id::new("channel-name-input");
+/// Name field of the soundboard clip being renamed in Server Settings, focused when it opens.
+pub(crate) const CLIP_RENAME_INPUT_ID: Id = Id::new("clip-rename-input");
 
 /// Initial logical size of the main Entmoot window.
 pub(crate) const MAIN_WINDOW_SIZE: Size = Size::new(1180.0, 760.0);

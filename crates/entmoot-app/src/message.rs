@@ -326,6 +326,14 @@ pub(crate) enum Message {
     SubmitSoundboardSound,
     /// Deletes a soundboard clip from the server.
     DeleteSoundboardSound(String),
+    /// Starts renaming a soundboard clip in Server Settings → Soundboard.
+    StartRenameSoundboardSound(String),
+    /// Updates the name typed for the soundboard clip being renamed.
+    RenameSoundboardDraftChanged(String),
+    /// Saves the typed name of the soundboard clip being renamed.
+    SubmitRenameSoundboardSound,
+    /// Stops renaming the soundboard clip, keeping its name.
+    CancelRenameSoundboardSound,
     /// Plays a soundboard clip to everyone in the active voice channel.
     PlaySoundboardSound(String),
     /// Plays a soundboard clip of the viewed server to us alone, in a call or not.

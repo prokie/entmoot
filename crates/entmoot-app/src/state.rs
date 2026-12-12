@@ -12,6 +12,7 @@ use entmoot_client_core::{
 };
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::CertFingerprint;
+use entmoot_proto::is_valid_soundboard_name;
 use entmoot_proto::wire::{
     AttachmentInfo, BanInfo, ChannelInfo, ChannelKind, Role, SoundboardSoundInfo, UserInfo,
     VideoStreamInfo, VideoStreamKind, VoiceParticipant,
@@ -103,6 +104,9 @@ pub(crate) struct ServerSettings {
     /// The text filtering the shown page's list (members or clips) by name; cleared when
     /// another page is shown.
     pub(crate) filter: String,
+    /// The soundboard clip being renamed on the Soundboard page, if any; dropped when another
+    /// page is shown.
+    pub(crate) clip_rename: Option<ClipRename>,
 }
 
 impl ServerSettings {
@@ -113,8 +117,16 @@ impl ServerSettings {
             invites: None,
             bans: None,
             filter: String::new(),
+            clip_rename: None,
         }
     }
+}
+
+/// A soundboard clip being renamed in Server Settings: which, and the name typed so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClipRename {
+    pub(crate) sound_id: String,
+    pub(crate) draft: String,
 }
 
 /// A paste into the composer: the channel's draft before it and after it.
@@ -284,8 +296,8 @@ impl ConnectedServerState {
         )
     }
 
-    /// Whether we may delete `sound` (our own upload, or Admin/Owner).
-    pub(crate) fn can_delete_soundboard_sound(&self, sound: &SoundboardSoundInfo) -> bool {
+    /// Whether we may rename or delete `sound` (our own upload, or Admin/Owner).
+    pub(crate) fn can_manage_soundboard_sound(&self, sound: &SoundboardSoundInfo) -> bool {
         self.can_manage_channels()
             || sound.created_by_user_id.as_deref() == Some(self.self_user.id.as_str())
     }
@@ -973,12 +985,66 @@ impl EntmootApp {
         if settings.page != page {
             settings.page = page;
             settings.filter.clear();
+            settings.clip_rename = None;
         }
         self.settings_page = None;
         self.show_join_panel = false;
         if page == ServerSettingsPage::InvitesAndBans {
             self.send_cmd(ClientCommand::ListInvites);
             self.send_cmd(ClientCommand::ListBans);
+        }
+    }
+
+    /// Starts renaming soundboard clip `sound_id` in the viewed server's settings, from its
+    /// current name, if we may. Returns whether it started.
+    pub(crate) fn start_clip_rename(&mut self, sound_id: String) -> bool {
+        let Some(conn) = self.connected.as_mut() else {
+            return false;
+        };
+        let Some(name) = conn
+            .soundboard_sounds
+            .iter()
+            .find(|s| s.id == sound_id && conn.can_manage_soundboard_sound(s))
+            .map(|s| s.name.clone())
+        else {
+            return false;
+        };
+        let Some(settings) = conn.server_settings.as_mut() else {
+            return false;
+        };
+        settings.clip_rename = Some(ClipRename {
+            sound_id,
+            draft: name,
+        });
+        true
+    }
+
+    /// Renames the clip being renamed in the viewed server's settings to the typed name, and
+    /// stops renaming it. A name that is not valid keeps it open; an unchanged one sends nothing.
+    pub(crate) fn submit_clip_rename(&mut self) {
+        let Some(conn) = self.connected.as_mut() else {
+            return;
+        };
+        let Some(settings) = conn.server_settings.as_mut() else {
+            return;
+        };
+        let Some(rename) = settings
+            .clip_rename
+            .take_if(|rename| is_valid_soundboard_name(rename.draft.trim()))
+        else {
+            return;
+        };
+        let name = rename.draft.trim().to_string();
+        let changed = conn
+            .soundboard_sounds
+            .iter()
+            .find(|s| s.id == rename.sound_id)
+            .is_some_and(|s| s.name != name && conn.can_manage_soundboard_sound(s));
+        if changed {
+            self.send_cmd(ClientCommand::RenameSoundboardSound {
+                sound_id: rename.sound_id,
+                name,
+            });
         }
     }
 

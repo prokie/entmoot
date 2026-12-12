@@ -369,6 +369,9 @@ impl ActorState {
             ClientCommand::CreateSoundboardSound { name, path } => {
                 self.create_soundboard_sound(name, path).await;
             }
+            ClientCommand::RenameSoundboardSound { sound_id, name } => {
+                self.rename_soundboard_sound(sound_id, name).await;
+            }
             ClientCommand::DeleteSoundboardSound { sound_id } => {
                 self.delete_soundboard_sound(sound_id).await;
             }

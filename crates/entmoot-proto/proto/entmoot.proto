@@ -544,6 +544,16 @@ message DeleteSoundboardSoundRequest {
 
 message DeleteSoundboardSoundResponse {}
 
+message RenameSoundboardSoundRequest {
+  string sound_id = 1;
+  // New display name (trimmed; 1..=32 printable characters).
+  string name = 2;
+}
+
+message RenameSoundboardSoundResponse {
+  SoundboardSoundInfo sound = 1;
+}
+
 message PlaySoundboardSoundRequest {
   string sound_id = 1;
 }
@@ -785,6 +795,7 @@ message ClientEnvelope {
     CreateSoundboardSoundRequest create_soundboard_sound = 35;
     DeleteSoundboardSoundRequest delete_soundboard_sound = 36;
     PlaySoundboardSoundRequest play_soundboard_sound = 37;
+    RenameSoundboardSoundRequest rename_soundboard_sound = 38;
   }
 }
 
@@ -840,5 +851,6 @@ message ServerEnvelope {
     PlaySoundboardSoundResponse play_soundboard_sound = 44;
     // The server's soundboard changed; clients replace theirs with this list.
     SoundboardList soundboard_updated = 45;
+    RenameSoundboardSoundResponse rename_soundboard_sound = 46;
   }
 }

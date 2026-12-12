@@ -906,6 +906,12 @@ impl EntmootApp {
             }
             ClientUpdate::SoundboardUpdated(sounds) => {
                 if let Some(conn) = self.connected.as_mut() {
+                    // A clip deleted while being renamed takes its name field with it.
+                    if let Some(settings) = conn.server_settings.as_mut() {
+                        settings
+                            .clip_rename
+                            .take_if(|rename| !sounds.iter().any(|s| s.id == rename.sound_id));
+                    }
                     conn.soundboard_sounds = sounds;
                 }
             }

@@ -167,6 +167,28 @@ async fn soundboard_upload_sync_play_permissions_and_gc() {
         "FORBIDDEN"
     );
 
+    // Bob cannot rename it either, and no one can blank its name.
+    assert_eq!(
+        rejection_code(bob.rename_soundboard_sound(&created.id, "Bob's").await),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        rejection_code(alice.rename_soundboard_sound(&created.id, "  ").await),
+        "INVALID_ARGUMENT"
+    );
+
+    // Alice renames her clip; everyone receives the new name, on the same blob.
+    let renamed = alice
+        .rename_soundboard_sound(&created.id, " Foghorn ")
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "Foghorn");
+    assert_eq!(renamed.blob_hash, created.blob_hash);
+    let bob_list = recv_soundboard_updated(&mut bob).await;
+    assert_eq!(bob_list[0].name, "Foghorn");
+    assert_eq!(recv_soundboard_updated(&mut owner).await[0].name, "Foghorn");
+    assert_eq!(recv_soundboard_updated(&mut alice).await[0].name, "Foghorn");
+
     // Owner can delete Alice's clip; everyone receives the empty soundboard list.
     owner.delete_soundboard_sound(&created.id).await.unwrap();
     assert!(recv_soundboard_updated(&mut alice).await.is_empty());

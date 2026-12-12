@@ -29,7 +29,7 @@ use crate::channel_drag::ChannelDrag;
 use crate::mentions;
 use crate::message::{ActiveStage, Message};
 use crate::state::{ConfirmRemoval, EntmootApp, VoiceUserDrag};
-use crate::{CHANNEL_NAME_INPUT_ID, COMPOSER_INPUT_ID, RESTART_AFTER_EXIT};
+use crate::{CHANNEL_NAME_INPUT_ID, CLIP_RENAME_INPUT_ID, COMPOSER_INPUT_ID, RESTART_AFTER_EXIT};
 
 impl EntmootApp {
     /// Applies one [`Message`] and reconciles video-stage layout, fullscreen, and popout state.
@@ -712,10 +712,35 @@ impl EntmootApp {
                     conn.soundboard_sounds
                         .iter()
                         .find(|s| s.id == sound_id)
-                        .is_some_and(|s| conn.can_delete_soundboard_sound(s))
+                        .is_some_and(|s| conn.can_manage_soundboard_sound(s))
                 });
                 if allowed {
                     self.send_cmd(ClientCommand::DeleteSoundboardSound { sound_id });
+                }
+            }
+            Message::StartRenameSoundboardSound(sound_id) => {
+                if self.start_clip_rename(sound_id) {
+                    return operation::focus(CLIP_RENAME_INPUT_ID);
+                }
+            }
+            Message::RenameSoundboardDraftChanged(draft) => {
+                if let Some(rename) = self
+                    .connected
+                    .as_mut()
+                    .and_then(|conn| conn.server_settings.as_mut())
+                    .and_then(|settings| settings.clip_rename.as_mut())
+                {
+                    rename.draft = draft;
+                }
+            }
+            Message::SubmitRenameSoundboardSound => self.submit_clip_rename(),
+            Message::CancelRenameSoundboardSound => {
+                if let Some(settings) = self
+                    .connected
+                    .as_mut()
+                    .and_then(|conn| conn.server_settings.as_mut())
+                {
+                    settings.clip_rename = None;
                 }
             }
             Message::PlaySoundboardSound(sound_id) => {
@@ -931,6 +956,10 @@ impl EntmootApp {
                         || std::mem::take(&mut conn.soundboard_open)
                         || std::mem::take(&mut conn.confirm_leave)
                         || std::mem::take(&mut conn.server_menu_open)
+                        || conn
+                            .server_settings
+                            .as_mut()
+                            .is_some_and(|settings| settings.clip_rename.take().is_some())
                 }))
         {
             return Task::none();

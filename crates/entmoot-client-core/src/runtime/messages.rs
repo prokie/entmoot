@@ -116,6 +116,14 @@ pub enum ClientCommand {
         /// Path to the local audio file to decode and upload.
         path: PathBuf,
     },
+    /// Rename a soundboard clip on the viewed server (uploader or Admin/Owner only). The new
+    /// name arrives with the next [`ClientUpdate::SoundboardUpdated`].
+    RenameSoundboardSound {
+        /// Soundboard clip ID to rename.
+        sound_id: String,
+        /// New display name shown on the soundboard button.
+        name: String,
+    },
     /// Delete a soundboard clip from the viewed server (uploader or Admin/Owner only).
     DeleteSoundboardSound {
         /// Soundboard clip ID to remove.

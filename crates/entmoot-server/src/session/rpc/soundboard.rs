@@ -1,9 +1,11 @@
-//! Soundboard RPCs: adding clips, deleting clips, and playing clips to the caller's voice room.
+//! Soundboard RPCs: adding, renaming and deleting clips, and playing clips to the caller's voice
+//! room.
 
 use entmoot_proto::wire::server_envelope::Payload as Reply;
 use entmoot_proto::wire::{
     CreateSoundboardSoundRequest, CreateSoundboardSoundResponse, DeleteSoundboardSoundRequest,
     DeleteSoundboardSoundResponse, PlaySoundboardSoundRequest, PlaySoundboardSoundResponse,
+    RenameSoundboardSoundRequest, RenameSoundboardSoundResponse,
 };
 use tracing::{info, warn};
 
@@ -34,6 +36,32 @@ impl RpcCtx<'_> {
                 })
             }
             Err(e) => soundboard_error_reply(&self.user.id, "create soundboard sound", e),
+        }
+    }
+
+    pub(super) async fn rename_soundboard_sound(&self, req: RenameSoundboardSoundRequest) -> Reply {
+        let role = match self.current_role().await {
+            Ok(role) => role,
+            Err(reply) => return *reply,
+        };
+        match self
+            .state
+            .soundboard
+            .rename(&req.sound_id, &req.name, &self.user.id, role)
+            .await
+        {
+            Ok(sound) => {
+                info!(
+                    user_id = %self.user.id,
+                    sound_id = %sound.id,
+                    name = %sound.name,
+                    "renamed soundboard sound"
+                );
+                Reply::RenameSoundboardSound(RenameSoundboardSoundResponse {
+                    sound: Some(sound.to_wire()),
+                })
+            }
+            Err(e) => soundboard_error_reply(&self.user.id, "rename soundboard sound", e),
         }
     }
 
@@ -104,10 +132,10 @@ fn soundboard_error_reply(user_id: &str, op: &'static str, err: SoundboardError)
     match err {
         SoundboardError::NotFound => error_payload("NOT_FOUND", "soundboard clip not found"),
         SoundboardError::Forbidden => {
-            warn!(%user_id, op, "refused soundboard delete without permission");
+            warn!(%user_id, op, "refused soundboard change without permission");
             error_payload(
                 "FORBIDDEN",
-                "only the uploader or an Admin/Owner can delete this sound",
+                "only the uploader or an Admin/Owner can change this sound",
             )
         }
         SoundboardError::InvalidArgument(msg) => error_payload("INVALID_ARGUMENT", msg),

@@ -25,7 +25,10 @@ use super::sidebar::server_monogram;
 use super::soundboard::format_duration_ms;
 use super::{CHANNEL_LIST_SPACING, avatar, hairline, with_tooltip};
 use crate::chat::format_timestamp_ms;
-use crate::{ConnectedServerState, EntmootApp, Message, ServerSettings, ServerSettingsPage, theme};
+use crate::{
+    CLIP_RENAME_INPUT_ID, ClipRename, ConnectedServerState, EntmootApp, Message, ServerSettings,
+    ServerSettingsPage, theme,
+};
 
 /// Width of the server's picture on the Overview page.
 const SERVER_AVATAR_SIZE: f32 = 64.0;
@@ -65,8 +68,7 @@ fn page_description(page: ServerSettingsPage, server_name: &str) -> String {
             format!("Everyone who has joined {server_name}, and the role each holds.")
         }
         ServerSettingsPage::Soundboard => format!(
-            "Short clips anyone in a voice channel on {server_name} can play to everyone there. \
-             Preview one to hear it alone."
+            "Short clips anyone in a voice channel on {server_name} can play to everyone there."
         ),
         ServerSettingsPage::InvitesAndBans => {
             format!("Who can still join {server_name} with an invite, and who never can.")
@@ -146,7 +148,7 @@ impl EntmootApp {
             ],
             ServerSettingsPage::Members => vec![view_members_card(conn, &settings.filter)],
             ServerSettingsPage::Soundboard => vec![
-                view_clips_card(conn, &settings.filter),
+                view_clips_card(conn, &settings.filter, settings.clip_rename.as_ref()),
                 view_add_clip_card(conn),
             ],
             ServerSettingsPage::InvitesAndBans => vec![
@@ -391,9 +393,13 @@ fn member_row<'a>(conn: &'a ConnectedServerState, user: &'a UserInfo) -> Element
     member.into()
 }
 
-/// The server's clips whose names contain `filter`, each with a button previewing it, and one
-/// deleting it where we may.
-fn view_clips_card<'a>(conn: &'a ConnectedServerState, filter: &'a str) -> Element<'a, Message> {
+/// The server's clips whose names contain `filter`, each with a button previewing it, and ones
+/// renaming and deleting it where we may; the clip `rename` names shows its name field instead.
+fn view_clips_card<'a>(
+    conn: &'a ConnectedServerState,
+    filter: &'a str,
+    rename: Option<&'a ClipRename>,
+) -> Element<'a, Message> {
     let search = text_input("Search clips", filter)
         .on_input(Message::ServerSettingsFilterChanged)
         .size(BODY_SIZE)
@@ -413,7 +419,10 @@ fn view_clips_card<'a>(conn: &'a ConnectedServerState, filter: &'a str) -> Eleme
         };
         empty_state(Some(Icon::AudioLines), note)
     } else {
-        hairline_list(clips.into_iter().map(|sound| clip_row(conn, sound)))
+        hairline_list(clips.into_iter().map(|sound| {
+            let renaming = rename.filter(|r| r.sound_id == sound.id);
+            clip_row(conn, sound, renaming)
+        }))
     };
     card_with_header(
         header_with(
@@ -429,40 +438,98 @@ fn view_clips_card<'a>(conn: &'a ConnectedServerState, filter: &'a str) -> Eleme
 }
 
 /// Clip `sound` in the clip list: a button previewing it, its name, length and who added it,
-/// and a button deleting it where we may.
+/// and buttons renaming and deleting it where we may. While `rename` holds it, its name is a
+/// field with buttons saving and cancelling the new name.
 fn clip_row<'a>(
     conn: &'a ConnectedServerState,
     sound: &'a SoundboardSoundInfo,
+    rename: Option<&'a ClipRename>,
 ) -> Element<'a, Message> {
     let added_by = match &sound.created_by_user_id {
         Some(id) => member_name(conn, id),
         None => "a former member",
     };
+    let details = text(format!(
+        "{} · Added by {added_by}",
+        format_duration_ms(sound.duration_ms)
+    ))
+    .size(NOTE_SIZE)
+    .color(theme::TEXT_MUTED);
+    let can_manage = conn.can_manage_soundboard_sound(sound);
+    if let Some(rename) = rename.filter(|_| can_manage) {
+        return clip_rename_row(sound, rename, details);
+    }
+
     let mut clip = row![
         preview_button(&sound.id),
         column![
             text(&sound.name).size(BODY_SIZE).color(theme::TEXT_PRIMARY),
-            text(format!(
-                "{} · Added by {added_by}",
-                format_duration_ms(sound.duration_ms)
-            ))
-            .size(NOTE_SIZE)
-            .color(theme::TEXT_MUTED),
+            details,
         ]
         .spacing(2),
         Space::new().width(Length::Fill),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
-    if conn.can_delete_soundboard_sound(sound) {
-        clip = clip.push(
-            button(text("Delete").size(12))
-                .padding([5, 10])
-                .style(theme::soft_danger_button)
-                .on_press(Message::DeleteSoundboardSound(sound.id.clone())),
-        );
+    if can_manage {
+        clip = clip
+            .push(
+                button(text("Rename").size(12))
+                    .padding([5, 10])
+                    .style(theme::toggle_button(false, false))
+                    .on_press(Message::StartRenameSoundboardSound(sound.id.clone())),
+            )
+            .push(
+                button(text("Delete").size(12))
+                    .padding([5, 10])
+                    .style(theme::soft_danger_button)
+                    .on_press(Message::DeleteSoundboardSound(sound.id.clone())),
+            );
     }
     clip.into()
+}
+
+/// Clip `sound` while it is renamed: its name field over `details`, Save (when the typed name
+/// is valid and new) and Cancel. Enter saves a valid name, or just closes on an unchanged one.
+fn clip_rename_row<'a>(
+    sound: &'a SoundboardSoundInfo,
+    rename: &'a ClipRename,
+    details: text::Text<'a>,
+) -> Element<'a, Message> {
+    let typed = rename.draft.trim();
+    let valid = is_valid_soundboard_name(typed);
+    let can_save = valid && typed != sound.name;
+    let mut name = text_input("Clip name", &rename.draft)
+        .id(CLIP_RENAME_INPUT_ID)
+        .on_input(Message::RenameSoundboardDraftChanged)
+        .size(BODY_SIZE)
+        .padding([6, 10])
+        .width(Length::Fill);
+    if valid {
+        name = name.on_submit(Message::SubmitRenameSoundboardSound);
+    }
+    let save = if can_save {
+        button(text("Save").size(12))
+            .padding([5, 14])
+            .style(theme::primary_button(false))
+            .on_press(Message::SubmitRenameSoundboardSound)
+    } else {
+        button(text("Save").size(12))
+            .padding([5, 14])
+            .style(theme::toggle_button(false, false))
+    };
+    row![
+        preview_button(&sound.id),
+        column![name, details].spacing(4).width(Length::Fill),
+        save,
+        button(text("Cancel").size(12))
+            .padding([5, 10])
+            .style(theme::toggle_button(false, false))
+            .on_press(Message::CancelRenameSoundboardSound),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// A button playing clip `sound_id` to us alone.
@@ -482,9 +549,8 @@ fn view_add_clip_card(conn: &ConnectedServerState) -> Element<'_, Message> {
     let header = header_with(
         "Add a Clip",
         format!(
-            "MP3, WAV, OGG or FLAC, up to {} seconds. Everyone on {} can play it.",
+            "MP3, WAV, OGG or FLAC, up to {} seconds.",
             MAX_SOUNDBOARD_DURATION_MS / 1_000,
-            conn.server_name
         ),
         Space::new(),
     );

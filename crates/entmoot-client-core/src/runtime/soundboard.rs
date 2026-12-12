@@ -136,6 +136,36 @@ impl ActorState {
         });
     }
 
+    pub(super) async fn rename_soundboard_sound(&mut self, sound_id: String, name: String) {
+        let trimmed = name.trim();
+        if !is_valid_soundboard_name(trimmed) {
+            self.update_tx
+                .emit(ClientUpdate::Error(format!(
+                    "Sound name must be 1..={MAX_SOUNDBOARD_NAME_CHARS} printable characters."
+                )))
+                .await;
+            return;
+        }
+        let Some(conn) = self.servers.viewed.as_mut() else {
+            return;
+        };
+        match conn
+            .session
+            .rename_soundboard_sound(&sound_id, trimmed)
+            .await
+        {
+            Ok(info) => info!(%sound_id, name = %info.name, "renamed soundboard clip"),
+            Err(e) => {
+                warn!(%sound_id, error = %e, "failed to rename soundboard sound");
+                self.update_tx
+                    .emit(ClientUpdate::Error(format!(
+                        "Rename soundboard clip failed: {e}"
+                    )))
+                    .await;
+            }
+        }
+    }
+
     pub(super) async fn delete_soundboard_sound(&mut self, sound_id: String) {
         let Some(conn) = self.servers.viewed.as_mut() else {
             return;

@@ -1,5 +1,5 @@
-//! Server-wide soundboard administration: validated clip creation, permission-checked deletion,
-//! and pushing the full soundboard list to every connected session after each change.
+//! Server-wide soundboard administration: validated clip creation, permission-checked renaming
+//! and deletion, and pushing the full soundboard list to every connected session after each change.
 
 use std::fs::File;
 use std::io::ErrorKind;
@@ -31,7 +31,7 @@ const MAX_SAMPLE_RATE: u32 = 384_000;
 pub enum SoundboardError {
     /// Sound ID does not exist.
     NotFound,
-    /// Caller may not delete this sound.
+    /// Caller may not rename or delete this sound.
     Forbidden,
     /// Name, hash, or audio clip failed validation.
     InvalidArgument(String),
@@ -130,6 +130,28 @@ impl SoundboardDirectory {
         Ok(row)
     }
 
+    /// Renames `sound_id` to `name` (trimmed) if `requester_id` created it or holds
+    /// [`Role::Admin`] / [`Role::Owner`], and publishes the updated soundboard list.
+    pub async fn rename(
+        &self,
+        sound_id: &str,
+        name: &str,
+        requester_id: &str,
+        requester_role: Role,
+    ) -> Result<SoundboardSoundRow, SoundboardError> {
+        let name = validate_sound_name(name)?;
+        let _change = self.changes.lock().await;
+        self.check_can_manage(sound_id, requester_id, requester_role)
+            .await?;
+        let renamed = self
+            .db
+            .rename_soundboard_sound(sound_id, name)
+            .await?
+            .ok_or(SoundboardError::NotFound)?;
+        self.publish().await;
+        Ok(renamed)
+    }
+
     /// Deletes `sound_id` if `requester_id` created it or holds [`Role::Admin`] / [`Role::Owner`],
     /// and publishes the updated soundboard list.
     pub async fn delete(
@@ -139,18 +161,8 @@ impl SoundboardDirectory {
         requester_role: Role,
     ) -> Result<SoundboardSoundRow, SoundboardError> {
         let _change = self.changes.lock().await;
-        let existing = self
-            .db
-            .find_soundboard_sound(sound_id)
-            .await?
-            .ok_or(SoundboardError::NotFound)?;
-
-        let allowed = matches!(requester_role, Role::Admin | Role::Owner)
-            || existing.created_by.as_deref() == Some(requester_id);
-        if !allowed {
-            return Err(SoundboardError::Forbidden);
-        }
-
+        self.check_can_manage(sound_id, requester_id, requester_role)
+            .await?;
         let deleted = self
             .db
             .delete_soundboard_sound(sound_id)
@@ -158,6 +170,28 @@ impl SoundboardDirectory {
             .ok_or(SoundboardError::NotFound)?;
         self.publish().await;
         Ok(deleted)
+    }
+
+    /// Checks that `sound_id` exists and that `requester_id` created it or holds
+    /// [`Role::Admin`] / [`Role::Owner`], who alone may rename or delete it.
+    async fn check_can_manage(
+        &self,
+        sound_id: &str,
+        requester_id: &str,
+        requester_role: Role,
+    ) -> Result<(), SoundboardError> {
+        let existing = self
+            .db
+            .find_soundboard_sound(sound_id)
+            .await?
+            .ok_or(SoundboardError::NotFound)?;
+        let allowed = matches!(requester_role, Role::Admin | Role::Owner)
+            || existing.created_by.as_deref() == Some(requester_id);
+        if allowed {
+            Ok(())
+        } else {
+            Err(SoundboardError::Forbidden)
+        }
     }
 
     async fn publish(&self) {
@@ -414,6 +448,29 @@ mod tests {
             directory.delete(&sound.id, &bob.id, Role::Member).await,
             Err(SoundboardError::Forbidden)
         ));
+
+        // Bob cannot rename it either, and a blank name is refused.
+        assert!(matches!(
+            directory
+                .rename(&sound.id, "Bob's", &bob.id, Role::Member)
+                .await,
+            Err(SoundboardError::Forbidden)
+        ));
+        assert!(matches!(
+            directory
+                .rename(&sound.id, "   ", &alice.id, Role::Member)
+                .await,
+            Err(SoundboardError::InvalidArgument(_))
+        ));
+
+        // Alice can rename her own sound; the name is trimmed and the new list published.
+        let renamed = directory
+            .rename(&sound.id, "  Foghorn ", &alice.id, Role::Member)
+            .await
+            .unwrap();
+        assert_eq!(renamed.name, "Foghorn");
+        assert_eq!(renamed.blob_hash, sound.blob_hash);
+        assert_eq!(rx.borrow_and_update()[0].name, "Foghorn");
 
         // Alice can delete her own sound.
         directory

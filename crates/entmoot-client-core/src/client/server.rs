@@ -6,9 +6,9 @@ use entmoot_proto::wire::{
     CreateInviteResponse, CreateSoundboardSoundRequest, DeleteChannelRequest,
     DeleteSoundboardSoundRequest, LeaveServerRequest, ListBansRequest, ListChannelsRequest,
     ListInvitesRequest, ListInvitesResponse, ListUsersRequest, PlaySoundboardSoundRequest,
-    RemoveMemberRequest, RevokeInviteRequest, Role, SetAvatarRequest, SetDisplayNameRequest,
-    SetMemberRoleRequest, SetServerAvatarRequest, SoundboardSoundInfo, UnbanRequest,
-    UpdateChannelRequest, UserInfo, client_envelope, server_envelope,
+    RemoveMemberRequest, RenameSoundboardSoundRequest, RevokeInviteRequest, Role, SetAvatarRequest,
+    SetDisplayNameRequest, SetMemberRoleRequest, SetServerAvatarRequest, SoundboardSoundInfo,
+    UnbanRequest, UpdateChannelRequest, UserInfo, client_envelope, server_envelope,
 };
 
 use super::{ClientError, ClientSession};
@@ -357,6 +357,32 @@ impl ClientSession {
             }),
             other => Err(ClientError::UnexpectedResponse(format!(
                 "expected CreateSoundboardSoundResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Renames a soundboard clip (uploader or Admin/Owner only) and returns it as renamed.
+    pub async fn rename_soundboard_sound(
+        &mut self,
+        sound_id: impl Into<String>,
+        name: impl Into<String>,
+    ) -> Result<SoundboardSoundInfo, ClientError> {
+        match self
+            .request(client_envelope::Payload::RenameSoundboardSound(
+                RenameSoundboardSoundRequest {
+                    sound_id: sound_id.into(),
+                    name: name.into(),
+                },
+            ))
+            .await?
+        {
+            server_envelope::Payload::RenameSoundboardSound(resp) => resp.sound.ok_or_else(|| {
+                ClientError::UnexpectedResponse(
+                    "RenameSoundboardSoundResponse missing sound".into(),
+                )
+            }),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected RenameSoundboardSoundResponse, got {other:?}"
             ))),
         }
     }

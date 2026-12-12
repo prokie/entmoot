@@ -99,6 +99,23 @@ impl Database {
         })
     }
 
+    /// Renames a soundboard clip and returns the updated row, or `None` if it does not exist.
+    pub async fn rename_soundboard_sound(
+        &self,
+        sound_id: &str,
+        name: &str,
+    ) -> Result<Option<SoundboardSoundRow>, sqlx::Error> {
+        let res = sqlx::query("UPDATE soundboard_sounds SET name = ?2 WHERE id = ?1")
+            .bind(sound_id)
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Ok(None);
+        }
+        self.find_soundboard_sound(sound_id).await
+    }
+
     /// Deletes a soundboard clip by ID and returns it if it existed.
     pub async fn delete_soundboard_sound(
         &self,

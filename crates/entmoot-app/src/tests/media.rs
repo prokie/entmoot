@@ -487,7 +487,7 @@ fn dragging_voice_users_moves_them_or_joins_for_self() {
 }
 
 #[test]
-fn soundboard_plays_previews_uploads_and_deletes_by_permission() {
+fn soundboard_plays_previews_uploads_renames_and_deletes_by_permission() {
     use std::path::PathBuf;
 
     use entmoot_proto::MAX_SOUNDBOARD_SOUNDS;
@@ -553,7 +553,7 @@ fn soundboard_plays_previews_uploads_and_deletes_by_permission() {
     ));
 
     // The modal's Manage button swaps it for Server Settings → Soundboard, where clips are
-    // added and deleted.
+    // added, renamed and deleted.
     let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Soundboard));
     let conn = app.connected.as_ref().unwrap();
     assert!(!conn.soundboard_open);
@@ -594,7 +594,7 @@ fn soundboard_plays_previews_uploads_and_deletes_by_permission() {
         ClientCommand::CreateSoundboardSound { name, .. } if name == "victory_fanfare"
     )));
     let _ = app.update(core_update(ClientUpdate::SoundboardUploadFinished {
-        result: Ok(own_clip),
+        result: Ok(own_clip.clone()),
     }));
     assert!(!app.connected.as_ref().unwrap().soundboard_uploading);
     assert!(
@@ -604,6 +604,62 @@ fn soundboard_plays_previews_uploads_and_deletes_by_permission() {
             .soundboard_name_input
             .is_empty()
     );
+
+    // Member cannot rename Bob's clip, but can rename her own, starting from its name.
+    fn clip_rename(app: &EntmootApp) -> Option<&crate::ClipRename> {
+        let settings = app.connected.as_ref()?.server_settings.as_ref()?;
+        settings.clip_rename.as_ref()
+    }
+    let _ = app.update(Message::StartRenameSoundboardSound("s2".into()));
+    assert!(clip_rename(&app).is_none());
+    let _ = app.update(Message::StartRenameSoundboardSound("s1".into()));
+    assert_eq!(clip_rename(&app).map(|r| r.draft.as_str()), Some("Airhorn"));
+    let _ = app.view(app.main_window);
+
+    // Saving an unchanged name just closes the field; a blank one keeps it open.
+    let _ = app.update(Message::SubmitRenameSoundboardSound);
+    assert!(clip_rename(&app).is_none());
+    let _ = app.update(Message::StartRenameSoundboardSound("s1".into()));
+    let _ = app.update(Message::RenameSoundboardDraftChanged("   ".into()));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::SubmitRenameSoundboardSound);
+    assert!(clip_rename(&app).is_some());
+    assert!(sent_commands(&mut rx).is_empty());
+
+    // Esc cancels the rename, before closing the settings.
+    let _ = app.update(Message::KeyboardEvent(keyboard::Event::KeyPressed {
+        key: Key::Named(keyboard::key::Named::Escape),
+        modified_key: Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    }));
+    assert!(clip_rename(&app).is_none());
+    assert!(app.connected.as_ref().unwrap().server_settings.is_some());
+
+    // A new name is sent trimmed, and closes the field.
+    let _ = app.update(Message::StartRenameSoundboardSound("s1".into()));
+    let _ = app.update(Message::RenameSoundboardDraftChanged(" Foghorn ".into()));
+    let _ = app.update(Message::SubmitRenameSoundboardSound);
+    assert!(clip_rename(&app).is_none());
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::RenameSoundboardSound { sound_id, name }]
+            if sound_id == "s1" && name == "Foghorn"
+    ));
+
+    // A clip deleted while it is renamed takes its name field with it.
+    let _ = app.update(Message::StartRenameSoundboardSound("s1".into()));
+    let _ = app.update(core_update(ClientUpdate::SoundboardUpdated(vec![
+        other_clip.clone(),
+    ])));
+    assert!(clip_rename(&app).is_none());
+    let _ = app.update(core_update(ClientUpdate::SoundboardUpdated(vec![
+        own_clip.clone(),
+        other_clip.clone(),
+    ])));
 
     // Member cannot delete Bob's clip, but can delete her own.
     let _ = app.update(Message::DeleteSoundboardSound("s2".into()));
