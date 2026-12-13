@@ -7,18 +7,22 @@ use iced::widget::{
     Column, Row, Space, button, container, hover, image, progress_bar, row, scrollable, text,
     tooltip,
 };
-use iced::{Alignment, Element, Length, Padding};
+use iced::{Alignment, Color, Element, Length, Padding};
 
 use super::icons::{self, Icon};
 use super::reorder::reorderable;
 use super::{
     CHANNEL_ACTION_SIZE, CHANNEL_LIST_SPACING, HEADER_BAR_HEIGHT, RAIL_WIDTH, SERVER_HEADER_HEIGHT,
     SIDEBAR_PADDING, SIDEBAR_WIDTH, avatar, divider, dock_button, hangup_button, server_settings,
-    settings, video, with_tooltip,
+    server_status, settings, video, with_tooltip,
 };
+use crate::state::ServerStatus;
 use crate::{
     ActiveStage, ConnectedServerState, EntmootApp, MenuPlace, Message, SettingsPage, theme,
 };
+
+/// Width and height of a server's icon in the rail.
+const RAIL_PILL_SIZE: f32 = 44.0;
 
 /// The initials of server `name`, shown in place of its picture until it has one: `EN` if it has
 /// none.
@@ -158,37 +162,55 @@ impl EntmootApp {
             .align_x(Alignment::Center)
             .padding([14, 8]);
 
+        let shown_offline = self.shown_offline_server().map(|(idx, _)| idx);
         for (idx, srv) in self.saved_servers.iter().enumerate() {
-            let is_active = self.connected.as_ref().is_some_and(|c| {
-                c.host == srv.host
-                    && c.port == srv.port
-                    && !self.show_join_panel
-                    && self.settings_page.is_none()
-            });
+            let is_active = self.settings_page.is_none()
+                && (shown_offline == Some(idx)
+                    || (!self.show_join_panel
+                        && self
+                            .connected
+                            .as_ref()
+                            .is_some_and(|c| c.host == srv.host && c.port == srv.port)));
+            // Servers we hold no session with are dimmed, yet stay clickable: a click
+            // connects at once.
+            let status = self.server_status(&srv.host, srv.port);
+            let opacity = match status {
+                ServerStatus::NotConnected | ServerStatus::Failed(_) => {
+                    server_status::OFFLINE_OPACITY
+                }
+                _ => 1.0,
+            };
             let pill_content: Element<'_, Message> =
                 if let Some(handle) = self.server_avatars.get(&(srv.host.clone(), srv.port)) {
                     image(handle.clone())
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .border_radius(11.0)
+                        .opacity(opacity)
                         .into()
                 } else {
-                    container(text(server_monogram(&srv.name)).size(15))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .center_x(Length::Fill)
-                        .center_y(Length::Fill)
-                        .into()
+                    container(text(server_monogram(&srv.name)).size(15).color(Color {
+                        a: opacity,
+                        ..theme::TEXT_PRIMARY
+                    }))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .into()
                 };
+            let pill = button(pill_content)
+                .width(RAIL_PILL_SIZE)
+                .height(RAIL_PILL_SIZE)
+                .padding(0)
+                .style(theme::server_pill_button(is_active))
+                .on_press(Message::ConnectSavedServer(idx));
 
-            items = items.push(
-                button(pill_content)
-                    .width(44)
-                    .height(44)
-                    .padding(0)
-                    .style(theme::server_pill_button(is_active))
-                    .on_press(Message::ConnectSavedServer(idx)),
-            );
+            items = items.push(with_tooltip(
+                server_status::with_rail_dot(pill, RAIL_PILL_SIZE, status),
+                server_status::rail_tip(&srv.name, status),
+                tooltip::Position::Right,
+            ));
         }
 
         items = items.push(
@@ -199,10 +221,10 @@ impl EntmootApp {
                     .center_x(Length::Fill)
                     .center_y(Length::Fill),
             )
-            .width(44)
-            .height(44)
+            .width(RAIL_PILL_SIZE)
+            .height(RAIL_PILL_SIZE)
             .style(theme::server_pill_button(
-                self.show_join_panel && self.settings_page.is_none(),
+                self.show_join_panel && self.settings_page.is_none() && shown_offline.is_none(),
             ))
             .on_press(Message::ShowJoinView),
         );
@@ -249,6 +271,22 @@ impl EntmootApp {
                 conn,
                 server_settings.page,
             ));
+        } else if let Some((_, srv)) = self.shown_offline_server() {
+            // A server we are not connected to has no channels to list: only its name.
+            sidebar = sidebar
+                .push(
+                    container(
+                        text(&srv.name)
+                            .size(16)
+                            .color(theme::TEXT_MUTED)
+                            .wrapping(Wrapping::None),
+                    )
+                    .width(Length::Fill)
+                    .center_y(HEADER_BAR_HEIGHT)
+                    .padding([0.0, SIDEBAR_PADDING + 10.0])
+                    .clip(true),
+                )
+                .push(divider());
         } else if let Some(conn) = &self.connected {
             // The server menu (see `view_server_menu`) opens just below this button.
             let menu_open = conn.server_menu_open;
@@ -492,14 +530,7 @@ impl EntmootApp {
                 brand_row = brand_row.push(image(handle.clone()).width(32).height(32));
             }
             brand_row = brand_row.push(text("Entmoot").size(20).color(theme::TEXT_PRIMARY));
-            body = body
-                .push(brand_row)
-                .push(
-                    text("Self-hosted high-bitrate voice & streaming")
-                        .size(12)
-                        .color(theme::TEXT_MUTED),
-                )
-                .push(Space::new().height(Length::Fill));
+            body = body.push(brand_row).push(Space::new().height(Length::Fill));
         }
 
         let voice_bar = self.view_bottom_voice_bar();

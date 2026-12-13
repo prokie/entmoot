@@ -12,11 +12,15 @@ use tokio::sync::mpsc;
 use crate::chat::MarkdownJob;
 use crate::message::{MentionKey, Message};
 use crate::profile_store;
-use crate::state::EntmootApp;
+use crate::state::{EntmootApp, ServerStatus};
+
+/// How often the window redraws while a connecting server's status dot pulses.
+const PULSE_TICK: Duration = Duration::from_millis(50);
 
 impl EntmootApp {
     /// Active Iced subscriptions: the core actor channel, window close/focus/drop events,
-    /// keyboard listeners when needed, toast fade ticks, and animated image ticks.
+    /// keyboard listeners when needed, toast fade ticks, and animation ticks (animated images, the
+    /// soundboard's progress, connecting servers' pulsing dots).
     pub(crate) fn subscription(&self) -> Subscription<Message> {
         if self.shutting_down {
             return Subscription::run(client_actor_stream);
@@ -76,12 +80,22 @@ impl EntmootApp {
                     && played_at.elapsed() < Duration::from_millis(u64::from(sound.duration_ms)))
                 .then_some(Duration::from_millis(50))
             });
-            let tick = match (image_tick, soundboard_tick) {
-                (Some(image), Some(soundboard)) => Some(image.min(soundboard)),
-                (Some(image), None) => Some(image),
-                (None, soundboard) => soundboard,
-            };
-            if let Some(tick) = tick {
+            // The dot of a saved server we are connecting to pulses.
+            let pulse_tick = self
+                .saved_servers
+                .iter()
+                .any(|s| {
+                    matches!(
+                        self.server_status(&s.host, s.port),
+                        ServerStatus::Connecting | ServerStatus::Reconnecting
+                    )
+                })
+                .then_some(PULSE_TICK);
+            if let Some(tick) = [image_tick, soundboard_tick, pulse_tick]
+                .into_iter()
+                .flatten()
+                .min()
+            {
                 subs.push(iced::time::every(tick).map(Message::AnimationTick));
             }
         }

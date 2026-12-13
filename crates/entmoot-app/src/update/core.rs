@@ -73,9 +73,17 @@ impl EntmootApp {
                 self.mic_test_running = running;
                 self.mic_test_snapshot = snapshot;
             }
-            ClientUpdate::Connecting { target } => {
-                self.connecting_target = Some(target);
+            ClientUpdate::Connecting { host, port } => {
+                self.connect_failures.remove(&(host.clone(), port));
+                self.connecting.insert((host, port));
                 self.error_banner = None;
+            }
+            ClientUpdate::ConnectFailed { host, port, reason } => {
+                self.handle_connect_failed(host, port, reason);
+            }
+            // Stopped on purpose: not connected, rather than failed.
+            ClientUpdate::ConnectCancelled { host, port } => {
+                self.connecting.remove(&(host, port));
             }
             ClientUpdate::Connected {
                 server_name,
@@ -91,12 +99,13 @@ impl EntmootApp {
                 soundboard_sounds,
                 saved_servers,
             } => {
-                self.connecting_target = None;
-                self.show_join_panel = false;
+                let key = (host.clone(), port);
+                self.connecting.remove(&key);
+                self.connect_failures.remove(&key);
                 self.close_all_settings();
                 self.saved_servers = saved_servers;
                 if server_avatar_hash.is_none() {
-                    self.server_avatars.remove(&(host.clone(), port));
+                    self.server_avatars.remove(&key);
                 }
                 let same_server = |c: &ConnectedServerState| c.host == host && c.port == port;
                 // Back to the server of our call as we left it, or to the viewed server after
@@ -111,7 +120,20 @@ impl EntmootApp {
                             conn
                         }),
                 };
+                // A server coming back by itself leaves another one's status card alone.
+                if kept.is_none() || self.offline_server.as_ref().is_none_or(|k| *k == key) {
+                    self.show_connected_server();
+                }
                 let previous = self.connected.take();
+                // A dropped server the core stops reconnecting to, as we show another one,
+                // unless it keeps our call.
+                if let Some(prev) = previous.as_ref().filter(|p| {
+                    p.reconnect_attempt.is_some()
+                        && (kept.is_some() || p.active_voice_channel.is_none())
+                }) {
+                    self.connect_failures
+                        .insert((prev.host.clone(), prev.port), "Connection lost".into());
+                }
                 if let Some(mut conn) = kept {
                     conn.reconnect_attempt = None;
                     conn.server_name = server_name;
@@ -262,17 +284,14 @@ impl EntmootApp {
                     conn.reconnect_attempt = Some(attempt);
                 }
             }
-            ClientUpdate::Disconnected { reason } => {
-                self.connecting_target = None;
+            ClientUpdate::Disconnected => {
                 self.connected = None;
                 self.capture_thumbnails.clear();
+                // The join panel, or the status card shown in its place.
                 self.show_join_panel = true;
                 // A call on a background server continues.
                 if self.background.is_none() {
                     self.reset_voice_ui_state();
-                }
-                if let Some(msg) = reason {
-                    self.error_banner = Some(msg);
                 }
             }
             ClientUpdate::LeftServer {
@@ -281,6 +300,7 @@ impl EntmootApp {
                 departure,
             } => {
                 self.saved_servers = saved_servers;
+                self.forget_unsaved_servers();
                 match departure {
                     Departure::Left => self.show_toast(format!("You left {server_name}.")),
                     Departure::Removed => {
@@ -298,6 +318,7 @@ impl EntmootApp {
                 saved_servers,
             } => {
                 self.saved_servers = saved_servers;
+                self.forget_unsaved_servers();
                 self.show_toast(format!("Removed {server_name} from your servers."));
             }
             ClientUpdate::ChannelsUpdated(channels) => {
@@ -935,7 +956,6 @@ impl EntmootApp {
                 }
             }
             ClientUpdate::Error(err) => {
-                self.connecting_target = None;
                 if let Some(conn) = self.connected.as_mut() {
                     conn.chat.clear_loading_flags();
                 }
@@ -964,6 +984,42 @@ impl EntmootApp {
         self.video_telemetry = VideoTelemetrySnapshot::default();
         self.rates.clear();
         self.video_stage.reset();
+    }
+
+    /// Notes why connecting to the server at `host:port` failed, for its rail icon and status
+    /// card. The viewed server that gave up reconnecting makes way for its card; a failure no
+    /// card shows gets a banner.
+    fn handle_connect_failed(&mut self, host: String, port: u16, reason: String) {
+        let key = (host, port);
+        self.connecting.remove(&key);
+        let is_key = |c: &ConnectedServerState| c.host == key.0 && c.port == key.1;
+        let lost = [&self.connected, &self.background]
+            .into_iter()
+            .flatten()
+            .any(is_key);
+        if !self.show_join_panel && self.connected.as_ref().is_some_and(is_key) {
+            self.show_join_panel = true;
+            self.offline_server = Some(key.clone());
+        }
+        let name = self
+            .saved_servers
+            .iter()
+            .find(|s| s.host == key.0 && s.port == key.1)
+            .map(|s| s.name.clone());
+        if !(self.show_join_panel && self.offline_server.as_ref() == Some(&key)) {
+            let name = name
+                .clone()
+                .unwrap_or_else(|| format!("{}:{}", key.0, key.1));
+            self.error_banner = Some(if lost {
+                format!("Lost the connection to {name}: {reason}")
+            } else {
+                format!("Couldn't connect to {name}: {reason}")
+            });
+        }
+        // An invite to a server not saved yet leaves nothing to show it on.
+        if name.is_some() {
+            self.connect_failures.insert(key, reason);
+        }
     }
 }
 

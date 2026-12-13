@@ -669,6 +669,23 @@ impl ConnectedServerState {
     }
 }
 
+/// How things stand with a saved server, as its rail icon, its row in the saved servers and its
+/// status card show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServerStatus<'a> {
+    /// We hold a live session with it.
+    Connected,
+    /// We asked to connect to it, and it has not answered yet.
+    Connecting,
+    /// Its connection dropped, and the core is reconnecting to it.
+    Reconnecting,
+    /// Our last try to connect to it failed, or its session dropped, for this reason.
+    Failed(&'a str),
+    /// We hold no session with it: we never tried, cancelled, or disconnected on purpose. This
+    /// says nothing of whether the server is up: we do not poll servers to find out.
+    NotConnected,
+}
+
 /// Which video track is currently fullscreen, and which window is hosting it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FullscreenState {
@@ -700,12 +717,23 @@ pub(crate) struct EntmootApp {
     pub(crate) saved_servers: Vec<SavedServer>,
     /// The saved server whose removal the open dialog asks to confirm.
     pub(crate) confirm_remove_saved: Option<SavedServer>,
-    pub(crate) connecting_target: Option<String>,
+    /// The `(host, port)` of each server we asked to connect to that has not answered yet.
+    pub(crate) connecting: HashSet<(String, u16)>,
+    /// Why the last try to connect to a saved server failed, or `Connection lost` if its
+    /// session dropped and we stopped reconnecting, keyed by `(host, port)`. Cleared by the next
+    /// try. A server we disconnected from on purpose has none.
+    pub(crate) connect_failures: HashMap<(String, u16), String>,
     pub(crate) connected: Option<ConnectedServerState>,
     /// The server of a voice call that continues while `connected` is another server, as it
     /// was when we left it.
     pub(crate) background: Option<ConnectedServerState>,
+    /// Whether the main pane shows something else than `connected`: the join panel, or the
+    /// status card of `offline_server`.
     pub(crate) show_join_panel: bool,
+    /// The saved server we are not connected to, picked in the rail, whose status card (with
+    /// Retry and Remove) the join panel's place shows, as `(host, port)`. Only meaningful while
+    /// `show_join_panel` is set.
+    pub(crate) offline_server: Option<(String, u16)>,
     /// The settings page shown in place of the main stage, if any.
     pub(crate) settings_page: Option<SettingsPage>,
     pub(crate) self_muted: bool,
@@ -801,10 +829,12 @@ impl EntmootApp {
                 public_key_short: String::from("loading…"),
                 saved_servers: Vec::new(),
                 confirm_remove_saved: None,
-                connecting_target: None,
+                connecting: HashSet::new(),
+                connect_failures: HashMap::new(),
                 connected: None,
                 background: None,
                 show_join_panel: true,
+                offline_server: None,
                 settings_page: None,
                 self_muted: false,
                 self_deafened: false,
@@ -939,10 +969,76 @@ impl EntmootApp {
 
     /// Whether `srv` is the viewed server or the background voice call's.
     pub(crate) fn is_connected_to(&self, srv: &SavedServer) -> bool {
+        self.held_server(&srv.host, srv.port).is_some()
+    }
+
+    /// The viewed server or the background voice call's, if it is the one at `host:port`.
+    fn held_server(&self, host: &str, port: u16) -> Option<&ConnectedServerState> {
         [&self.connected, &self.background]
             .into_iter()
             .flatten()
-            .any(|c| c.host == srv.host && c.port == srv.port)
+            .find(|c| c.host == host && c.port == port)
+    }
+
+    /// How things stand with the server at `host:port`. Only a live session counts as
+    /// connected: servers we hold none with are not polled.
+    pub(crate) fn server_status(&self, host: &str, port: u16) -> ServerStatus<'_> {
+        if let Some(conn) = self.held_server(host, port) {
+            return if conn.reconnect_attempt.is_some() {
+                ServerStatus::Reconnecting
+            } else {
+                ServerStatus::Connected
+            };
+        }
+        let key = (host.to_string(), port);
+        if self.connecting.contains(&key) {
+            ServerStatus::Connecting
+        } else if let Some(reason) = self.connect_failures.get(&key) {
+            ServerStatus::Failed(reason)
+        } else {
+            ServerStatus::NotConnected
+        }
+    }
+
+    /// The saved server whose status card the main pane shows, with its index.
+    pub(crate) fn shown_offline_server(&self) -> Option<(usize, &SavedServer)> {
+        let (host, port) = self
+            .offline_server
+            .as_ref()
+            .filter(|_| self.show_join_panel)?;
+        self.saved_servers
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.host == *host && s.port == *port)
+    }
+
+    /// Whether the saved server `srv` may be removed: not while we are connected or
+    /// connecting to it.
+    pub(crate) fn can_remove_saved(&self, srv: &SavedServer) -> bool {
+        matches!(
+            self.server_status(&srv.host, srv.port),
+            ServerStatus::NotConnected | ServerStatus::Failed(_)
+        )
+    }
+
+    /// Shows the connected server in the main pane, in place of the join panel or a status
+    /// card.
+    pub(crate) fn show_connected_server(&mut self) {
+        self.show_join_panel = false;
+        self.offline_server = None;
+    }
+
+    /// Forgets what we know of servers no longer saved, and leaves the status card of one.
+    pub(crate) fn forget_unsaved_servers(&mut self) {
+        let saved = |(host, port): &(String, u16)| {
+            self.saved_servers
+                .iter()
+                .any(|s| s.host == *host && s.port == *port)
+        };
+        self.connect_failures.retain(|key, _| saved(key));
+        if self.offline_server.as_ref().is_some_and(|key| !saved(key)) {
+            self.offline_server = None;
+        }
     }
 
     /// The server voice and video updates are about: the background server while there is
@@ -1004,7 +1100,7 @@ impl EntmootApp {
             settings.clip_rename = None;
         }
         self.settings_page = None;
-        self.show_join_panel = false;
+        self.show_connected_server();
         if page == ServerSettingsPage::InvitesAndBans {
             self.send_cmd(ClientCommand::ListInvites);
             self.send_cmd(ClientCommand::ListBans);

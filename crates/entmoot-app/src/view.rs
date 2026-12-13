@@ -12,6 +12,7 @@ mod profile;
 mod reorder;
 mod server_menu;
 mod server_settings;
+mod server_status;
 mod settings;
 mod share_dialog;
 mod sidebar;
@@ -23,7 +24,7 @@ mod widgets;
 
 use std::time::Instant;
 
-use iced::widget::{Column, Space, button, column, container, row, scrollable, text};
+use iced::widget::{Column, Space, button, center, column, container, row, scrollable, text};
 use iced::{Alignment, Color, Element, Length, Padding, window};
 
 use self::widgets::{
@@ -267,24 +268,28 @@ impl EntmootApp {
 
         // The banners' container is there even without them, so the page's text fields keep
         // their focus as banners come and go.
+        let banners = container(banners).padding(Padding {
+            bottom: if has_banners { 16.0 } else { 0.0 },
+            ..Padding::ZERO
+        });
         let page = if let Some(page) = self.settings_page {
             self.view_settings(page)
         } else if let Some(conn) = &self.connected
             && let Some(settings) = &conn.server_settings
         {
             self.view_server_settings(conn, settings)
+        } else if let Some((idx, srv)) = self.shown_offline_server() {
+            // A server we are not connected to: its status card, in the middle of the stage.
+            let card = center(self.view_offline_server(idx, srv));
+            return container(column![banners, card].padding(24))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::stage_style)
+                .into();
         } else {
             self.view_join_panel()
         };
-        let content = column![
-            container(banners).padding(Padding {
-                bottom: if has_banners { 16.0 } else { 0.0 },
-                ..Padding::ZERO
-            }),
-            page,
-        ]
-        .padding(24)
-        .width(Length::Fill);
+        let content = column![banners, page].padding(24).width(Length::Fill);
 
         container(scrollable(content))
             .width(Length::Fill)

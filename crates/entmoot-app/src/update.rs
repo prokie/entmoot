@@ -82,6 +82,7 @@ impl EntmootApp {
             Message::WindowClosed(id) => return self.handle_window_closed(id),
             Message::ShowJoinView => {
                 self.show_join_panel = true;
+                self.offline_server = None;
                 self.close_all_settings();
             }
             Message::ToggleSettings(page) => {
@@ -162,18 +163,49 @@ impl EntmootApp {
                 let Some(srv) = self.saved_servers.get(idx) else {
                     return Task::none();
                 };
-                if self
+                let uri = srv.to_reconnect_uri();
+                if let Some(conn) = self
                     .connected
                     .as_ref()
-                    .is_some_and(|c| c.host == srv.host && c.port == srv.port)
+                    .filter(|c| c.host == srv.host && c.port == srv.port)
                 {
-                    self.show_join_panel = false;
+                    // Connecting to a server the core is reconnecting to tries again at once,
+                    // without waiting out its backoff.
+                    let reconnecting = conn.reconnect_attempt.is_some();
+                    self.show_connected_server();
                     self.mark_visible_channel_read();
+                    if reconnecting {
+                        self.send_cmd(ClientCommand::Connect {
+                            uri,
+                            display_name: self.display_name_input.clone(),
+                        });
+                    }
+                    return Task::none();
+                }
+                if self.is_connected_to(srv) {
+                    // The voice call's server, shown once the core switches back to it.
+                    self.offline_server = None;
                 } else {
-                    self.send_cmd(ClientCommand::Connect {
-                        uri: srv.to_reconnect_uri(),
-                        display_name: self.display_name_input.clone(),
-                    });
+                    // A server we are not connected to: its status card while we connect, and
+                    // if that fails.
+                    let key = (srv.host.clone(), srv.port);
+                    self.show_join_panel = true;
+                    self.offline_server = Some(key.clone());
+                    self.connect_failures.remove(&key);
+                    if !self.connecting.insert(key) {
+                        // Already connecting: the click only shows its card.
+                        return Task::none();
+                    }
+                }
+                self.send_cmd(ClientCommand::Connect {
+                    uri,
+                    display_name: self.display_name_input.clone(),
+                });
+            }
+            Message::CancelConnect { host, port } => {
+                // The core answers with `ConnectCancelled`, leaving the server not connected.
+                if self.connecting.contains(&(host.clone(), port)) {
+                    self.send_cmd(ClientCommand::CancelConnect { host, port });
                 }
             }
             Message::DisconnectPressed => {
@@ -343,7 +375,7 @@ impl EntmootApp {
                 self.confirm_remove_saved = self
                     .saved_servers
                     .get(idx)
-                    .filter(|srv| !self.is_connected_to(srv))
+                    .filter(|srv| self.can_remove_saved(srv))
                     .cloned();
             }
             Message::CancelRemoveSavedServer => {
@@ -351,7 +383,7 @@ impl EntmootApp {
             }
             Message::ConfirmRemoveSavedServer => {
                 if let Some(srv) = self.confirm_remove_saved.take()
-                    && !self.is_connected_to(&srv)
+                    && self.can_remove_saved(&srv)
                 {
                     self.send_cmd(ClientCommand::RemoveSavedServer {
                         host: srv.host,
@@ -376,7 +408,7 @@ impl EntmootApp {
                     && conn.active_voice_channel.is_some()
                 {
                     conn.active_stage = ActiveStage::VoiceStage;
-                    self.show_join_panel = false;
+                    self.show_connected_server();
                     self.close_all_settings();
                 }
             }

@@ -49,13 +49,23 @@ pub struct ListedInvite {
 /// Commands issued by the UI layer into the headless client actor.
 #[derive(Debug, Clone)]
 pub enum ClientCommand {
-    /// Connect to a server via an `entmoot://` invite or saved-server URI. For a server being
-    /// reconnected to (see [`ClientUpdate::ConnectionLost`]), tries again at once instead.
+    /// Connect to a server via an `entmoot://` invite or saved-server URI, in the background (see
+    /// [`ClientUpdate::Connecting`]). One connect runs at a time: a new one stops the last
+    /// ([`ClientUpdate::ConnectCancelled`]). For a server being reconnected to (see
+    /// [`ClientUpdate::ConnectionLost`]), tries again at once instead.
     Connect {
         /// Parsed target URI (with optional TOFU fingerprint and invite code).
         uri: InviteUri,
         /// Display name to advertise during authentication.
         display_name: String,
+    },
+    /// Stop connecting to the server at `host:port`. Answered with
+    /// [`ClientUpdate::ConnectCancelled`], unless connecting already ended.
+    CancelConnect {
+        /// The server's host.
+        host: String,
+        /// The server's UDP port.
+        port: u16,
     },
     /// Disconnect cleanly from the active server (and leave voice if active).
     Disconnect,
@@ -425,10 +435,31 @@ pub enum ClientUpdate {
         /// Latest post-DSP RMS, dBFS, and gate state.
         snapshot: MicTestSnapshot,
     },
-    /// QUIC connection + Ed25519 handshake is in progress.
+    /// QUIC connection + Ed25519 handshake with the server at `host:port` is in progress. Ends
+    /// with [`Self::Connected`], [`Self::ConnectFailed`] or [`Self::ConnectCancelled`].
     Connecting {
-        /// Target `host:port`.
-        target: String,
+        /// The server's host.
+        host: String,
+        /// The server's UDP port.
+        port: u16,
+    },
+    /// Connecting to the server at `host:port` failed: a [`ClientCommand::Connect`] failed, or
+    /// we gave up reconnecting to it after its connection dropped (see [`Self::ConnectionLost`]).
+    ConnectFailed {
+        /// The server's host.
+        host: String,
+        /// The server's UDP port.
+        port: u16,
+        /// Why, in a few words, such as `Timed out` or `Certificate rejected`.
+        reason: String,
+    },
+    /// We stopped connecting to the server at `host:port`: as asked with
+    /// [`ClientCommand::CancelConnect`], or to connect to another server.
+    ConnectCancelled {
+        /// The server's host.
+        host: String,
+        /// The server's UDP port.
+        port: u16,
     },
     /// Authenticated to a server with initial channels and member roster.
     Connected {
@@ -460,8 +491,9 @@ pub enum ClientUpdate {
     /// The connection to the server at `host:port` dropped unexpectedly. The client reconnects
     /// in the background ([`Self::Reconnecting`] before each attempt) and then sends
     /// [`Self::Connected`] for the viewed server, and rejoins the voice call it was in, if any,
-    /// with [`Self::VoiceJoined`]. If it gives up, it sends [`Self::Disconnected`] for the viewed
-    /// server, or [`Self::VoiceLeft`] for the background call's server.
+    /// with [`Self::VoiceJoined`]. If it gives up, it sends [`Self::ConnectFailed`], then
+    /// [`Self::Disconnected`] for the viewed server, or [`Self::VoiceLeft`] for the background
+    /// call's server.
     ConnectionLost {
         /// The server's host.
         host: String,
@@ -477,11 +509,8 @@ pub enum ClientUpdate {
         /// `1` for the first attempt after the connection dropped.
         attempt: u32,
     },
-    /// Disconnected from the server.
-    Disconnected {
-        /// Optional human-readable disconnect reason.
-        reason: Option<String>,
-    },
+    /// Disconnected from the viewed server.
+    Disconnected,
     /// We left a server, here or on another device, or were removed from it, and are
     /// disconnected from it: after [`Self::Disconnected`] for the viewed server, or
     /// [`Self::VoiceLeft`] for one kept for a voice call.

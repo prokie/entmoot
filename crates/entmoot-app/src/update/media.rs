@@ -12,7 +12,7 @@ use crate::state::{EntmootApp, FullscreenState, LocalVideoState};
 impl EntmootApp {
     pub(super) fn handle_join_voice_channel(&mut self, channel_id: String) {
         self.error_banner = None;
-        self.show_join_panel = false;
+        self.show_connected_server();
         self.close_all_settings();
         let already_in_channel = self
             .connected

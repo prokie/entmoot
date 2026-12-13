@@ -18,7 +18,7 @@ use crate::{CHAT_TIMELINE_ID, COMPOSER_INPUT_ID};
 
 impl EntmootApp {
     pub(super) fn select_text_channel(&mut self, id: String) -> Task<Message> {
-        self.show_join_panel = false;
+        self.show_connected_server();
         self.close_all_settings();
         let mut should_load = false;
         let mut mark_read = None;

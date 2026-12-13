@@ -5,7 +5,8 @@ use iced::widget::{Space, button, column, container, image, row, text, text_inpu
 use iced::{Alignment, Element, Font, Length};
 
 use super::icons::{self, Icon};
-use super::{SIDEBAR_PADDING, SIDEBAR_WIDTH, menu_divider, menu_item, with_tooltip};
+use super::{SIDEBAR_PADDING, SIDEBAR_WIDTH, menu_divider, menu_item, server_status, with_tooltip};
+use crate::state::ServerStatus;
 use crate::{ConnectedServerState, EntmootApp, Message, ServerSettingsPage, SettingsPage, theme};
 
 impl EntmootApp {
@@ -187,8 +188,8 @@ impl EntmootApp {
     }
 
     pub(super) fn view_join_panel(&self) -> Element<'_, Message> {
-        let connect_label = match &self.connecting_target {
-            Some(target) => format!("Connecting to {target}…"),
+        let connect_label = match self.connecting.iter().next() {
+            Some((host, port)) => format!("Connecting to {host}:{port}…"),
             None => "Connect".to_string(),
         };
 
@@ -196,7 +197,7 @@ impl EntmootApp {
         let mut connect_btn = button(text(connect_label).size(14))
             .padding([10, 18])
             .style(theme::toggle_button(false, has_uri));
-        if has_uri && self.connecting_target.is_none() {
+        if has_uri && self.connecting.is_empty() {
             connect_btn = connect_btn.on_press(Message::ConnectSubmitted);
         }
 
@@ -210,6 +211,30 @@ impl EntmootApp {
 
         let name = self.display_name_input.trim();
         let name_label = if name.is_empty() { "Ent" } else { name };
+        let mut joining_row = row![
+            self.own_avatar_view(name_label, 24.0),
+            text("Joining as").size(12).color(theme::TEXT_MUTED),
+            text(name_label).size(12).color(theme::TEXT_PRIMARY),
+            button(text("Edit").size(12))
+                .padding(0)
+                .style(theme::copyable_text_button)
+                .on_press(Message::ShowSettingsPage(SettingsPage::Profile)),
+            Space::new().width(Length::Fill),
+            connect_btn,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if let Some((host, port)) = self.connecting.iter().next() {
+            joining_row = joining_row.push(
+                button(text("Cancel").size(14))
+                    .padding([10, 18])
+                    .style(theme::toggle_button(false, false))
+                    .on_press(Message::CancelConnect {
+                        host: host.clone(),
+                        port: *port,
+                    }),
+            );
+        }
         let mut card = column![
             join_header,
             Space::new().height(8),
@@ -226,19 +251,7 @@ impl EntmootApp {
             .font(Font::MONOSPACE)
             .padding([6, 10]),
             Space::new().height(4),
-            row![
-                self.own_avatar_view(name_label, 24.0),
-                text("Joining as").size(12).color(theme::TEXT_MUTED),
-                text(name_label).size(12).color(theme::TEXT_PRIMARY),
-                button(text("Edit").size(12))
-                    .padding(0)
-                    .style(theme::copyable_text_button)
-                    .on_press(Message::ShowSettingsPage(SettingsPage::Profile)),
-                Space::new().width(Length::Fill),
-                connect_btn,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+            joining_row,
         ]
         .spacing(8);
 
@@ -247,9 +260,25 @@ impl EntmootApp {
                 .push(Space::new().height(12))
                 .push(text("SAVED SERVERS").size(11).color(theme::TEXT_MUTED));
             for (idx, srv) in self.saved_servers.iter().enumerate() {
+                let status = self.server_status(&srv.host, srv.port);
+                let mut name = row![
+                    server_status::list_dot(status),
+                    text(&srv.name).size(14).color(theme::TEXT_PRIMARY),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+                match status {
+                    ServerStatus::Connecting => {
+                        name = name.push(text("Connecting…").size(12).color(theme::TEXT_MUTED));
+                    }
+                    ServerStatus::Reconnecting => {
+                        name = name.push(text("Reconnecting…").size(12).color(theme::TEXT_MUTED));
+                    }
+                    _ => {}
+                }
                 let connect = button(
                     row![
-                        text(&srv.name).size(14).color(theme::TEXT_PRIMARY),
+                        name,
                         Space::new().width(Length::Fill),
                         text(format!("{}:{}", srv.host, srv.port))
                             .size(12)
@@ -263,7 +292,7 @@ impl EntmootApp {
                 .style(theme::channel_button(false))
                 .on_press(Message::ConnectSavedServer(idx));
                 let mut server_row = row![connect].spacing(4).align_y(Alignment::Center);
-                if !self.is_connected_to(srv) {
+                if self.can_remove_saved(srv) {
                     server_row = server_row.push(
                         button(text("✕").size(13))
                             .padding([4, 8])

@@ -17,6 +17,8 @@ pub const ACCENT: Color = Color::from_rgb(0.35, 0.56, 0.96);
 pub const SPEAKING_GREEN: Color = Color::from_rgb(0.22, 0.84, 0.49);
 pub const DANGER_RED: Color = Color::from_rgb(0.88, 0.30, 0.32);
 pub const WARN_AMBER: Color = Color::from_rgb(0.95, 0.72, 0.25);
+/// A faded red for a server we could not connect to: a hint, not an alarm.
+pub const MUTED_RED: Color = Color::from_rgb(0.74, 0.38, 0.40);
 
 pub const TEXT_PRIMARY: Color = Color::from_rgb(0.93, 0.95, 0.98);
 pub const TEXT_MUTED: Color = Color::from_rgb(0.60, 0.64, 0.72);
@@ -1248,15 +1250,37 @@ pub fn avatar_ring_style(speaking: bool) -> impl Fn(&Theme) -> container::Style 
 /// The dot in the corner of a member's avatar: green while they are online, ringed in `ring`,
 /// the colour behind the avatar, so it looks cut out of it.
 pub fn presence_dot_style(online: bool, ring: Color) -> impl Fn(&Theme) -> container::Style {
-    move |_theme: &Theme| container::Style {
-        background: Some(Background::Color(if online {
+    ringed_dot_style(
+        if online {
             SPEAKING_GREEN
         } else {
             BORDER_SUBTLE
-        })),
+        },
+        ring,
+    )
+}
+
+/// A dot of `fill` ringed in `ring`, the colour behind it, so it looks cut out of what it sits
+/// on, such as the status dot on a server's rail icon.
+pub fn ringed_dot_style(fill: Color, ring: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        background: Some(Background::Color(fill)),
         border: Border {
             color: ring,
             width: 2.0,
+            radius: 999.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// An empty dot outlined in `color`, such as in the saved servers for one we are not connected
+/// to.
+pub fn hollow_dot_style(color: Color) -> impl Fn(&Theme) -> container::Style {
+    move |_theme: &Theme| container::Style {
+        border: Border {
+            color,
+            width: 1.5,
             radius: 999.0.into(),
         },
         ..container::Style::default()

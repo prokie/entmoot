@@ -149,6 +149,11 @@ pub(crate) enum Message {
     InviteUriChanged(String),
     ConnectSubmitted,
     ConnectSavedServer(usize),
+    /// Stops connecting to the server at `host:port`.
+    CancelConnect {
+        host: String,
+        port: u16,
+    },
     DisconnectPressed,
     /// Tries to reconnect to the viewed server now, rather than after the current delay.
     RetryReconnect,
@@ -280,7 +285,8 @@ pub(crate) enum Message {
     /// Opens an image attachment in the viewer.
     OpenImageViewer(Box<AttachmentInfo>),
     CloseImageViewer,
-    /// Time to draw the next frames of the animated images on screen.
+    /// Time to draw the next frame of what moves on screen: animated images, the soundboard's
+    /// progress, and the pulsing status dots of servers we are connecting to.
     AnimationTick(Instant),
     /// Time to fade the status toast, or to hide it once it has faded.
     ToastTick(Instant),

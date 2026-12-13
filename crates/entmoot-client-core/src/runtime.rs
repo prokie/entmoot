@@ -43,7 +43,9 @@ use crate::update::{self, Updater};
 use crate::video::WebcamShareConfig;
 
 use self::avatar::AvatarEvent;
-use self::connection::{ActiveConnection, ReconnectDone, Servers, Slot, next_server_event};
+use self::connection::{
+    ActiveConnection, ConnectDone, ReconnectDone, Servers, Slot, next_server_event,
+};
 use self::soundboard::{PlayingClips, SoundboardEvent};
 use self::video::{LocalStream, PendingPublish};
 
@@ -59,6 +61,8 @@ struct InternalSenders {
     publish_ready_tx: mpsc::Sender<PendingPublish>,
     /// Completed or abandoned background server reconnect tasks.
     reconnect_tx: mpsc::Sender<ReconnectDone>,
+    /// Completed connects to a server, as asked with [`ClientCommand::Connect`].
+    connect_tx: mpsc::Sender<ConnectDone>,
     /// Completed local avatar decoding and background avatar blob upload tasks.
     avatar_tx: mpsc::Sender<AvatarEvent>,
     /// Completed soundboard clip downloads/decodes and upload preparations.
@@ -71,6 +75,7 @@ struct InternalReceivers {
     video_pli_rx: mpsc::UnboundedReceiver<u32>,
     publish_ready_rx: mpsc::Receiver<PendingPublish>,
     reconnect_rx: mpsc::Receiver<ReconnectDone>,
+    connect_rx: mpsc::Receiver<ConnectDone>,
     avatar_rx: mpsc::Receiver<AvatarEvent>,
     soundboard_rx: mpsc::Receiver<SoundboardEvent>,
 }
@@ -80,6 +85,7 @@ fn internal_channels() -> (InternalSenders, InternalReceivers) {
     let (video_pli_tx, video_pli_rx) = mpsc::unbounded_channel::<u32>();
     let (publish_ready_tx, publish_ready_rx) = mpsc::channel::<PendingPublish>(4);
     let (reconnect_tx, reconnect_rx) = mpsc::channel::<ReconnectDone>(2);
+    let (connect_tx, connect_rx) = mpsc::channel::<ConnectDone>(2);
     let (avatar_tx, avatar_rx) = mpsc::channel::<AvatarEvent>(4);
     let (soundboard_tx, soundboard_rx) = mpsc::channel::<SoundboardEvent>(16);
     (
@@ -88,6 +94,7 @@ fn internal_channels() -> (InternalSenders, InternalReceivers) {
             video_pli_tx,
             publish_ready_tx,
             reconnect_tx,
+            connect_tx,
             avatar_tx,
             soundboard_tx,
         },
@@ -96,6 +103,7 @@ fn internal_channels() -> (InternalSenders, InternalReceivers) {
             video_pli_rx,
             publish_ready_rx,
             reconnect_rx,
+            connect_rx,
             avatar_rx,
             soundboard_rx,
         },
@@ -170,6 +178,7 @@ pub async fn run_client_actor(
         ptt_listener: None,
         channels,
         next_reconnect_id: 0,
+        next_connect_id: 0,
         avatar: None,
         avatar_request: 0,
         pending_screen_share: false,
@@ -229,6 +238,11 @@ pub async fn run_client_actor(
             maybe_done = rx.reconnect_rx.recv() => {
                 if let Some(done) = maybe_done {
                     actor.finish_reconnect(done).await;
+                }
+            }
+            maybe_done = rx.connect_rx.recv() => {
+                if let Some(done) = maybe_done {
+                    actor.finish_connect(done).await;
                 }
             }
             maybe_event = rx.avatar_rx.recv() => {
@@ -311,6 +325,8 @@ struct ActorState {
     ptt_listener: Option<GlobalPttListener>,
     channels: InternalSenders,
     next_reconnect_id: u64,
+    /// Tells a connect's result from that of one it replaced.
+    next_connect_id: u64,
     /// Our avatar, set on every server we connect to.
     avatar: Option<LocalAvatar>,
     /// Counts [`ClientCommand::SetAvatar`]s, so an avatar made for an earlier one is dropped.
@@ -337,6 +353,9 @@ impl ActorState {
             // Connection lifecycle
             ClientCommand::Connect { uri, display_name } => {
                 self.connect(uri, display_name).await;
+            }
+            ClientCommand::CancelConnect { host, port } => {
+                self.cancel_connect(&host, port).await;
             }
             ClientCommand::Disconnect => self.disconnect().await,
             ClientCommand::LeaveServer => self.leave_server().await,

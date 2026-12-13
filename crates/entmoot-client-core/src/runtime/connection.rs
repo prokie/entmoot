@@ -36,6 +36,11 @@ const RECONNECT_DELAYS: [Duration; 6] = [
 /// How long one reconnect attempt may take before it counts as failed.
 const RECONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// How long connecting as asked may take before it counts as failed. A stopped server never
+/// answers (QUIC ignores ICMP port-unreachable), so without this a click on one would wait out
+/// the whole idle timeout.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(super) struct ActiveConnection {
     pub(super) session: ClientSession,
     pub(super) host: String,
@@ -109,6 +114,8 @@ pub(super) struct Servers {
     pub(super) viewed_reconnect: Option<Reconnect>,
     /// The background call's server, while reconnecting to it (`background` is then `None`).
     pub(super) background_reconnect: Option<Reconnect>,
+    /// The server we are connecting to as asked, once connected shown in place of `viewed`.
+    pub(super) pending_connect: Option<PendingConnect>,
 }
 
 /// One of the [`Servers`].
@@ -175,13 +182,17 @@ impl Servers {
         }
     }
 
-    /// Whether we are connected, or reconnecting, to the server at `host:port`.
+    /// Whether we are connected, connecting or reconnecting to the server at `host:port`.
     pub(super) fn holds(&self, host: &str, port: u16) -> bool {
         [&self.viewed, &self.background]
             .into_iter()
             .flatten()
             .any(|c| c.host == host && c.port == port)
             || self.reconnect_slot(|r| r.is(host, port)).is_some()
+            || self
+                .pending_connect
+                .as_ref()
+                .is_some_and(|p| p.is(host, port))
     }
 }
 
@@ -214,6 +225,51 @@ impl Drop for Reconnect {
 pub(super) struct ReconnectDone {
     id: u64,
     result: Result<ClientSession, ClientError>,
+}
+
+/// A server being connected to as asked, by a background task. Dropping it stops the task.
+pub(super) struct PendingConnect {
+    /// Tells this connect's result from that of one it replaced.
+    id: u64,
+    uri: InviteUri,
+    /// The display name we authenticate with, trimmed.
+    display_name: String,
+    task: JoinHandle<()>,
+}
+
+impl PendingConnect {
+    fn is(&self, host: &str, port: u16) -> bool {
+        self.uri.host == host && self.uri.port == port
+    }
+}
+
+impl Drop for PendingConnect {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The end of a [`PendingConnect`]: a new session, or why connecting failed.
+pub(super) struct ConnectDone {
+    id: u64,
+    result: Result<ClientSession, ClientError>,
+}
+
+/// Connects to the server at `uri`, giving up after [`CONNECT_TIMEOUT`], and sends the result
+/// to `done_tx`.
+async fn connect_task(
+    id: u64,
+    uri: InviteUri,
+    identity: ClientIdentity,
+    display_name: String,
+    capabilities: entmoot_proto::wire::ClientCapabilities,
+    done_tx: mpsc::Sender<ConnectDone>,
+) {
+    let connect = ClientSession::connect(&uri, &identity, &display_name, capabilities);
+    let result = tokio::time::timeout(CONNECT_TIMEOUT, connect)
+        .await
+        .unwrap_or(Err(ClientError::Timeout("the server to answer")));
+    let _ = done_tx.send(ConnectDone { id, result }).await;
 }
 
 /// What a reconnect task needs to connect.
@@ -294,6 +350,47 @@ fn is_retryable(e: &ClientError) -> bool {
     }
 }
 
+/// Why connecting failed, in a few words for the UI to show next to the server.
+fn failure_reason(e: &ClientError) -> String {
+    use quinn::ConnectionError as Quic;
+
+    let reason = match e {
+        ClientError::Timeout(_) | ClientError::Connection(Quic::TimedOut) => "Timed out",
+        ClientError::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            "Connection refused"
+        }
+        // Only resolving the server's address fails with a bare I/O error.
+        ClientError::Io(_) => "Address not found",
+        ClientError::Connection(Quic::Reset) => "Connection reset",
+        ClientError::Connection(Quic::ConnectionClosed(_) | Quic::ApplicationClosed(_)) => {
+            "Closed by the server"
+        }
+        ClientError::Connection(Quic::VersionMismatch) => "Incompatible version",
+        // TLS failures reach us only as text, such as rustls' "invalid peer certificate: …"
+        // when a pinned fingerprint no longer matches.
+        ClientError::Connection(Quic::TransportError(te)) if te.reason.contains("certificate") => {
+            "Certificate rejected"
+        }
+        ClientError::Connection(Quic::TransportError(_)) => "Handshake failed",
+        ClientError::AuthRejected { code, message } => match code {
+            AuthErrorCode::AuthErrorBanned => "Banned from this server",
+            AuthErrorCode::AuthErrorInviteRequired => "Not a member",
+            AuthErrorCode::AuthErrorProtocolMismatch => "Incompatible version",
+            _ => return capitalized(message),
+        },
+        e => return capitalized(&e.to_string()),
+    };
+    reason.to_string()
+}
+
+/// `s` with its first letter capitalized.
+fn capitalized(s: &str) -> String {
+    let mut chars = s.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
 /// The next event from `conn`; never, without a connection.
 pub(super) async fn next_server_event(conn: Option<&mut ActiveConnection>) -> Option<ServerEvent> {
     match conn {
@@ -304,6 +401,11 @@ pub(super) async fn next_server_event(conn: Option<&mut ActiveConnection>) -> Op
 
 impl ActorState {
     pub(super) async fn connect(&mut self, uri: InviteUri, display_name: String) {
+        // The last server asked for wins.
+        if let Some(prev) = self.servers.pending_connect.take() {
+            self.connect_cancelled(prev, "connecting to another server")
+                .await;
+        }
         // A server we are reconnecting to: try again now.
         if let Some(slot) = self.servers.reconnect_slot(|r| r.is(&uri.host, uri.port)) {
             self.retry_reconnect_now(slot);
@@ -321,16 +423,67 @@ impl ActorState {
         }
 
         let target = uri.socket_host_port();
+        info!(%target, "connecting to server");
         self.update_tx
             .emit(ClientUpdate::Connecting {
-                target: target.clone(),
+                host: uri.host.clone(),
+                port: uri.port,
             })
             .await;
 
+        // In the background, so the actor keeps serving commands (and can cancel this one).
+        self.next_connect_id += 1;
+        let id = self.next_connect_id;
         let name = display_name.trim().to_string();
-        let caps = capabilities_to_proto(&self.video_capabilities);
+        let task = tokio::spawn(connect_task(
+            id,
+            uri.clone(),
+            self.identity.clone(),
+            name.clone(),
+            capabilities_to_proto(&self.video_capabilities),
+            self.channels.connect_tx.clone(),
+        ));
+        self.servers.pending_connect = Some(PendingConnect {
+            id,
+            uri,
+            display_name: name,
+            task,
+        });
+    }
 
-        match ClientSession::connect(&uri, &self.identity, &name, caps).await {
+    /// Stops connecting to the server at `host:port`, as asked.
+    pub(super) async fn cancel_connect(&mut self, host: &str, port: u16) {
+        match self.servers.pending_connect.take_if(|p| p.is(host, port)) {
+            Some(pending) => self.connect_cancelled(pending, "as asked").await,
+            None => debug!(%host, port, "no connect to the server to cancel"),
+        }
+    }
+
+    /// Stops `pending` (for reason `why`, logged) and tells the UI.
+    async fn connect_cancelled(&self, pending: PendingConnect, why: &'static str) {
+        let target = pending.uri.socket_host_port();
+        info!(%target, why, "stopped connecting to the server");
+        self.update_tx
+            .emit(ClientUpdate::ConnectCancelled {
+                host: pending.uri.host.clone(),
+                port: pending.uri.port,
+            })
+            .await;
+    }
+
+    /// Handles the end of a connect: shows the new server, or tells the UI why it failed.
+    pub(super) async fn finish_connect(&mut self, done: ConnectDone) {
+        let Some(mut pending) = self.servers.pending_connect.take_if(|p| p.id == done.id) else {
+            // Cancelled or replaced after it finished.
+            if let Ok(session) = done.result {
+                session.close().await;
+            }
+            return;
+        };
+        let uri = pending.uri.clone();
+        let name = std::mem::take(&mut pending.display_name);
+        let target = uri.socket_host_port();
+        match done.result {
             Ok(session) => {
                 let server_name = session.server_name().to_string();
                 let server_fingerprint = session.server_fingerprint();
@@ -370,7 +523,11 @@ impl ActorState {
             Err(e) => {
                 warn!(%target, error = %e, "failed to connect to server");
                 self.update_tx
-                    .emit(ClientUpdate::Error(format!("Connection failed: {e}")))
+                    .emit(ClientUpdate::ConnectFailed {
+                        host: uri.host,
+                        port: uri.port,
+                        reason: failure_reason(&e),
+                    })
                     .await;
             }
         }
@@ -383,9 +540,7 @@ impl ActorState {
         if let Some(r) = self.servers.viewed_reconnect.take() {
             info!(server = %r.server_name, "stopped reconnecting to the server");
         }
-        self.update_tx
-            .emit(ClientUpdate::Disconnected { reason: None })
-            .await;
+        self.update_tx.emit(ClientUpdate::Disconnected).await;
         self.view_background().await;
     }
 
@@ -524,9 +679,7 @@ impl ActorState {
         }
         self.close_connection(conn, true).await;
         if slot == Slot::Viewed {
-            self.update_tx
-                .emit(ClientUpdate::Disconnected { reason: None })
-                .await;
+            self.update_tx.emit(ClientUpdate::Disconnected).await;
         }
         self.update_tx
             .emit(ClientUpdate::LeftServer {
@@ -814,20 +967,21 @@ impl ActorState {
             Ok(session) => session,
             Err(e) => {
                 warn!(server = %server_name, ?slot, error = %e, "gave up reconnecting to the server");
-                let reason = format!("Lost the connection to {server_name}: {e}");
+                // Before the server is dropped, so the UI can tell a lost connection from a
+                // failed one.
+                self.update_tx
+                    .emit(ClientUpdate::ConnectFailed {
+                        host: reconnect.uri.host.clone(),
+                        port: reconnect.uri.port,
+                        reason: failure_reason(&e),
+                    })
+                    .await;
                 match slot {
                     Slot::Viewed => {
-                        self.update_tx
-                            .emit(ClientUpdate::Disconnected {
-                                reason: Some(reason),
-                            })
-                            .await;
+                        self.update_tx.emit(ClientUpdate::Disconnected).await;
                         self.view_background().await;
                     }
-                    Slot::Background => {
-                        self.update_tx.emit(ClientUpdate::VoiceLeft).await;
-                        self.update_tx.emit(ClientUpdate::Error(reason)).await;
-                    }
+                    Slot::Background => self.update_tx.emit(ClientUpdate::VoiceLeft).await,
                 }
                 return;
             }
@@ -896,5 +1050,53 @@ impl ActorState {
                 .emit(ClientUpdate::ChannelsUpdated(channels))
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_reasons_are_short() {
+        let reason = |e: ClientError| failure_reason(&e);
+        assert_eq!(reason(ClientError::Timeout("the server")), "Timed out");
+        assert_eq!(
+            reason(ClientError::Connection(quinn::ConnectionError::TimedOut)),
+            "Timed out"
+        );
+        assert_eq!(
+            reason(ClientError::Io(
+                std::io::ErrorKind::ConnectionRefused.into()
+            )),
+            "Connection refused"
+        );
+        assert_eq!(
+            reason(ClientError::Io(std::io::Error::other("no such host"))),
+            "Address not found"
+        );
+        let rejected = |code, message: &str| ClientError::AuthRejected {
+            code,
+            message: message.into(),
+        };
+        assert_eq!(
+            reason(rejected(AuthErrorCode::AuthErrorBanned, "you are banned")),
+            "Banned from this server"
+        );
+        assert_eq!(
+            reason(rejected(AuthErrorCode::AuthErrorInviteRequired, "invite")),
+            "Not a member"
+        );
+        assert_eq!(
+            reason(rejected(
+                AuthErrorCode::AuthErrorInviteExpired,
+                "invite code has expired"
+            )),
+            "Invite code has expired"
+        );
+        assert_eq!(
+            reason(ClientError::MissingServerCertificate),
+            "Server certificate missing on established QUIC connection"
+        );
     }
 }

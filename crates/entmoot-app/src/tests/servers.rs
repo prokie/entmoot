@@ -15,6 +15,7 @@ use super::{
 };
 use crate::attachments;
 use crate::channel_drag::DropEdge;
+use crate::state::ServerStatus;
 use crate::{
     ActiveStage, EntmootApp, Message, ServerSettingsPage, SettingsPage, TOAST_FADE, TOAST_SHOWN,
 };
@@ -505,7 +506,7 @@ fn leaving_a_server_asks_first_and_forgets_it() {
     );
     assert!(!app.connected.as_ref().unwrap().confirm_leave);
 
-    let _ = app.update(core_update(ClientUpdate::Disconnected { reason: None }));
+    let _ = app.update(core_update(ClientUpdate::Disconnected));
     let _ = app.update(core_update(ClientUpdate::LeftServer {
         server_name: "Server 10.0.0.1".into(),
         saved_servers: app.saved_servers[1..].to_vec(),
@@ -640,7 +641,7 @@ fn the_background_server_is_dropped_when_its_call_ends() {
     let _ = app.update(connected_to("10.0.0.2"));
 
     // Losing the viewed server leaves the call alone.
-    let _ = app.update(core_update(ClientUpdate::Disconnected { reason: None }));
+    let _ = app.update(core_update(ClientUpdate::Disconnected));
     assert!(app.connected.is_none());
     assert!(app.background.is_some());
     assert_eq!(app.active_video_tracks().len(), 1);
@@ -890,4 +891,267 @@ fn closing_main_window_drops_actor_channel_for_clean_disconnect() {
         matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
         "actor command channel must close immediately so QUIC CONNECTION_CLOSE is sent"
     );
+}
+
+/// `ClientUpdate::ConnectFailed` for the server at `host` (port 4433).
+fn connect_failed(host: &str, reason: &str) -> Message {
+    core_update(ClientUpdate::ConnectFailed {
+        host: host.into(),
+        port: 4433,
+        reason: reason.into(),
+    })
+}
+
+fn status_of<'a>(app: &'a EntmootApp, host: &str) -> ServerStatus<'a> {
+    app.server_status(host, 4433)
+}
+
+fn shown_offline(app: &EntmootApp) -> Option<&str> {
+    app.shown_offline_server().map(|(_, srv)| srv.host.as_str())
+}
+
+#[test]
+fn clicking_an_offline_server_connects_and_shows_its_status_card() {
+    let (mut app, _) = EntmootApp::boot();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+    let _ = app.update(connected_to("10.0.0.1"));
+    assert_eq!(status_of(&app, "10.0.0.1"), ServerStatus::Connected);
+    assert_eq!(status_of(&app, "10.0.0.2"), ServerStatus::NotConnected);
+    sent_commands(&mut rx);
+
+    // A click connects at once and shows its card; another one does not queue a second try.
+    let _ = app.update(Message::ConnectSavedServer(1));
+    let _ = app.update(Message::ConnectSavedServer(1));
+    let sent = sent_commands(&mut rx);
+    assert!(
+        matches!(sent.as_slice(), [ClientCommand::Connect { uri, .. }] if uri.host == "10.0.0.2"),
+        "{sent:?}"
+    );
+    assert_eq!(shown_offline(&app), Some("10.0.0.2"));
+    assert_eq!(status_of(&app, "10.0.0.2"), ServerStatus::Connecting);
+    let _ = app.view(app.main_window);
+
+    // It may not be removed while we connect.
+    let _ = app.update(Message::ShowRemoveSavedServer(1));
+    assert!(app.confirm_remove_saved.is_none());
+
+    // A failure stays on its card, without a banner.
+    let _ = app.update(core_update(ClientUpdate::Connecting {
+        host: "10.0.0.2".into(),
+        port: 4433,
+    }));
+    let _ = app.update(connect_failed("10.0.0.2", "Timed out"));
+    assert_eq!(
+        status_of(&app, "10.0.0.2"),
+        ServerStatus::Failed("Timed out")
+    );
+    assert_eq!(shown_offline(&app), Some("10.0.0.2"));
+    assert_eq!(app.error_banner, None);
+    let _ = app.view(app.main_window);
+
+    // Retry tries again.
+    let _ = app.update(Message::ConnectSavedServer(1));
+    assert_eq!(status_of(&app, "10.0.0.2"), ServerStatus::Connecting);
+    assert_eq!(sent_commands(&mut rx).len(), 1);
+    let _ = app.update(connect_failed("10.0.0.2", "Timed out"));
+
+    // Remove Server takes the card away.
+    let _ = app.update(Message::ShowRemoveSavedServer(1));
+    let _ = app.update(Message::ConfirmRemoveSavedServer);
+    let sent = sent_commands(&mut rx);
+    assert!(
+        matches!(sent.as_slice(), [ClientCommand::RemoveSavedServer { host, .. }] if host == "10.0.0.2"),
+        "{sent:?}"
+    );
+    let _ = app.update(core_update(ClientUpdate::SavedServerRemoved {
+        server_name: "10.0.0.2".into(),
+        saved_servers: app.saved_servers[..1].to_vec(),
+    }));
+    assert_eq!(shown_offline(&app), None);
+    assert!(app.connect_failures.is_empty());
+    assert!(app.show_join_panel);
+    let _ = app.view(app.main_window);
+}
+
+#[test]
+fn a_connected_server_picked_from_a_status_card_is_shown() {
+    let mut app = EntmootApp::boot().0;
+    let _ = app.update(connected_to("10.0.0.1"));
+    let _ = app.update(Message::ConnectSavedServer(1));
+    assert_eq!(shown_offline(&app), Some("10.0.0.2"));
+
+    let _ = app.update(Message::ConnectSavedServer(0));
+    assert_eq!(shown_offline(&app), None);
+    assert!(!app.show_join_panel);
+    assert_eq!(app.visible_text_channel_id().as_deref(), Some("general"));
+
+    // So is the join panel, and a channel picked in the sidebar.
+    let _ = app.update(Message::ConnectSavedServer(1));
+    let _ = app.update(Message::ShowJoinView);
+    assert_eq!(shown_offline(&app), None);
+    assert!(app.show_join_panel);
+    let _ = app.update(Message::ConnectSavedServer(1));
+    let _ = app.update(Message::SelectTextChannel("general".into()));
+    assert_eq!(shown_offline(&app), None);
+    assert!(!app.show_join_panel);
+}
+
+#[test]
+fn a_server_coming_back_by_itself_leaves_a_status_card_alone() {
+    let (mut app, _) = EntmootApp::boot();
+    let _ = app.update(connected_to("10.0.0.1"));
+    let _ = app.update(core_update(ClientUpdate::ConnectionLost {
+        host: "10.0.0.1".into(),
+        port: 4433,
+    }));
+    assert_eq!(status_of(&app, "10.0.0.1"), ServerStatus::Reconnecting);
+
+    let _ = app.update(Message::ConnectSavedServer(1));
+    let _ = app.update(connected_to("10.0.0.1"));
+    assert_eq!(status_of(&app, "10.0.0.1"), ServerStatus::Connected);
+    assert_eq!(shown_offline(&app), Some("10.0.0.2"));
+
+    // The server we picked is shown once it connects.
+    let _ = app.update(connected_to("10.0.0.2"));
+    assert_eq!(shown_offline(&app), None);
+    assert!(!app.show_join_panel);
+    assert_eq!(app.connected.as_ref().unwrap().host, "10.0.0.2");
+    assert_eq!(status_of(&app, "10.0.0.2"), ServerStatus::Connected);
+    assert_eq!(status_of(&app, "10.0.0.1"), ServerStatus::NotConnected);
+}
+
+#[test]
+fn a_dropped_server_is_marked_lost_but_one_we_left_is_not() {
+    let (mut app, _) = EntmootApp::boot();
+    let _ = app.update(connected_to("10.0.0.1"));
+    let _ = app.update(core_update(ClientUpdate::ConnectionLost {
+        host: "10.0.0.1".into(),
+        port: 4433,
+    }));
+    // Showing another server stops reconnecting to it.
+    let _ = app.update(Message::ConnectSavedServer(1));
+    let _ = app.update(connected_to("10.0.0.2"));
+    assert_eq!(
+        status_of(&app, "10.0.0.1"),
+        ServerStatus::Failed("Connection lost")
+    );
+
+    // Disconnecting on purpose leaves it not connected, rather than failed.
+    let _ = app.update(Message::DisconnectPressed);
+    let _ = app.update(core_update(ClientUpdate::Disconnected));
+    assert_eq!(status_of(&app, "10.0.0.2"), ServerStatus::NotConnected);
+    assert_eq!(shown_offline(&app), None);
+}
+
+#[test]
+fn the_viewed_server_giving_up_on_reconnecting_shows_its_status_card() {
+    let (mut app, _) = EntmootApp::boot();
+    let _ = app.update(connected_to("10.0.0.1"));
+    let _ = app.update(core_update(ClientUpdate::ConnectionLost {
+        host: "10.0.0.1".into(),
+        port: 4433,
+    }));
+    let _ = app.update(connect_failed("10.0.0.1", "Certificate rejected"));
+    let _ = app.update(core_update(ClientUpdate::Disconnected));
+    assert!(app.connected.is_none());
+    assert_eq!(shown_offline(&app), Some("10.0.0.1"));
+    assert_eq!(
+        status_of(&app, "10.0.0.1"),
+        ServerStatus::Failed("Certificate rejected")
+    );
+    assert_eq!(app.error_banner, None);
+    let _ = app.view(app.main_window);
+}
+
+#[test]
+fn a_failure_no_status_card_shows_gets_a_banner() {
+    let (mut app, _) = EntmootApp::boot();
+    let _ = app.update(connected_to("10.0.0.1"));
+
+    // A server we were not looking at, since we went back to the one we are on.
+    let _ = app.update(Message::ConnectSavedServer(1));
+    let _ = app.update(Message::ConnectSavedServer(0));
+    let _ = app.update(connect_failed("10.0.0.2", "Timed out"));
+    assert_eq!(
+        app.error_banner.as_deref(),
+        Some("Couldn't connect to 10.0.0.2: Timed out")
+    );
+    assert_eq!(
+        status_of(&app, "10.0.0.2"),
+        ServerStatus::Failed("Timed out")
+    );
+
+    // An invite to a server not saved yet.
+    let _ = app.update(Message::ShowJoinView);
+    let _ = app.update(core_update(ClientUpdate::Connecting {
+        host: "10.0.0.9".into(),
+        port: 4433,
+    }));
+    let _ = app.update(connect_failed("10.0.0.9", "Invite code has expired"));
+    assert_eq!(
+        app.error_banner.as_deref(),
+        Some("Couldn't connect to 10.0.0.9:4433: Invite code has expired")
+    );
+    assert!(
+        !app.connect_failures
+            .contains_key(&("10.0.0.9".into(), 4433))
+    );
+    assert!(app.connecting.is_empty());
+}
+
+#[test]
+fn clicking_a_reconnecting_server_retries_at_once() {
+    let (mut app, _) = EntmootApp::boot();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+    let _ = app.update(connected_to("10.0.0.1"));
+    let _ = app.update(core_update(ClientUpdate::ConnectionLost {
+        host: "10.0.0.1".into(),
+        port: 4433,
+    }));
+    let _ = app.update(Message::ShowJoinView);
+    sent_commands(&mut rx);
+
+    let _ = app.update(Message::ConnectSavedServer(0));
+    assert!(!app.show_join_panel);
+    let sent = sent_commands(&mut rx);
+    assert!(
+        matches!(sent.as_slice(), [ClientCommand::Connect { uri, .. }] if uri.host == "10.0.0.1"),
+        "{sent:?}"
+    );
+    assert_eq!(status_of(&app, "10.0.0.1"), ServerStatus::Reconnecting);
+}
+
+#[test]
+fn cancelling_a_connect_leaves_the_server_not_connected() {
+    let (mut app, _) = EntmootApp::boot();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+    let _ = app.update(connected_to("10.0.0.1"));
+    let _ = app.update(Message::ConnectSavedServer(1));
+    sent_commands(&mut rx);
+
+    let cancel = || Message::CancelConnect {
+        host: "10.0.0.2".into(),
+        port: 4433,
+    };
+    let _ = app.update(cancel());
+    let sent = sent_commands(&mut rx);
+    assert!(
+        matches!(sent.as_slice(), [ClientCommand::CancelConnect { host, port: 4433 }] if host == "10.0.0.2"),
+        "{sent:?}"
+    );
+    let _ = app.update(core_update(ClientUpdate::ConnectCancelled {
+        host: "10.0.0.2".into(),
+        port: 4433,
+    }));
+    assert_eq!(status_of(&app, "10.0.0.2"), ServerStatus::NotConnected);
+    assert_eq!(shown_offline(&app), Some("10.0.0.2"));
+    assert_eq!(app.error_banner, None);
+    let _ = app.view(app.main_window);
+
+    // Nothing to cancel once it stopped.
+    let _ = app.update(cancel());
+    assert!(sent_commands(&mut rx).is_empty());
 }

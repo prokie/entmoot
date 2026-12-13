@@ -1,10 +1,12 @@
-//! The client actor reconnects by itself when its server goes away and comes back.
+//! The client actor reconnects by itself when its server goes away and comes back, and stops
+//! connecting to a server that does not answer when asked.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
 use entmoot_client_core::{ClientCommand, ClientProfileStore, ClientUpdate, run_client_actor};
+use entmoot_proto::invite::InviteUri;
 use entmoot_server::RunningServer;
 use entmoot_server::config::ServerConfig;
 use tempfile::tempdir;
@@ -78,6 +80,7 @@ async fn connect(
         .unwrap();
     wait_for(updates, |u| match u {
         ClientUpdate::Connected { self_user, .. } => Some(self_user.id),
+        ClientUpdate::ConnectFailed { reason, .. } => panic!("{reason}"),
         ClientUpdate::Error(e) => panic!("{e}"),
         _ => None,
     })
@@ -96,7 +99,7 @@ async fn the_client_reconnects_when_its_server_restarts() {
     server.shutdown().await;
     let lost_port = wait_for(&mut updates, |u| match u {
         ClientUpdate::ConnectionLost { port, .. } => Some(port),
-        ClientUpdate::Disconnected { reason } => panic!("disconnected: {reason:?}"),
+        ClientUpdate::Disconnected => panic!("disconnected"),
         _ => None,
     })
     .await;
@@ -110,7 +113,7 @@ async fn the_client_reconnects_when_its_server_restarts() {
     let _server = start_server(server_dir.path(), port).await;
     let reconnected_id = wait_for(&mut updates, |u| match u {
         ClientUpdate::Connected { self_user, .. } => Some(self_user.id),
-        ClientUpdate::Disconnected { reason } => panic!("gave up: {reason:?}"),
+        ClientUpdate::ConnectFailed { reason, .. } => panic!("gave up: {reason}"),
         _ => None,
     })
     .await;
@@ -135,12 +138,56 @@ async fn the_client_stops_reconnecting_when_the_certificate_changes() {
     // Another server, with another certificate, on the pinned address.
     let other_dir = tempdir().unwrap();
     let _other = start_server(other_dir.path(), port).await;
-    let reason = wait_for(&mut updates, |u| match u {
-        ClientUpdate::Disconnected { reason } => Some(reason),
+    let (failed_port, reason) = wait_for(&mut updates, |u| match u {
+        ClientUpdate::ConnectFailed { port, reason, .. } => Some((port, reason)),
         ClientUpdate::Connected { .. } => panic!("connected to a server with another certificate"),
         _ => None,
     })
     .await;
-    let reason = reason.expect("a reason for giving up");
-    assert!(reason.contains("Restarting"), "{reason}");
+    assert_eq!(failed_port, port);
+    assert_eq!(reason, "Certificate rejected");
+    wait_for(&mut updates, |u| {
+        matches!(u, ClientUpdate::Disconnected).then_some(())
+    })
+    .await;
+}
+
+/// The port of the server we stop connecting to next, which must happen at once: well before a
+/// connect would time out.
+async fn next_cancelled_port(updates: &mut mpsc::Receiver<ClientUpdate>) -> u16 {
+    let cancelled = wait_for(updates, |u| match u {
+        ClientUpdate::ConnectCancelled { port, .. } => Some(port),
+        ClientUpdate::ConnectFailed { reason, .. } => panic!("failed: {reason}"),
+        _ => None,
+    });
+    timeout(Duration::from_secs(2), cancelled)
+        .await
+        .expect("connecting was not stopped at once")
+}
+
+#[tokio::test]
+async fn connecting_to_a_silent_server_can_be_cancelled_or_replaced() {
+    // Holds two ports that take packets but never answer, like a stopped server's.
+    let silent = [(); 2].map(|()| std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    let ports = silent.each_ref().map(|s| s.local_addr().unwrap().port());
+    let client_dir = tempdir().unwrap();
+    let (commands, mut updates) = start_client(client_dir.path());
+    let connect = |port| ClientCommand::Connect {
+        uri: InviteUri::new("127.0.0.1", port, None, None),
+        display_name: "Alice".into(),
+    };
+
+    // A second connect stops the first.
+    commands.send(connect(ports[0])).unwrap();
+    commands.send(connect(ports[1])).unwrap();
+    assert_eq!(next_cancelled_port(&mut updates).await, ports[0]);
+
+    // Cancelling does not wait for the server to time out.
+    commands
+        .send(ClientCommand::CancelConnect {
+            host: "127.0.0.1".into(),
+            port: ports[1],
+        })
+        .unwrap();
+    assert_eq!(next_cancelled_port(&mut updates).await, ports[1]);
 }
