@@ -17,6 +17,7 @@ use entmoot_proto::wire::{
     VideoStreamInfo, VideoStreamKind, VoiceParticipant,
 };
 use entmoot_proto::{is_valid_soundboard_emoji, is_valid_soundboard_name};
+use iced::widget::operation;
 use iced::{Task, window};
 use tokio::sync::mpsc;
 
@@ -31,8 +32,8 @@ use crate::share_dialog::ShareDialog;
 use crate::stats::RateMeter;
 use crate::video_stage::VideoStageState;
 use crate::{
-    MAIN_WINDOW_SIZE, POPOUT_MIN_SIZE, POPOUT_WINDOW_SIZE, SHUTDOWN_TIMEOUT, TOAST_FADE,
-    TOAST_SHOWN, icon, window_platform_settings,
+    COMPOSER_INPUT_ID, MAIN_WINDOW_SIZE, POPOUT_MIN_SIZE, POPOUT_WINDOW_SIZE, SHUTDOWN_TIMEOUT,
+    TOAST_FADE, TOAST_SHOWN, icon, window_platform_settings,
 };
 
 /// Local outgoing screen-share or webcam state, as reported by the core.
@@ -121,8 +122,6 @@ pub(crate) struct ServerSettings {
     /// The soundboard clip being renamed on the Soundboard page, if any; dropped when another
     /// page is shown.
     pub(crate) clip_rename: Option<ClipRename>,
-    /// The emoji picker open on the Soundboard page, if any; dropped when another page is shown.
-    pub(crate) clip_icon_picker: Option<ClipIconPicker>,
     /// How long invites made on the Invites & Bans page last, in seconds (`0` = forever).
     pub(crate) invite_expiry_secs: u64,
 }
@@ -136,7 +135,6 @@ impl ServerSettings {
             bans: None,
             filter: String::new(),
             clip_rename: None,
-            clip_icon_picker: None,
             invite_expiry_secs: DEFAULT_INVITE_EXPIRY_SECS,
         }
     }
@@ -149,22 +147,26 @@ pub(crate) struct ClipRename {
     pub(crate) draft: String,
 }
 
-/// The emoji picker open in Server Settings → Soundboard: whose icon it picks, the tab shown,
-/// and the search typed so far, whose results replace the tab while it is not blank.
+/// An open emoji picker: what it picks for, the tab shown, and the search typed so far, whose
+/// results replace the tab while it is not blank.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ClipIconPicker {
-    pub(crate) target: ClipIconTarget,
+pub(crate) struct EmojiPicker {
+    pub(crate) target: EmojiTarget,
     pub(crate) tab: EmojiTab,
     pub(crate) search: String,
 }
 
-/// Whose icon a [`ClipIconPicker`] picks.
+/// What an [`EmojiPicker`] picks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ClipIconTarget {
-    /// The clip being added.
+pub(crate) enum EmojiTarget {
+    /// The icon of the clip being added, in Server Settings → Soundboard.
     NewClip,
-    /// The clip with this ID.
+    /// The icon of the clip with this ID, in Server Settings → Soundboard.
     Clip(String),
+    /// A reaction to the chat message with this ID, whose quick reactions are open.
+    Reaction(String),
+    /// The message being written in the composer of the text channel with this ID.
+    Composer(String),
 }
 
 /// A paste into the composer: the channel's draft before it and after it.
@@ -234,6 +236,9 @@ pub(crate) struct ConnectedServerState {
     pub(crate) soundboard_name_input: String,
     /// Emoji picked for a new soundboard clip being uploaded; empty for none.
     pub(crate) soundboard_emoji_input: String,
+    /// The emoji picker, for a clip's icon or for the chat; one at a time, closed once what it
+    /// picks for is no longer shown (see [`EntmootApp::close_hidden_emoji_picker`]).
+    pub(crate) emoji_picker: Option<EmojiPicker>,
     /// Audio file chosen to upload to the soundboard.
     pub(crate) soundboard_pending_file: Option<PathBuf>,
     /// True while a soundboard clip is being validated, uploaded, and registered.
@@ -1122,7 +1127,6 @@ impl EntmootApp {
             settings.page = page;
             settings.filter.clear();
             settings.clip_rename = None;
-            settings.clip_icon_picker = None;
         }
         self.settings_page = None;
         self.show_connected_server();
@@ -1185,14 +1189,13 @@ impl EntmootApp {
         }
     }
 
-    /// Opens the emoji picker for `target` in the viewed server's settings, at its suggestions,
-    /// or closes it if it is open for `target` already. A clip we may not change gets none.
-    /// Returns whether it opened.
-    pub(crate) fn toggle_clip_icon_picker(&mut self, target: ClipIconTarget) -> bool {
+    /// Opens the emoji picker for `target`, at its suggestions, or closes it if it is open for
+    /// `target` already. A clip we may not change gets none. Returns whether it opened.
+    pub(crate) fn toggle_emoji_picker(&mut self, target: EmojiTarget) -> bool {
         let Some(conn) = self.connected.as_mut() else {
             return false;
         };
-        if let ClipIconTarget::Clip(sound_id) = &target
+        if let EmojiTarget::Clip(sound_id) = &target
             && !conn
                 .soundboard_sounds
                 .iter()
@@ -1200,17 +1203,14 @@ impl EntmootApp {
         {
             return false;
         }
-        let Some(settings) = conn.server_settings.as_mut() else {
-            return false;
-        };
-        if settings
-            .clip_icon_picker
+        if conn
+            .emoji_picker
             .take_if(|picker| picker.target == target)
             .is_some()
         {
             return false;
         }
-        settings.clip_icon_picker = Some(ClipIconPicker {
+        conn.emoji_picker = Some(EmojiPicker {
             target,
             tab: EmojiTab::Suggested,
             search: String::new(),
@@ -1218,37 +1218,34 @@ impl EntmootApp {
         true
     }
 
-    /// The open clip icon picker, if any.
-    pub(crate) fn clip_icon_picker_mut(&mut self) -> Option<&mut ClipIconPicker> {
-        self.connected
-            .as_mut()?
-            .server_settings
-            .as_mut()?
-            .clip_icon_picker
-            .as_mut()
+    /// The open emoji picker, if any.
+    pub(crate) fn emoji_picker_mut(&mut self) -> Option<&mut EmojiPicker> {
+        self.connected.as_mut()?.emoji_picker.as_mut()
     }
 
-    /// Gives the clip the open emoji picker is for `emoji` (trimmed; empty removes its icon),
-    /// and closes the picker. An emoji that is not valid keeps it open; an unchanged one sends
-    /// nothing.
-    pub(crate) fn pick_clip_icon(&mut self, emoji: &str) {
+    /// Picks `emoji` (trimmed) in the open emoji picker, and closes it: it becomes the clip's
+    /// icon (empty removes it; an unchanged one sends nothing), a reaction to the message (and
+    /// its quick reactions close), or the end of the message being written, focused again.
+    /// An emoji the target cannot take keeps the picker open.
+    pub(crate) fn pick_emoji(&mut self, emoji: &str) -> Task<Message> {
         let emoji = emoji.trim();
-        if !is_valid_soundboard_emoji(emoji) {
-            return;
-        }
         let Some(conn) = self.connected.as_mut() else {
-            return;
+            return Task::none();
         };
-        let Some(picker) = conn
-            .server_settings
-            .as_mut()
-            .and_then(|settings| settings.clip_icon_picker.take())
-        else {
-            return;
+        let Some(target) = conn.emoji_picker.as_ref().map(|p| p.target.clone()) else {
+            return Task::none();
         };
-        match picker.target {
-            ClipIconTarget::NewClip => conn.soundboard_emoji_input = emoji.to_owned(),
-            ClipIconTarget::Clip(sound_id) => {
+        let fits = match target {
+            EmojiTarget::NewClip | EmojiTarget::Clip(_) => is_valid_soundboard_emoji(emoji),
+            EmojiTarget::Reaction(_) | EmojiTarget::Composer(_) => !emoji.is_empty(),
+        };
+        if !fits {
+            return Task::none();
+        }
+        conn.emoji_picker = None;
+        match target {
+            EmojiTarget::NewClip => conn.soundboard_emoji_input = emoji.to_owned(),
+            EmojiTarget::Clip(sound_id) => {
                 let changed = conn
                     .soundboard_sounds
                     .iter()
@@ -1261,6 +1258,58 @@ impl EntmootApp {
                     });
                 }
             }
+            EmojiTarget::Reaction(message_id) => {
+                conn.chat.reaction_picker_for = None;
+                self.send_cmd(ClientCommand::ToggleReaction {
+                    message_id,
+                    emoji: emoji.to_owned(),
+                });
+            }
+            EmojiTarget::Composer(channel_id) => {
+                let draft = format!("{}{emoji}", conn.chat.draft(&channel_id));
+                conn.chat.set_draft(&channel_id, draft);
+                conn.mention_picker = MentionPicker::default();
+                return operation::focus(COMPOSER_INPUT_ID);
+            }
+        }
+        Task::none()
+    }
+
+    /// Closes the emoji picker once what it picks for is no longer shown: a clip's icon off the
+    /// Soundboard page of Server Settings (or while the new clip uploads, or once the clip is
+    /// gone), a message's reactions once its quick reactions have closed (such as when it was
+    /// deleted), or the composer of a channel no longer shown.
+    pub(crate) fn close_hidden_emoji_picker(&mut self) {
+        let chat_channel = self.visible_text_channel_id();
+        let app_page_shown = self.show_join_panel || self.settings_page.is_some();
+        let Some(conn) = self.connected.as_mut() else {
+            return;
+        };
+        let Some(picker) = &conn.emoji_picker else {
+            return;
+        };
+        let soundboard_page = !app_page_shown
+            && conn
+                .server_settings
+                .as_ref()
+                .is_some_and(|settings| settings.page == ServerSettingsPage::Soundboard);
+        let shown = match &picker.target {
+            EmojiTarget::NewClip => soundboard_page && !conn.soundboard_uploading,
+            EmojiTarget::Clip(sound_id) => {
+                soundboard_page
+                    && conn
+                        .soundboard_sounds
+                        .iter()
+                        .any(|s| &s.id == sound_id && conn.can_manage_soundboard_sound(s))
+            }
+            EmojiTarget::Reaction(message_id) => {
+                chat_channel.is_some()
+                    && conn.chat.reaction_picker_for.as_deref() == Some(message_id.as_str())
+            }
+            EmojiTarget::Composer(channel_id) => chat_channel.as_deref() == Some(channel_id),
+        };
+        if !shown {
+            conn.emoji_picker = None;
         }
     }
 

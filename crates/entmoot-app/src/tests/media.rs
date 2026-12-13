@@ -725,11 +725,10 @@ fn clip_icons_are_picked_for_new_clips_and_our_own() {
     use entmoot_proto::wire::SoundboardSoundInfo;
 
     use crate::emoji::EmojiTab;
-    use crate::{ClipIconPicker, ClipIconTarget, ServerSettingsPage};
+    use crate::{EmojiPicker, EmojiTarget, ServerSettingsPage};
 
-    fn picker(app: &EntmootApp) -> Option<&ClipIconPicker> {
-        let settings = app.connected.as_ref()?.server_settings.as_ref()?;
-        settings.clip_icon_picker.as_ref()
+    fn picker(app: &EntmootApp) -> Option<&EmojiPicker> {
+        app.connected.as_ref()?.emoji_picker.as_ref()
     }
     let escape = || {
         Message::KeyboardEvent(keyboard::Event::KeyPressed {
@@ -778,19 +777,14 @@ fn clip_icons_are_picked_for_new_clips_and_our_own() {
     let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Soundboard));
 
     // Bob's clip keeps its icon: no picker opens for it.
-    let _ = app.update(Message::ToggleClipIconPicker(ClipIconTarget::Clip(
-        "s2".into(),
-    )));
+    let _ = app.update(Message::ToggleEmojiPicker(EmojiTarget::Clip("s2".into())));
     assert!(picker(&app).is_none());
 
     // The new clip's icon is picked in the form, and sent with the clip.
-    let _ = app.update(Message::ToggleClipIconPicker(ClipIconTarget::NewClip));
-    assert_eq!(
-        picker(&app).map(|p| &p.target),
-        Some(&ClipIconTarget::NewClip)
-    );
+    let _ = app.update(Message::ToggleEmojiPicker(EmojiTarget::NewClip));
+    assert_eq!(picker(&app).map(|p| &p.target), Some(&EmojiTarget::NewClip));
     let _ = app.view(app.main_window);
-    let _ = app.update(Message::PickClipIcon("📢".into()));
+    let _ = app.update(Message::PickEmoji("📢".into()));
     assert!(picker(&app).is_none());
     assert_eq!(app.connected.as_ref().unwrap().soundboard_emoji_input, "📢");
     let _ = app.update(Message::SoundboardFilePicked(Some(PathBuf::from(
@@ -815,7 +809,7 @@ fn clip_icons_are_picked_for_new_clips_and_our_own() {
     );
 
     // Our own clip's icon button toggles its picker.
-    let own = || Message::ToggleClipIconPicker(ClipIconTarget::Clip("s1".into()));
+    let own = || Message::ToggleEmojiPicker(EmojiTarget::Clip("s1".into()));
     let _ = app.update(own());
     assert!(picker(&app).is_some());
     let _ = app.update(own());
@@ -824,23 +818,23 @@ fn clip_icons_are_picked_for_new_clips_and_our_own() {
     // It opens at its suggestions. A tab shows its category, and clears the search.
     let _ = app.update(own());
     assert_eq!(picker(&app).map(|p| p.tab), Some(EmojiTab::Suggested));
-    let _ = app.update(Message::ClipIconSearchChanged("duck".into()));
+    let _ = app.update(Message::EmojiSearchChanged("duck".into()));
     let _ = app.view(app.main_window);
     let animals = EmojiTab::Group(emojis::Group::AnimalsAndNature);
-    let _ = app.update(Message::ClipIconTabPicked(animals));
+    let _ = app.update(Message::EmojiTabPicked(animals));
     assert_eq!(picker(&app).map(|p| p.tab), Some(animals));
     assert_eq!(picker(&app).map(|p| p.search.as_str()), Some(""));
     let _ = app.view(app.main_window);
 
     // Enter on a search finding nothing keeps the picker open; on one finding emoji it sends
     // the first, and closes it.
-    let _ = app.update(Message::ClipIconSearchChanged("no such emoji".into()));
+    let _ = app.update(Message::EmojiSearchChanged("no such emoji".into()));
     let _ = app.view(app.main_window);
-    let _ = app.update(Message::SubmitClipIconSearch);
+    let _ = app.update(Message::SubmitEmojiSearch);
     assert!(picker(&app).is_some());
     assert!(sent_commands(&mut rx).is_empty());
-    let _ = app.update(Message::ClipIconSearchChanged(" 🎉 ".into()));
-    let _ = app.update(Message::SubmitClipIconSearch);
+    let _ = app.update(Message::EmojiSearchChanged(" 🎉 ".into()));
+    let _ = app.update(Message::SubmitEmojiSearch);
     assert!(picker(&app).is_none());
     assert!(matches!(
         sent_commands(&mut rx).as_slice(),
@@ -850,7 +844,7 @@ fn clip_icons_are_picked_for_new_clips_and_our_own() {
 
     // Removing an icon it does not have sends nothing; removing the one it has sends it empty.
     let _ = app.update(own());
-    let _ = app.update(Message::PickClipIcon(String::new()));
+    let _ = app.update(Message::PickEmoji(String::new()));
     assert!(sent_commands(&mut rx).is_empty());
     let party = SoundboardSoundInfo {
         emoji: "🎉".into(),
@@ -865,7 +859,7 @@ fn clip_icons_are_picked_for_new_clips_and_our_own() {
     let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Soundboard));
     let _ = app.update(own());
     let _ = app.view(app.main_window);
-    let _ = app.update(Message::PickClipIcon(String::new()));
+    let _ = app.update(Message::PickEmoji(String::new()));
     assert!(matches!(
         sent_commands(&mut rx).as_slice(),
         [ClientCommand::SetSoundboardSoundEmoji { sound_id, emoji }]
@@ -880,7 +874,7 @@ fn clip_icons_are_picked_for_new_clips_and_our_own() {
     assert!(picker(&app).is_none());
 
     // Esc closes the picker, before the settings.
-    let _ = app.update(Message::ToggleClipIconPicker(ClipIconTarget::NewClip));
+    let _ = app.update(Message::ToggleEmojiPicker(EmojiTarget::NewClip));
     let _ = app.update(escape());
     assert!(picker(&app).is_none());
     assert!(app.connected.as_ref().unwrap().server_settings.is_some());

@@ -14,6 +14,7 @@ use iced::{
     Alignment, Border, Color, ContentFit, Element, Font, Length, Padding, Theme, font, mouse,
 };
 
+use super::emoji_picker::emoji_picker;
 use super::icons::{self, Icon};
 use super::{avatar, with_tooltip};
 use crate::attachments::{
@@ -26,7 +27,8 @@ use crate::chat::{
 };
 use crate::emoji::EMOJI_FONT;
 use crate::{
-    CHAT_TIMELINE_ID, COMPOSER_INPUT_ID, ConnectedServerState, EntmootApp, Message, mentions, theme,
+    CHAT_TIMELINE_ID, COMPOSER_INPUT_ID, ConnectedServerState, EmojiTarget, EntmootApp, Message,
+    mentions, theme,
 };
 
 /// Inline images are scaled down to fit this box.
@@ -345,6 +347,46 @@ impl EntmootApp {
             above_input = above_input.push(chips.wrap().vertical_spacing(6));
         }
 
+        // The emoji picker, for the message being written or reacting to one, sits right above
+        // the input; its quick reactions stay open under the message it reacts to.
+        let composer_target = EmojiTarget::Composer(ch_id.to_string());
+        let picker = conn.emoji_picker.as_ref().filter(|picker| {
+            picker.target == composer_target || matches!(picker.target, EmojiTarget::Reaction(_))
+        });
+        if let Some(picker) = picker {
+            let close = with_tooltip(
+                button(icons::icon(Icon::X, 14.0, theme::ICON))
+                    .padding(6)
+                    .style(theme::icon_button(false))
+                    .on_press(Message::ToggleEmojiPicker(picker.target.clone())),
+                "Close",
+                tooltip::Position::Top,
+            );
+            let picker = match &picker.target {
+                EmojiTarget::Reaction(message_id) => {
+                    let ours = conn
+                        .chat
+                        .find_message(ch_id, message_id)
+                        .map(|msg| {
+                            msg.reactions
+                                .iter()
+                                .filter(|r| r.user_ids.contains(&conn.self_user.id))
+                                .map(|r| r.emoji.as_str())
+                                .collect::<Vec<_>>()
+                        })
+                        .unwrap_or_default();
+                    emoji_picker(
+                        picker,
+                        "Search emoji to react with",
+                        move |emoji| ours.contains(&emoji),
+                        Some(close),
+                    )
+                }
+                _ => emoji_picker(picker, "Search emoji", |_| false, Some(close)),
+            };
+            above_input = above_input.push(picker);
+        }
+
         let draft = conn.chat.draft(ch_id);
         // Pressed while files upload, the message goes out once they finish.
         let queued = conn.send_after_uploads.as_deref() == Some(ch_id);
@@ -364,8 +406,16 @@ impl EntmootApp {
         let mut attach_btn = button(icons::icon(Icon::Plus, 18.0, theme::ICON))
             .padding(6)
             .style(theme::icon_button(false));
+        let emoji_open = conn
+            .emoji_picker
+            .as_ref()
+            .is_some_and(|picker| picker.target == composer_target);
+        let mut emoji_btn = button(icons::icon(Icon::SmilePlus, 18.0, theme::ICON))
+            .padding(6)
+            .style(theme::icon_button(emoji_open));
         if !ch_id.is_empty() {
             attach_btn = attach_btn.on_press(Message::PickFiles);
+            emoji_btn = emoji_btn.on_press(Message::ToggleEmojiPicker(composer_target));
         }
         // The cheat sheet hides once we start typing, but keeps its line so the composer does
         // not change height; the mention picker's keys show while it is open.
@@ -385,7 +435,8 @@ impl EntmootApp {
             )
         };
 
-        let has_above = reply.is_some() || suggestions.is_some() || !uploads.is_empty();
+        let has_above =
+            reply.is_some() || suggestions.is_some() || !uploads.is_empty() || picker.is_some();
         let composer_col = column![
             container(above_input).padding(Padding {
                 bottom: if has_above { 8.0 } else { 0.0 },
@@ -403,6 +454,7 @@ impl EntmootApp {
                             .padding([8, 4])
                             .style(theme::bare_input_style)
                             .width(Length::Fill),
+                        with_tooltip(emoji_btn, "Emoji", tooltip::Position::Top),
                         send_btn,
                     ]
                     .spacing(6)
@@ -617,6 +669,20 @@ impl EntmootApp {
                         }),
                 );
             }
+            let all_open = conn
+                .emoji_picker
+                .as_ref()
+                .is_some_and(|p| matches!(&p.target, EmojiTarget::Reaction(id) if *id == msg.id));
+            picker = picker.push(with_tooltip(
+                button(icons::icon(Icon::SmilePlus, 14.0, theme::ICON))
+                    .padding([3, 7])
+                    .style(theme::reaction_pill_button(all_open))
+                    .on_press(Message::ToggleEmojiPicker(EmojiTarget::Reaction(
+                        msg.id.clone(),
+                    ))),
+                "More emoji",
+                tooltip::Position::Top,
+            ));
             content = content.push(picker);
         }
 

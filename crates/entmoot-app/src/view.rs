@@ -6,6 +6,7 @@ mod avatar;
 mod channel_dialog;
 mod chat;
 mod context_menu;
+mod emoji_picker;
 mod icons;
 mod image_viewer;
 mod profile;

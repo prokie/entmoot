@@ -174,7 +174,7 @@ fn mentions_are_completed_in_the_composer_and_sent_as_tokens() {
 
     // Esc hides the suggestions until the draft changes; Tab picks too.
     let _ = app.update(Message::ChatDraftChanged("hi @Alex and @b".into()));
-    let _ = app.update(Message::EscapePressed);
+    let _ = app.update(Message::EscapePressed { captured: true });
     assert_eq!(suggested(&app), None);
     let _ = app.update(Message::ChatDraftChanged("hi @Alex and @be".into()));
     let _ = app.update(Message::MentionKey(MentionKey::Accept));
@@ -466,4 +466,123 @@ fn thumbnails_load_for_the_open_channel_and_full_images_for_the_viewer() {
         app.connected.as_ref().unwrap().saves.get("a2"),
         Some(&SaveState::Saved(PathBuf::from("/tmp/notes.txt")))
     );
+}
+
+#[test]
+fn the_emoji_picker_writes_emoji_and_reacts_to_messages() {
+    use entmoot_proto::wire::{
+        ChatEvent, ChatMessage, MessageDeleted, ReactionSummary, chat_event,
+    };
+
+    use crate::{EmojiPicker, EmojiTarget, ServerSettingsPage};
+
+    fn picker(app: &EntmootApp) -> Option<&EmojiPicker> {
+        app.connected.as_ref()?.emoji_picker.as_ref()
+    }
+    let draft = |app: &EntmootApp| {
+        app.connected
+            .as_ref()
+            .unwrap()
+            .chat
+            .draft("general")
+            .to_owned()
+    };
+    let palette = |app: &EntmootApp| {
+        app.connected
+            .as_ref()
+            .unwrap()
+            .chat
+            .reaction_picker_for
+            .clone()
+    };
+
+    let mut app = connected_app();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+    app.connected.as_mut().unwrap().self_user.id = "me".into();
+    let general = ChannelInfo {
+        id: "general".into(),
+        name: "general".into(),
+        kind: ChannelKind::ChannelText as i32,
+        ..ChannelInfo::default()
+    };
+    let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![general])));
+    let _ = app.update(core_update(ClientUpdate::MessagesLoaded {
+        channel_id: "general".into(),
+        before_message_id: None,
+        messages: vec![ChatMessage {
+            id: "m1".into(),
+            channel_id: "general".into(),
+            author_id: "olive".into(),
+            content: "hi".into(),
+            reactions: vec![ReactionSummary {
+                emoji: "🦆".into(),
+                user_ids: vec!["me".into()],
+            }],
+            ..ChatMessage::default()
+        }],
+        has_more: false,
+    }));
+    sent_commands(&mut rx);
+    let composer = || Message::ToggleEmojiPicker(EmojiTarget::Composer("general".into()));
+
+    // The composer's emoji button toggles the picker; a picked emoji (here the first a search
+    // finds) ends the message being written.
+    let _ = app.update(Message::ChatDraftChanged("nice ".into()));
+    let _ = app.update(composer());
+    assert!(picker(&app).is_some());
+    let _ = app.update(composer());
+    assert!(picker(&app).is_none());
+    let _ = app.update(composer());
+    let _ = app.update(Message::EmojiSearchChanged("duck".into()));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::SubmitEmojiSearch);
+    assert_eq!(draft(&app), "nice 🦆");
+    assert!(picker(&app).is_none());
+    assert!(sent_commands(&mut rx).is_empty());
+
+    // Esc that the search field takes closes the picker too.
+    let _ = app.update(composer());
+    let _ = app.update(Message::EscapePressed { captured: true });
+    assert!(picker(&app).is_none());
+
+    // Opening Server Settings in place of the chat closes it.
+    let _ = app.update(composer());
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Overview));
+    assert!(picker(&app).is_none());
+    let _ = app.update(Message::CloseServerSettings);
+
+    // The quick reactions' last button opens every emoji to react with; a picked one is sent,
+    // and closes both.
+    let react = || Message::ToggleEmojiPicker(EmojiTarget::Reaction("m1".into()));
+    let _ = app.update(Message::ToggleReactionPicker("m1".into()));
+    let _ = app.update(react());
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::PickEmoji("🎉".into()));
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::ToggleReaction { message_id, emoji }]
+            if message_id == "m1" && emoji == "🎉"
+    ));
+    assert!(picker(&app).is_none());
+    assert_eq!(palette(&app), None);
+
+    // Closing the quick reactions closes the picker with them.
+    let _ = app.update(Message::ToggleReactionPicker("m1".into()));
+    let _ = app.update(react());
+    let _ = app.update(Message::ToggleReactionPicker("m1".into()));
+    assert!(picker(&app).is_none());
+
+    // So does deleting the message.
+    let _ = app.update(Message::ToggleReactionPicker("m1".into()));
+    let _ = app.update(react());
+    assert!(picker(&app).is_some());
+    let _ = app.update(core_update(ClientUpdate::ChatEvent(ChatEvent {
+        event: Some(chat_event::Event::MessageDeleted(MessageDeleted {
+            message_id: "m1".into(),
+            channel_id: "general".into(),
+        })),
+    })));
+    assert!(picker(&app).is_none());
+    assert!(sent_commands(&mut rx).is_empty());
 }

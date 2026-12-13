@@ -16,9 +16,7 @@ use crate::COMPOSER_INPUT_ID;
 use crate::attachments::{self, ImageCache, PendingUploads, SaveState};
 use crate::chat::{ChatStore, MESSAGE_PAGE_LIMIT};
 use crate::message::{ActiveStage, Message, ServerSettingsPage};
-use crate::state::{
-    ClipIconTarget, ConnectedServerState, EntmootApp, LocalVideoState, MentionPicker,
-};
+use crate::state::{ConnectedServerState, EntmootApp, LocalVideoState, MentionPicker};
 use crate::stats::Counter;
 use crate::subscription::parse_markdown;
 
@@ -233,6 +231,7 @@ impl EntmootApp {
                     soundboard_filter_input: String::new(),
                     soundboard_name_input: String::new(),
                     soundboard_emoji_input: String::new(),
+                    emoji_picker: None,
                     soundboard_pending_file: None,
                     soundboard_uploading: false,
                     last_soundboard_played: None,
@@ -930,16 +929,12 @@ impl EntmootApp {
             }
             ClientUpdate::SoundboardUpdated(sounds) => {
                 if let Some(conn) = self.connected.as_mut() {
-                    // A clip deleted while being renamed takes its name field and emoji
-                    // picker with it.
+                    // A clip deleted while being renamed takes its name field with it (and its
+                    // emoji picker, in `close_hidden_emoji_picker`).
                     if let Some(settings) = conn.server_settings.as_mut() {
                         settings
                             .clip_rename
                             .take_if(|rename| !sounds.iter().any(|s| s.id == rename.sound_id));
-                        settings.clip_icon_picker.take_if(|picker| {
-                            matches!(&picker.target, ClipIconTarget::Clip(sound_id)
-                                if !sounds.iter().any(|s| &s.id == sound_id))
-                        });
                     }
                     conn.soundboard_sounds = sounds;
                 }

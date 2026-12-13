@@ -141,7 +141,9 @@ pub(crate) fn connected_window_event(
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(keyboard::key::Named::Escape),
             ..
-        }) => Some(Message::EscapePressed),
+        }) => Some(Message::EscapePressed {
+            captured: status == event::Status::Captured,
+        }),
         // Text fields ignore these keys, so they come through while typing in the composer.
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(named),

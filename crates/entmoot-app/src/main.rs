@@ -48,7 +48,7 @@ pub(crate) use message::{
 #[cfg(test)]
 pub(crate) use state::FullscreenState;
 pub(crate) use state::{
-    ClipIconPicker, ClipIconTarget, ClipRename, ConfirmRemoval, ConnectedServerState, EntmootApp,
+    ClipRename, ConfirmRemoval, ConnectedServerState, EmojiPicker, EmojiTarget, EntmootApp,
     LocalVideoState, ServerSettings,
 };
 
@@ -59,8 +59,8 @@ pub(crate) const COMPOSER_INPUT_ID: Id = Id::new("chat-composer");
 pub(crate) const CHANNEL_NAME_INPUT_ID: Id = Id::new("channel-name-input");
 /// Name field of the soundboard clip being renamed in Server Settings, focused when it opens.
 pub(crate) const CLIP_RENAME_INPUT_ID: Id = Id::new("clip-rename-input");
-/// The search field of the clip icon picker, focused when it opens.
-pub(crate) const CLIP_ICON_SEARCH_ID: Id = Id::new("clip-icon-search");
+/// The search field of the emoji picker, focused when it opens.
+pub(crate) const EMOJI_SEARCH_ID: Id = Id::new("emoji-search");
 
 /// Initial logical size of the main Entmoot window.
 pub(crate) const MAIN_WINDOW_SIZE: Size = Size::new(1180.0, 760.0);

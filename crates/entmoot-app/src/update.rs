@@ -30,7 +30,7 @@ use crate::mentions;
 use crate::message::{ActiveStage, Message, ServerSettingsPage};
 use crate::state::{ConfirmRemoval, DEFAULT_INVITE_EXPIRY_SECS, EntmootApp, VoiceUserDrag};
 use crate::{
-    CHANNEL_NAME_INPUT_ID, CLIP_ICON_SEARCH_ID, CLIP_RENAME_INPUT_ID, COMPOSER_INPUT_ID,
+    CHANNEL_NAME_INPUT_ID, CLIP_RENAME_INPUT_ID, COMPOSER_INPUT_ID, EMOJI_SEARCH_ID,
     RESTART_AFTER_EXIT, emoji,
 };
 
@@ -38,6 +38,7 @@ impl EntmootApp {
     /// Applies one [`Message`] and reconciles video-stage layout, fullscreen, and popout state.
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
         let mut tasks = vec![self.handle_message(message)];
+        self.close_hidden_emoji_picker();
         let active_tracks = self.active_video_tracks();
         self.video_stage.reconcile(&active_tracks);
 
@@ -433,8 +434,11 @@ impl EntmootApp {
                 }
             }
             Message::MentionKey(key) => return self.handle_mention_key(key),
-            Message::EscapePressed => {
+            Message::EscapePressed { captured } => {
                 if let Some(conn) = self.connected.as_mut() {
+                    if captured {
+                        conn.emoji_picker = None;
+                    }
                     if conn.image_viewer.take().is_some() {
                         self.sync_images();
                     } else {
@@ -790,29 +794,29 @@ impl EntmootApp {
                     settings.clip_rename = None;
                 }
             }
-            Message::ToggleClipIconPicker(target) => {
-                if self.toggle_clip_icon_picker(target) {
-                    return operation::focus(CLIP_ICON_SEARCH_ID);
+            Message::ToggleEmojiPicker(target) => {
+                if self.toggle_emoji_picker(target) {
+                    return operation::focus(EMOJI_SEARCH_ID);
                 }
             }
-            Message::ClipIconTabPicked(tab) => {
-                if let Some(picker) = self.clip_icon_picker_mut() {
+            Message::EmojiTabPicked(tab) => {
+                if let Some(picker) = self.emoji_picker_mut() {
                     picker.tab = tab;
                     picker.search.clear();
                 }
             }
-            Message::ClipIconSearchChanged(search) => {
-                if let Some(picker) = self.clip_icon_picker_mut() {
+            Message::EmojiSearchChanged(search) => {
+                if let Some(picker) = self.emoji_picker_mut() {
                     picker.search = search;
                 }
             }
-            Message::PickClipIcon(emoji) => self.pick_clip_icon(&emoji),
-            Message::SubmitClipIconSearch => {
+            Message::PickEmoji(emoji) => return self.pick_emoji(&emoji),
+            Message::SubmitEmojiSearch => {
                 let first = self
-                    .clip_icon_picker_mut()
+                    .emoji_picker_mut()
                     .and_then(|picker| emoji::search(&picker.search).first().copied());
                 if let Some(first) = first {
-                    self.pick_clip_icon(first);
+                    return self.pick_emoji(first);
                 }
             }
             Message::PlaySoundboardSound(sound_id) => {
@@ -1036,10 +1040,7 @@ impl EntmootApp {
                         || std::mem::take(&mut conn.soundboard_open)
                         || std::mem::take(&mut conn.confirm_leave)
                         || std::mem::take(&mut conn.server_menu_open)
-                        || conn
-                            .server_settings
-                            .as_mut()
-                            .is_some_and(|settings| settings.clip_icon_picker.take().is_some())
+                        || conn.emoji_picker.take().is_some()
                         || conn
                             .server_settings
                             .as_mut()
