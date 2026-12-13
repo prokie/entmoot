@@ -1,12 +1,12 @@
 //! Server dropdown menu, join/saved-server panel, and leave/remove confirmation dialogs.
 
 use entmoot_client_core::SavedServer;
-use iced::widget::{Row, Space, button, column, container, image, row, text, text_input, tooltip};
+use iced::widget::{Space, button, column, container, image, row, text, text_input, tooltip};
 use iced::{Alignment, Element, Font, Length};
 
 use super::icons::{self, Icon};
 use super::{SIDEBAR_PADDING, SIDEBAR_WIDTH, menu_divider, menu_item, with_tooltip};
-use crate::{ConnectedServerState, EntmootApp, Message, ServerSettingsPage, theme};
+use crate::{ConnectedServerState, EntmootApp, Message, ServerSettingsPage, SettingsPage, theme};
 
 impl EntmootApp {
     /// The menu under the sidebar's server name, for quick actions: the server's address,
@@ -192,42 +192,27 @@ impl EntmootApp {
             None => "Connect".to_string(),
         };
 
+        let has_uri = !self.invite_uri_input.trim().is_empty();
         let mut connect_btn = button(text(connect_label).size(14))
             .padding([10, 18])
-            .style(theme::toggle_button(false, true));
-        if self.connecting_target.is_none() {
+            .style(theme::toggle_button(false, has_uri));
+        if has_uri && self.connecting_target.is_none() {
             connect_btn = connect_btn.on_press(Message::ConnectSubmitted);
         }
 
-        let mut join_header = Row::new().spacing(12).align_y(Alignment::Center);
-        if let Some(handle) = &self.brand_icon {
-            join_header = join_header.push(image(handle.clone()).width(40).height(40));
-        }
-        join_header = join_header.push(
-            column![
-                text("Join a Self-Hosted Entmoot Server")
-                    .size(22)
-                    .color(theme::TEXT_PRIMARY),
-                text(
-                    "Paste an entmoot:// invite URI (with TOFU TLS fingerprint) or pick a saved server."
-                )
+        let join_header = column![
+            text("Join a Server").size(22).color(theme::TEXT_PRIMARY),
+            text("Paste an invite link or enter a server address.")
                 .size(13)
                 .color(theme::TEXT_MUTED),
-            ]
-            .spacing(2),
-        );
+        ]
+        .spacing(2);
 
+        let name = self.display_name_input.trim();
+        let name_label = if name.is_empty() { "Ent" } else { name };
         let mut card = column![
             join_header,
             Space::new().height(8),
-            text("Display Name").size(12).color(theme::TEXT_MUTED),
-            text_input("Your display name", &self.display_name_input)
-                .on_input(Message::DisplayNameChanged)
-                .padding(10),
-            text("Avatar").size(12).color(theme::TEXT_MUTED),
-            self.view_avatar_picker(
-                "Shown on every server you join. The middle square of the image is used.",
-            ),
             text("Server / Invite URI")
                 .size(12)
                 .color(theme::TEXT_MUTED),
@@ -237,9 +222,23 @@ impl EntmootApp {
             )
             .on_input(Message::InviteUriChanged)
             .on_submit(Message::ConnectSubmitted)
-            .padding(10),
+            .size(13)
+            .font(Font::MONOSPACE)
+            .padding([6, 10]),
             Space::new().height(4),
-            connect_btn,
+            row![
+                self.own_avatar_view(name_label, 24.0),
+                text("Joining as").size(12).color(theme::TEXT_MUTED),
+                text(name_label).size(12).color(theme::TEXT_PRIMARY),
+                button(text("Edit").size(12))
+                    .padding(0)
+                    .style(theme::copyable_text_button)
+                    .on_press(Message::ShowSettingsPage(SettingsPage::Profile)),
+                Space::new().width(Length::Fill),
+                connect_btn,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         ]
         .spacing(8);
 
@@ -254,6 +253,7 @@ impl EntmootApp {
                         Space::new().width(Length::Fill),
                         text(format!("{}:{}", srv.host, srv.port))
                             .size(12)
+                            .font(Font::MONOSPACE)
                             .color(theme::TEXT_MUTED),
                     ]
                     .align_y(Alignment::Center),
@@ -262,14 +262,21 @@ impl EntmootApp {
                 .padding([8, 12])
                 .style(theme::channel_button(false))
                 .on_press(Message::ConnectSavedServer(idx));
-                // A connected server is left with Leave Server instead.
-                let mut remove = button(text("✕").size(13))
-                    .padding([4, 8])
-                    .style(theme::subtle_action_button);
+                let mut server_row = row![connect].spacing(4).align_y(Alignment::Center);
                 if !self.is_connected_to(srv) {
-                    remove = remove.on_press(Message::ShowRemoveSavedServer(idx));
+                    server_row = server_row.push(
+                        button(text("✕").size(13))
+                            .padding([4, 8])
+                            .style(theme::ghost_danger_button)
+                            .on_press(Message::ShowRemoveSavedServer(idx)),
+                    );
                 }
-                card = card.push(row![connect, remove].spacing(4).align_y(Alignment::Center));
+                card = card.push(
+                    container(server_row)
+                        .padding(4)
+                        .width(Length::Fill)
+                        .style(theme::card_style),
+                );
             }
         }
 

@@ -612,6 +612,24 @@ fn a_saved_server_is_removed_without_connecting() {
 }
 
 #[test]
+fn a_saved_server_cannot_be_removed_after_connecting_to_it() {
+    let (mut app, _) = EntmootApp::boot();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+    let _ = app.update(connected_to("10.0.0.1"));
+    sent_commands(&mut rx);
+
+    let _ = app.update(Message::ShowRemoveSavedServer(1));
+    assert!(app.confirm_remove_saved.is_some());
+
+    let _ = app.update(connected_to("10.0.0.2"));
+    sent_commands(&mut rx);
+    let _ = app.update(Message::ConfirmRemoveSavedServer);
+    assert!(sent_commands(&mut rx).is_empty());
+    assert!(app.confirm_remove_saved.is_none());
+}
+
+#[test]
 fn the_background_server_is_dropped_when_its_call_ends() {
     let (mut app, _) = EntmootApp::boot();
     let (tx, mut rx) = mpsc::unbounded_channel();

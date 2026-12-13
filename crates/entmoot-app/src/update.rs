@@ -350,7 +350,9 @@ impl EntmootApp {
                 self.confirm_remove_saved = None;
             }
             Message::ConfirmRemoveSavedServer => {
-                if let Some(srv) = self.confirm_remove_saved.take() {
+                if let Some(srv) = self.confirm_remove_saved.take()
+                    && !self.is_connected_to(&srv)
+                {
                     self.send_cmd(ClientCommand::RemoveSavedServer {
                         host: srv.host,
                         port: srv.port,
