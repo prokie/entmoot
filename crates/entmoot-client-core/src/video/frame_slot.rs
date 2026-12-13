@@ -1,9 +1,12 @@
 //! Latest-frame handoff from video decode (or preview) threads to the UI renderer.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use entmoot_video::VideoFrame;
+
+use super::timing::WorstGap;
 
 /// Decoded NV12 video frame snapshot shared between the viewer decode thread and the UI GPU shader.
 #[derive(Debug, Clone)]
@@ -30,6 +33,44 @@ pub struct VideoFrameSlot {
     inner: Arc<RwLock<Option<Arc<DecodedVideoFrame>>>>,
     generation: Arc<AtomicU64>,
     reads: Arc<AtomicU64>,
+    shown: Arc<Mutex<ShownFrames>>,
+}
+
+/// What the renderer has drawn from a [`VideoFrameSlot`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ShownFrameStats {
+    /// Frames drawn at least once.
+    pub(crate) frames: u64,
+    /// Largest gap between drawn frames over the last second of frames; `None` until a second
+    /// has passed.
+    pub(crate) worst_gap: Option<Duration>,
+}
+
+/// Running record of the frames the renderer has drawn.
+#[derive(Debug, Default)]
+struct ShownFrames {
+    /// Generation of the newest frame drawn.
+    generation: u64,
+    stats: ShownFrameStats,
+    /// When the first frame was drawn: the clock `gaps` measures on.
+    epoch: Option<Instant>,
+    gaps: WorstGap,
+}
+
+impl ShownFrames {
+    /// Notes that the renderer read frame `generation` at `now`; only its first read counts.
+    fn record(&mut self, generation: u64, now: Instant) {
+        if generation <= self.generation {
+            return;
+        }
+        self.generation = generation;
+        self.stats.frames += 1;
+        let epoch = *self.epoch.get_or_insert(now);
+        let at_us = u64::try_from(now.duration_since(epoch).as_micros()).unwrap_or(u64::MAX);
+        if let Some(worst) = self.gaps.record(at_us) {
+            self.stats.worst_gap = Some(worst);
+        }
+    }
 }
 
 impl VideoFrameSlot {
@@ -54,9 +95,24 @@ impl VideoFrameSlot {
     }
 
     /// Returns the most recently decoded frame (cheap `Arc::clone`), or `None` before the first IDR.
+    ///
+    /// The renderer calls this on every redraw, so the first read of each frame counts it as
+    /// shown in the stream's telemetry. A frame replaced before any read was never on screen.
     pub fn latest(&self) -> Option<Arc<DecodedVideoFrame>> {
         self.reads.fetch_add(1, Ordering::Relaxed);
-        self.inner.read().ok().and_then(|g| g.clone())
+        let frame = self.inner.read().ok().and_then(|g| g.clone())?;
+        if let Ok(mut shown) = self.shown.lock() {
+            shown.record(frame.generation, Instant::now());
+        }
+        Some(frame)
+    }
+
+    /// How many frames the renderer has drawn, and the worst gap between them lately.
+    pub(crate) fn shown_stats(&self) -> ShownFrameStats {
+        self.shown
+            .lock()
+            .map(|shown| shown.stats)
+            .unwrap_or_default()
     }
 
     /// Number of [`Self::latest`] calls so far. A producer can skip work while this stops
@@ -94,5 +150,45 @@ mod tests {
         let latest = slot.latest().expect("second frame should replace first");
         assert_eq!(latest.width, 640);
         assert_eq!(latest.generation, 2);
+    }
+
+    #[test]
+    fn frames_count_as_shown_once_and_only_if_read() {
+        let slot = VideoFrameSlot::new();
+        slot.publish(VideoFrame::new_nv12(64, 32, 0));
+        slot.latest();
+        slot.latest();
+        assert_eq!(
+            slot.shown_stats().frames,
+            1,
+            "a frame read twice is shown once"
+        );
+
+        // Two frames published between reads: the first is replaced unseen.
+        slot.publish(VideoFrame::new_nv12(64, 32, 1));
+        slot.publish(VideoFrame::new_nv12(64, 32, 2));
+        slot.latest();
+        assert_eq!(slot.shown_stats().frames, 2);
+    }
+
+    #[test]
+    fn shown_frames_report_the_worst_gap_each_second() {
+        let t0 = Instant::now();
+        let mut shown = ShownFrames::default();
+        let mut at = t0;
+        for generation in 1..=62 {
+            at += if generation == 20 {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(16)
+            };
+            shown.record(generation, at);
+        }
+        assert_eq!(shown.stats.frames, 62);
+        assert_eq!(shown.stats.worst_gap, Some(Duration::from_millis(100)));
+
+        // A frame read again doesn't count.
+        shown.record(62, at + Duration::from_secs(5));
+        assert_eq!(shown.stats.frames, 62);
     }
 }

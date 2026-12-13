@@ -31,6 +31,21 @@ pub enum Counter {
     WebcamCaptured,
     /// Frames decoded for a watched video track.
     WatchFrames(u32),
+    /// Frames of a watched video track drawn on screen.
+    WatchShown(u32),
+    /// Encoded bytes received for a watched video track.
+    WatchBytes(u32),
+}
+
+impl Counter {
+    /// The counters kept for watched video track `track_id`.
+    pub fn watching(track_id: u32) -> [Self; 3] {
+        [
+            Self::WatchFrames(track_id),
+            Self::WatchShown(track_id),
+            Self::WatchBytes(track_id),
+        ]
+    }
 }
 
 /// Turns cumulative counters into per-second rates, each averaged over about [`WINDOW`].

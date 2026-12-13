@@ -7,6 +7,7 @@
 mod config;
 mod frame_slot;
 mod publish;
+mod timing;
 mod viewer;
 
 use std::collections::HashMap;
@@ -80,7 +81,7 @@ pub struct VideoPublishTelemetry {
 }
 
 /// Live telemetry snapshot for a single watched remote video stream.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct VideoViewerTelemetry {
     /// SFU-assigned video track ID.
     pub track_id: u32,
@@ -96,6 +97,28 @@ pub struct VideoViewerTelemetry {
     pub frames_decoded: u64,
     /// Frames discarded due to unsynced mid-GOP arrival, stale GOPs, or decode errors.
     pub frames_dropped: u64,
+    /// Cumulative decoded frames the UI drew at least once. The rest were replaced by a newer
+    /// frame before the next redraw, so they never reached the screen.
+    pub frames_shown: u64,
+    /// Cumulative encoded bytes received for the track.
+    pub bytes_received: u64,
+    /// Cumulative keyframes received (each starts a GOP).
+    pub keyframes_received: u64,
+    /// Cumulative keyframe requests (PLIs) sent to recover from a lost frame or a decode error.
+    pub recovery_requests: u64,
+    /// Average time a received frame waited for the decoder, in ms.
+    pub queue_ms: f32,
+    /// Average time to decode a frame, including copying it out of GPU memory, in ms.
+    pub decode_ms: f32,
+    /// RFC 3550 interarrival jitter: how far the spacing of frames' arrivals strays from the
+    /// spacing of their capture timestamps, in ms.
+    pub jitter_ms: f32,
+    /// Largest gap between the sender's capture timestamps over the last second of frames, in
+    /// ms; `None` until a second has been measured.
+    pub sender_worst_gap_ms: Option<f32>,
+    /// Largest gap between frames the UI drew over the last second of frames, in ms; `None`
+    /// until a second has been measured.
+    pub shown_worst_gap_ms: Option<f32>,
     /// Latest received GOP ID (if any).
     pub latest_gop_id: Option<u32>,
 }

@@ -12,7 +12,7 @@ use crate::stats::{Counter, format_bitrate};
 use crate::video_stage::{FILMSTRIP_TILE_HEIGHT, FILMSTRIP_TILE_WIDTH, VideoLayout, grid_columns};
 use crate::video_tile::VideoTile;
 use crate::{ConnectedServerState, EntmootApp, LocalVideoState, Message, theme};
-use entmoot_client_core::VideoFrameSlot;
+use entmoot_client_core::{VideoFrameSlot, VideoViewerTelemetry};
 use entmoot_proto::wire::{VideoStreamInfo, VideoStreamKind};
 use iced::widget::{
     Column, Row, Space, button, column, container, hover, mouse_area, responsive, row, scrollable,
@@ -122,22 +122,11 @@ impl EntmootApp {
             let badge = match telemetry {
                 Some(t) if t.frames_decoded > 0 && !self.show_stream_info => None,
                 Some(t) if t.frames_decoded > 0 => {
-                    let fps = self.rates.rate(Counter::WatchFrames(track_id));
                     let codec = stream_info.map(|info| codec_label(info.codec()));
-                    let mut details = vec![("Resolution", format!("{}×{}", t.width, t.height))];
-                    if let Some(codec) = codec {
-                        details.push(("Codec", codec.to_string()));
-                    }
-                    details.push(("Decoder", t.backend_label.clone()));
-                    details.push((
-                        "Frame rate",
-                        fps.map_or_else(|| "–".to_string(), |fps| format!("{fps:.0} fps")),
-                    ));
-                    details.push(("Dropped", t.frames_dropped.to_string()));
                     Some(TileBadge {
                         label: format_badge(t.height, stream_info.map(|info| info.fps_num), codec),
                         live: true,
-                        details,
+                        details: self.watch_details(t, codec),
                     })
                 }
                 _ => Some(TileBadge {
@@ -217,6 +206,63 @@ impl EntmootApp {
                 .copied()
                 .unwrap_or(false),
         })
+    }
+
+    /// The Stream Stats rows of a watched stream, in pipeline order: what arrives, how long it
+    /// waits and decodes, and what reaches the screen.
+    fn watch_details(
+        &self,
+        t: &VideoViewerTelemetry,
+        codec: Option<&str>,
+    ) -> Vec<(&'static str, String)> {
+        let [frames, shown, bytes] = Counter::watching(t.track_id);
+        let rate = |counter| {
+            self.rates
+                .rate(counter)
+                .map_or_else(|| "–".to_string(), |r| format!("{r:.0}"))
+        };
+        let ms =
+            |value: Option<f32>| value.map_or_else(|| "–".to_string(), |v| format!("{v:.0} ms"));
+        let mut details = vec![("Resolution", format!("{}×{}", t.width, t.height))];
+        if let Some(codec) = codec {
+            details.push(("Codec", codec.to_string()));
+        }
+        details.push(("Decoder", t.backend_label.clone()));
+        details.push((
+            "Bitrate",
+            self.rates
+                .rate(bytes)
+                .map_or_else(|| "–".to_string(), |b| format_bitrate(b * 8.0)),
+        ));
+        details.push(("Jitter", format!("{:.1} ms", t.jitter_ms)));
+        // Delay we add: waiting for the decoder (a backlog), then decoding.
+        details.push((
+            "Frame time",
+            format!("queue {:.1} + decode {:.1} ms", t.queue_ms, t.decode_ms),
+        ));
+        // Frames decoded but replaced before a redraw never reach the screen.
+        details.push((
+            "Frame rate",
+            format!("{} fps decoded, {} shown", rate(frames), rate(shown)),
+        ));
+        // A stall on screen the sender's timestamps don't have came from the network or us.
+        details.push((
+            "Frame gaps",
+            format!(
+                "worst {} (sender {})",
+                ms(t.shown_worst_gap_ms),
+                ms(t.sender_worst_gap_ms)
+            ),
+        ));
+        details.push((
+            "Keyframes",
+            format!(
+                "{} ({} requested)",
+                t.keyframes_received, t.recovery_requests
+            ),
+        ));
+        details.push(("Dropped", t.frames_dropped.to_string()));
+        details
     }
 
     /// The badge of our own `source` stream: its format, and the encoder's live stats.
@@ -973,7 +1019,6 @@ fn fit(space: Size, aspect: f32) -> (f32, f32) {
 mod tests {
     use super::*;
     use crate::tests::{connected_app, watching};
-    use entmoot_client_core::VideoViewerTelemetry;
 
     /// The badge of the one watched stream.
     fn tile_badge(app: &EntmootApp) -> Option<TileBadge> {
@@ -994,13 +1039,17 @@ mod tests {
             7,
             VideoViewerTelemetry {
                 track_id: 7,
-                codec: None,
                 backend_label: "av1".into(),
                 width: 1920,
                 height: 1080,
                 frames_decoded: 1,
-                frames_dropped: 0,
+                keyframes_received: 3,
+                recovery_requests: 1,
+                decode_ms: 4.3,
+                shown_worst_gap_ms: Some(50.0),
+                sender_worst_gap_ms: Some(17.0),
                 latest_gop_id: Some(1),
+                ..VideoViewerTelemetry::default()
             },
         );
         assert_eq!(tile_badge(&app), None, "details start hidden");
@@ -1009,7 +1058,19 @@ mod tests {
         let badge = tile_badge(&app).unwrap();
         assert_eq!(badge.label, "1080p");
         assert!(badge.live);
-        assert!(badge.details.contains(&("Decoder", "av1".to_string())));
+        for row in [
+            ("Decoder", "av1"),
+            ("Frame time", "queue 0.0 + decode 4.3 ms"),
+            ("Frame rate", "– fps decoded, – shown"),
+            ("Frame gaps", "worst 50 ms (sender 17 ms)"),
+            ("Keyframes", "3 (1 requested)"),
+        ] {
+            assert!(
+                badge.details.contains(&(row.0, row.1.to_string())),
+                "{row:?} in {:?}",
+                badge.details
+            );
+        }
     }
 
     #[test]

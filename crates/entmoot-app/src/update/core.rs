@@ -583,11 +583,10 @@ impl EntmootApp {
                         .sample(Counter::WebcamCaptured, webcam.frames_captured, now);
                 }
                 for (track_id, watching) in &snap.watching {
-                    self.rates.sample(
-                        Counter::WatchFrames(*track_id),
-                        watching.frames_decoded,
-                        now,
-                    );
+                    let [frames, shown, bytes] = Counter::watching(*track_id);
+                    self.rates.sample(frames, watching.frames_decoded, now);
+                    self.rates.sample(shown, watching.frames_shown, now);
+                    self.rates.sample(bytes, watching.bytes_received, now);
                 }
                 self.video_telemetry = snap;
             }
@@ -695,7 +694,9 @@ impl EntmootApp {
                 if let Some(conn) = self.voice_server_mut() {
                     conn.watched_streams.retain(|(id, _)| *id != track_id);
                 }
-                self.rates.forget(Counter::WatchFrames(track_id));
+                for counter in Counter::watching(track_id) {
+                    self.rates.forget(counter);
+                }
             }
             ClientUpdate::InviteCreated { uri } => {
                 if self

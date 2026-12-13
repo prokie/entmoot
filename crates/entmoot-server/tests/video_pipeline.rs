@@ -294,6 +294,13 @@ async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audi
         .get(&stream_info.video_track_id)
         .expect("viewer telemetry should include watched track");
     assert!(bob_track_stats.frames_decoded >= 4);
+    assert!(bob_track_stats.bytes_received > 0);
+    assert!(bob_track_stats.keyframes_received >= 1);
+    assert!(bob_track_stats.decode_ms > 0.0);
+    assert!(
+        bob_track_stats.frames_shown >= 1,
+        "the test read the slot, so a frame counts as shown"
+    );
     assert_eq!(bob_track_stats.width, width);
     assert_eq!(bob_track_stats.height, height);
 

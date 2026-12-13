@@ -1,7 +1,7 @@
 //! Opt-in viewing of remote video streams: GOP stream receive → decode → [`VideoFrameSlot`].
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -15,6 +15,7 @@ use tracing::{debug, info, warn};
 
 use crate::client::{VideoGopReceiver, VideoStreamTransport};
 
+use super::timing::{ArrivalJitter, WorstGap, average_ms, store_us, update_average_us};
 use super::{VideoEngineError, VideoFrameSlot, VideoViewerTelemetry};
 
 /// Minimum delay between consecutive automatic recovery PLI requests per watched track.
@@ -30,6 +31,8 @@ struct IncomingVideoUnit {
     gop_header: VideoGopHeader,
     frame_header: VideoFrameHeader,
     payload: Bytes,
+    /// When the frame was read off its GOP stream.
+    received_at: Instant,
 }
 
 struct WatchedTrackShared {
@@ -40,6 +43,16 @@ struct WatchedTrackShared {
     stop_flag: AtomicBool,
     frames_decoded: AtomicU64,
     frames_dropped: AtomicU64,
+    bytes_received: AtomicU64,
+    keyframes_received: AtomicU64,
+    recovery_requests: AtomicU64,
+    /// Running averages of the decode thread's stage times, in µs.
+    queue_avg_us: AtomicU32,
+    decode_avg_us: AtomicU32,
+    /// See [`VideoViewerTelemetry::jitter_ms`]; in µs.
+    jitter_us: AtomicU32,
+    /// See [`VideoViewerTelemetry::sender_worst_gap_ms`]; in µs, `0` until measured.
+    sender_worst_gap_us: AtomicU32,
     last_pli_ms: AtomicU64,
     started_at: Instant,
     pli_tx: tokio_mpsc::UnboundedSender<u32>,
@@ -60,7 +73,9 @@ impl WatchedTrackShared {
                 .compare_exchange(prev, target, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                let _ = self.pli_tx.send(self.track_id);
+                if self.pli_tx.send(self.track_id).is_ok() {
+                    self.recovery_requests.fetch_add(1, Ordering::Relaxed);
+                }
                 return;
             }
         }
@@ -98,6 +113,8 @@ impl WatchedTrackShared {
             .map(|g| g.clone())
             .unwrap_or((None, String::new(), 0, 0));
         let raw_gop = self.latest_gop_id.load(Ordering::Acquire);
+        let shown = self.frame_slot.shown_stats();
+        let sender_worst_gap_us = self.sender_worst_gap_us.load(Ordering::Relaxed);
         VideoViewerTelemetry {
             track_id: self.track_id,
             codec,
@@ -106,6 +123,16 @@ impl WatchedTrackShared {
             height,
             frames_decoded: self.frames_decoded.load(Ordering::Relaxed),
             frames_dropped: self.frames_dropped.load(Ordering::Relaxed),
+            frames_shown: shown.frames,
+            bytes_received: self.bytes_received.load(Ordering::Relaxed),
+            keyframes_received: self.keyframes_received.load(Ordering::Relaxed),
+            recovery_requests: self.recovery_requests.load(Ordering::Relaxed),
+            queue_ms: average_ms(&self.queue_avg_us),
+            decode_ms: average_ms(&self.decode_avg_us),
+            jitter_ms: average_ms(&self.jitter_us),
+            sender_worst_gap_ms: (sender_worst_gap_us != 0)
+                .then(|| sender_worst_gap_us as f32 / 1000.0),
+            shown_worst_gap_ms: shown.worst_gap.map(|gap| gap.as_secs_f32() * 1000.0),
             latest_gop_id: (raw_gop != NO_GOP_RECEIVED).then_some(raw_gop as u32),
         }
     }
@@ -174,6 +201,13 @@ impl VideoViewerManager {
             stop_flag: AtomicBool::new(false),
             frames_decoded: AtomicU64::new(0),
             frames_dropped: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(0),
+            keyframes_received: AtomicU64::new(0),
+            recovery_requests: AtomicU64::new(0),
+            queue_avg_us: AtomicU32::new(0),
+            decode_avg_us: AtomicU32::new(0),
+            jitter_us: AtomicU32::new(0),
+            sender_worst_gap_us: AtomicU32::new(0),
             last_pli_ms: AtomicU64::new(0),
             started_at: Instant::now(),
             pli_tx: self.pli_tx.clone(),
@@ -320,10 +354,17 @@ async fn receive_gop_stream(
                 if track.stop_flag.load(Ordering::Acquire) || !track.is_current_gop(header.gop_id) {
                     break;
                 }
+                track
+                    .bytes_received
+                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                if frame_header.flags & VideoFrameHeader::FLAG_KEYFRAME != 0 {
+                    track.keyframes_received.fetch_add(1, Ordering::Relaxed);
+                }
                 let unit = IncomingVideoUnit {
                     gop_header: header,
                     frame_header,
                     payload,
+                    received_at: Instant::now(),
                 };
                 match track.pkt_tx.try_send(unit) {
                     Ok(()) => {}
@@ -360,6 +401,8 @@ fn run_video_decode_loop(
     let mut decoder: Option<FfmpegVideoDecoder> = None;
     let mut synced_gop_id: Option<u32> = None;
     let mut decoded_out: Vec<VideoFrame> = Vec::with_capacity(2);
+    let mut jitter = ArrivalJitter::default();
+    let mut sender_gaps = WorstGap::default();
 
     while !shared.stop_flag.load(Ordering::Acquire) {
         let unit = match pkt_rx.recv_timeout(Duration::from_millis(25)) {
@@ -374,6 +417,20 @@ fn run_video_decode_loop(
         if !shared.is_current_gop(gop_hdr.gop_id) {
             shared.frames_dropped.fetch_add(1, Ordering::Relaxed);
             continue;
+        }
+
+        let arrival_us = u64::try_from(
+            unit.received_at
+                .saturating_duration_since(shared.started_at)
+                .as_micros(),
+        )
+        .unwrap_or(u64::MAX);
+        store_us(
+            &shared.jitter_us,
+            jitter.record(arrival_us, frame_hdr.pts_us),
+        );
+        if let Some(worst) = sender_gaps.record(frame_hdr.pts_us) {
+            store_us(&shared.sender_worst_gap_us, worst);
         }
 
         let is_keyframe = (frame_hdr.flags & VideoFrameHeader::FLAG_KEYFRAME) != 0;
@@ -432,7 +489,14 @@ fn run_video_decode_loop(
         };
 
         decoded_out.clear();
-        match dec.decode(&unit.payload, frame_hdr.pts_us, &mut decoded_out) {
+        let decode_start = Instant::now();
+        update_average_us(
+            &shared.queue_avg_us,
+            decode_start.saturating_duration_since(unit.received_at),
+        );
+        let decoded = dec.decode(&unit.payload, frame_hdr.pts_us, &mut decoded_out);
+        update_average_us(&shared.decode_avg_us, decode_start.elapsed());
+        match decoded {
             Ok(()) => {
                 for frame in decoded_out.drain(..) {
                     shared.frame_slot.publish(frame);

@@ -20,6 +20,7 @@ use tracing::{debug, info, warn};
 
 use crate::client::{VideoGopSender, VideoStreamTransport, VoiceDatagramTransport};
 
+use super::timing::{average_ms, update_average_us};
 use super::{VideoEngineError, VideoFrameSlot, VideoPublishTelemetry, compute_encode_dimensions};
 
 /// Bounding box for local screen-share preview frames (downscaled to fit, keeping the aspect).
@@ -140,10 +141,6 @@ impl VideoPublishControl {
             audio_packets_sent: self.shared.audio_packets_sent.load(Ordering::Relaxed),
         }
     }
-}
-
-fn average_ms(avg_us: &AtomicU32) -> f32 {
-    avg_us.load(Ordering::Relaxed) as f32 / 1000.0
 }
 
 /// Active screen/game video publisher owning capture → encode, QUIC GOP TX, and optional stereo
@@ -366,19 +363,6 @@ impl FramePacer {
         // After a pause (a static screen) the grid is far behind: restart it from `at`.
         self.next_due = Some(next_slot.max(at + self.interval - self.early));
     }
-}
-
-/// Folds `sample` into the running average in `avg_us` (about the last 16 frames). Only the
-/// encode thread writes it.
-fn update_average_us(avg_us: &AtomicU32, sample: Duration) {
-    let sample = u32::try_from(sample.as_micros()).unwrap_or(u32::MAX);
-    let old = avg_us.load(Ordering::Relaxed);
-    let new = if old == 0 {
-        sample
-    } else {
-        old - old / 16 + sample / 16
-    };
-    avg_us.store(new, Ordering::Relaxed);
 }
 
 /// How long a new capture size must hold before the encoder switches to it.
