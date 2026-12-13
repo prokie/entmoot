@@ -24,6 +24,11 @@ const CLIENT_PLI_MIN_INTERVAL_MS: u64 = 400;
 /// Upper bound for reading an incoming GOP stream's header after the stream is accepted.
 const GOP_HEADER_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long an interrupted GOP stream waits for a newer GOP before asking for a keyframe. The
+/// SFU resets a GOP stream as soon as a newer one starts, and the reset can arrive before the
+/// newer stream's header has been read.
+const SUPERSEDED_GOP_GRACE: Duration = Duration::from_millis(250);
+
 /// Sentinel value indicating no GOP has been received yet on a watched track.
 const NO_GOP_RECEIVED: u64 = u64::MAX;
 
@@ -378,6 +383,8 @@ async fn receive_gop_stream(
             }
             Ok(None) => break,
             Err(e) => {
+                // A newer GOP superseding this one needs no keyframe: it starts with one.
+                tokio::time::sleep(SUPERSEDED_GOP_GRACE).await;
                 if !track.stop_flag.load(Ordering::Acquire) && track.is_current_gop(header.gop_id) {
                     debug!(
                         track_id = header.track_id,

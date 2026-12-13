@@ -12,7 +12,7 @@ use entmoot_client_core::{
     AttachedStreamAudio, ClientIdentity, ClientSession, ServerEvent, VideoPublishEngine,
     VideoPublishStartParams, VideoViewerManager, capabilities_to_proto, proto_codec_from_video,
 };
-use entmoot_proto::media::{AudioPacketHeader, VideoGopHeader};
+use entmoot_proto::media::{AudioPacketHeader, VideoFrameHeader, VideoGopHeader};
 use entmoot_proto::wire::{
     ChannelKind, ClientCapabilities, StartVideoStreamRequest, VideoStreamKind, voice_room_event,
 };
@@ -465,4 +465,147 @@ async fn end_to_end_webcam_yuyv_publish_and_screen_coexistence() {
     alice.close().await;
     bob.close().await;
     server.shutdown().await;
+}
+
+/// The SFU resets a viewer's GOP stream once a newer GOP supersedes it, and that reset can reach
+/// the viewer before the newer stream's header. It isn't a lost stream: asking for a keyframe
+/// would make the sender encode a needless one, starting another GOP that can race the same way.
+#[tokio::test]
+async fn superseded_gop_resets_do_not_request_keyframes() {
+    let caps = probe_capabilities();
+    let Some(probed_enc) = caps.encoders.first() else {
+        // Host FFmpeg has no working encoders; skip gracefully.
+        return;
+    };
+
+    let server = TestServer::start("SupersededGop").await;
+    let (mut alice, mut bob) = connect_pair(&server, capabilities_to_proto(&caps)).await;
+    let channels = alice.list_channels().await.unwrap();
+    let voice_channel = first_channel(&channels, ChannelKind::ChannelVoice);
+    let _ = alice
+        .join_voice(&voice_channel.id, true, false)
+        .await
+        .unwrap();
+    let _ = bob
+        .join_voice(&voice_channel.id, false, false)
+        .await
+        .unwrap();
+
+    let (width, height) = (320u32, 180u32);
+    let mut encoder = FfmpegVideoEncoder::open(VideoEncoderConfig {
+        codec: probed_enc.codec,
+        width,
+        height,
+        fps_num: 60,
+        bitrate_kbps: 2_500,
+        gop_secs: 2,
+        chroma_444: false,
+        prefer_hardware: true,
+    })
+    .unwrap();
+    let codec = encoder.codec();
+
+    // Two GOPs of two frames each.
+    let mut packets = Vec::new();
+    for i in 0..4u32 {
+        if i == 2 {
+            encoder.request_keyframe();
+        }
+        encoder
+            .encode(&synthetic_bgra_frame(width, height, i), &mut packets)
+            .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while packets.len() < 4 && Instant::now() < deadline {
+        encoder.poll(&mut packets).unwrap();
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(packets.len(), 4, "encoder should emit all four frames");
+    assert!(packets[0].is_keyframe && packets[2].is_keyframe);
+
+    let stream_info = alice
+        .start_video_stream(StartVideoStreamRequest {
+            kind: VideoStreamKind::VideoStreamScreen as i32,
+            codec: proto_codec_from_video(codec) as i32,
+            width,
+            height,
+            fps_num: 60,
+            chroma_444: false,
+            with_audio: false,
+        })
+        .await
+        .unwrap();
+    let track_id = stream_info.video_track_id;
+
+    let (pli_tx, mut pli_rx) = mpsc::unbounded_channel::<u32>();
+    let mut viewer = VideoViewerManager::new(bob.video_transport(), pli_tx, false);
+    viewer.watch_track(track_id).unwrap();
+    bob.subscribe_video(track_id, false).await.unwrap();
+
+    let decoded_at_least = |viewer: &VideoViewerManager, n: u64| {
+        viewer
+            .telemetry_snapshot()
+            .get(&track_id)
+            .is_some_and(|t| t.frames_decoded >= n)
+    };
+    let video = alice.video_transport();
+    let gop_header = |gop_id| VideoGopHeader {
+        codec,
+        layer_id: 0,
+        flags: VideoGopHeader::FLAG_SCREEN_SHARE,
+        track_id,
+        gop_id,
+        width: width as u16,
+        height: height as u16,
+        fps_num: 60,
+    };
+    let frame_header = |frame_idx, pkt: &entmoot_video::EncodedVideoPacket| VideoFrameHeader {
+        frame_idx,
+        flags: if pkt.is_keyframe {
+            VideoFrameHeader::FLAG_KEYFRAME
+        } else {
+            0
+        },
+        pts_us: pkt.pts_us,
+        payload_len: pkt.data.len() as u32,
+    };
+
+    let mut gop1 = video.open_gop_stream(gop_header(1)).await.unwrap();
+    for (idx, pkt) in packets[..2].iter().enumerate() {
+        gop1.send_frame(frame_header(idx as u16, pkt), &pkt.data)
+            .await
+            .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !decoded_at_least(&viewer, 2) && Instant::now() < deadline {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(decoded_at_least(&viewer, 2), "Bob should decode GOP 1");
+
+    // GOP 2 starts before GOP 1 is finished, as when the sender's FIN waits behind the new
+    // keyframe: the SFU resets Bob's GOP 1 stream.
+    let mut gop2 = video.open_gop_stream(gop_header(2)).await.unwrap();
+    for (idx, pkt) in packets[2..].iter().enumerate() {
+        gop2.send_frame(frame_header(idx as u16, pkt), &pkt.data)
+            .await
+            .unwrap();
+    }
+    gop2.finish();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !decoded_at_least(&viewer, 4) && Instant::now() < deadline {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(decoded_at_least(&viewer, 4), "Bob should decode GOP 2");
+
+    // Long enough for any recovery request to go out.
+    sleep(Duration::from_millis(600)).await;
+    let stats = viewer.telemetry_snapshot()[&track_id].clone();
+    assert_eq!(stats.frames_dropped, 0);
+    assert_eq!(
+        stats.recovery_requests, 0,
+        "a superseded GOP's reset must not request a keyframe"
+    );
+    assert!(pli_rx.try_recv().is_err());
+    drop(gop1);
+    viewer.stop();
 }
