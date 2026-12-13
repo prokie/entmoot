@@ -10,7 +10,7 @@ use iced::{Subscription, Task, event, window};
 use tokio::sync::mpsc;
 
 use crate::chat::MarkdownJob;
-use crate::message::{MentionKey, Message};
+use crate::message::{Arrow, MentionKey, Message};
 use crate::profile_store;
 use crate::state::{EntmootApp, ServerStatus};
 
@@ -144,14 +144,28 @@ pub(crate) fn connected_window_event(
         }) => Some(Message::EscapePressed {
             captured: status == event::Status::Captured,
         }),
+        // Text fields take these to move their cursor, as the emoji picker's search does while
+        // they move its highlight too.
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key:
+                Key::Named(named @ (keyboard::key::Named::ArrowLeft | keyboard::key::Named::ArrowRight)),
+            modifiers,
+            ..
+        }) if modifiers.is_empty() => Some(Message::ArrowKey(
+            if named == keyboard::key::Named::ArrowLeft {
+                Arrow::Left
+            } else {
+                Arrow::Right
+            },
+        )),
         // Text fields ignore these keys, so they come through while typing in the composer.
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(named),
             modifiers,
             ..
         }) if status == event::Status::Ignored && modifiers.is_empty() => match named {
-            keyboard::key::Named::ArrowUp => Some(Message::MentionKey(MentionKey::Previous)),
-            keyboard::key::Named::ArrowDown => Some(Message::MentionKey(MentionKey::Next)),
+            keyboard::key::Named::ArrowUp => Some(Message::ArrowKey(Arrow::Up)),
+            keyboard::key::Named::ArrowDown => Some(Message::ArrowKey(Arrow::Down)),
             keyboard::key::Named::Tab => Some(Message::MentionKey(MentionKey::Accept)),
             _ => None,
         },

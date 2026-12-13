@@ -15,11 +15,11 @@ use iced::widget::{
 use iced::{Alignment, Color, Element, Font, Length, Padding};
 
 use super::chat::OFFLINE_OPACITY;
-use super::emoji_picker::{EMOJI_BUTTON_SIZE, EMOJI_SIZE, emoji_picker};
+use super::emoji_picker::{EMOJI_BUTTON_SIZE, EMOJI_SIZE, emoji_picker, emoji_popover};
 use super::icons::{self, Icon};
 use super::profile::{moderation_button, role_label, role_picker, short_key};
 use super::settings::{
-    BODY_SIZE, NOTE_SIZE, card, card_with_header, header_with, indented, indented_note, nav_item,
+    BODY_SIZE, NOTE_SIZE, card, card_with_header, header_with, indented_note, nav_item,
     page_header, secondary_button, setting_row, settings_page,
 };
 use super::sidebar::server_monogram;
@@ -459,8 +459,8 @@ fn view_clips_card<'a>(
 
 /// Clip `sound` in the clip list: a button previewing it, its emoji, its name, length and who
 /// added it, and buttons renaming and deleting it where we may, where its emoji is also a button
-/// opening the emoji picker. While `rename` holds it, its name is a field with buttons saving
-/// and cancelling the new name; while `picker` is open for it, the picker is under it.
+/// opening the emoji picker (`picker`, while open for it). While `rename` holds it, its name is
+/// a field with buttons saving and cancelling the new name.
 fn clip_row<'a>(
     conn: &'a ConnectedServerState,
     sound: &'a SoundboardSoundInfo,
@@ -481,17 +481,11 @@ fn clip_row<'a>(
     let icon = clip_icon_slot(
         &sound.emoji,
         can_manage.then(|| EmojiTarget::Clip(sound.id.clone())),
-        picker.is_some(),
+        picker,
     );
-    let clip = match rename.filter(|_| can_manage) {
+    match rename.filter(|_| can_manage) {
         Some(rename) => clip_rename_row(sound, rename, icon, details),
         None => clip_summary_row(sound, can_manage, icon, details),
-    };
-    match picker.filter(|_| can_manage) {
-        Some(picker) => column![clip, clip_icon_picker(picker, &sound.emoji)]
-            .spacing(10)
-            .into(),
-        None => clip,
     }
 }
 
@@ -580,12 +574,12 @@ fn clip_rename_row<'a>(
 }
 
 /// The square slot holding a clip's `emoji` (empty for none). With a `target`, it is a button
-/// opening (or, while `open`, closing) the emoji picker for it, showing a smiley while there is
-/// no emoji.
+/// opening the emoji picker for it (`picker`, floating beside it while open), showing a smiley
+/// while there is no emoji.
 fn clip_icon_slot<'a>(
     emoji: &'a str,
     target: Option<EmojiTarget>,
-    open: bool,
+    picker: Option<&'a EmojiPicker>,
 ) -> Element<'a, Message> {
     let face: Element<'a, Message> = if !emoji.is_empty() {
         text(emoji)
@@ -604,18 +598,24 @@ fn clip_icon_slot<'a>(
     let Some(target) = target else {
         return face.into();
     };
-    with_tooltip(
-        button(face)
-            .padding(0)
-            .style(theme::icon_button(open))
-            .on_press(Message::ToggleEmojiPicker(target)),
-        if emoji.is_empty() {
-            "Add an icon"
-        } else {
-            "Change icon"
+    let slot = button(face)
+        .padding(0)
+        .style(theme::icon_button(picker.is_some()))
+        .on_press(Message::ToggleEmojiPicker(target));
+    let tip = if emoji.is_empty() {
+        "Add an icon"
+    } else {
+        "Change icon"
+    };
+    // No tooltip while open: it would show under the picker.
+    emoji_popover(
+        match picker {
+            Some(_) => Element::from(slot),
+            None => with_tooltip(slot, tip, tooltip::Position::Top),
         },
-        tooltip::Position::Top,
+        picker.map(|picker| clip_icon_picker(picker, emoji)),
     )
+    .into()
 }
 
 /// The emoji picker `picker` for a clip's icon, with its `current` emoji (empty for none)
@@ -741,7 +741,7 @@ fn view_add_clip_card<'a>(
         clip_icon_slot(
             &conn.soundboard_emoji_input,
             (!uploading).then_some(EmojiTarget::NewClip),
-            picker.is_some(),
+            picker,
         ),
         text("Optional. Shown on the clip's tile, to find it at a glance.")
             .size(NOTE_SIZE)
@@ -749,19 +749,16 @@ fn view_add_clip_card<'a>(
     ]
     .spacing(10)
     .align_y(Alignment::Center);
-    let mut form = column![setting_row("Audio File", file), setting_row("Icon", icon),];
-    if let Some(picker) = picker {
-        form = form.push(indented(clip_icon_picker(
-            picker,
-            &conn.soundboard_emoji_input,
-        )));
-    }
     card_with_header(
         header,
-        form.push(setting_row(
-            "Name",
-            row![name, add].spacing(8).align_y(Alignment::Center),
-        )),
+        column![
+            setting_row("Audio File", file),
+            setting_row("Icon", icon),
+            setting_row(
+                "Name",
+                row![name, add].spacing(8).align_y(Alignment::Center),
+            ),
+        ],
     )
 }
 

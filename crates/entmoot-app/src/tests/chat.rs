@@ -11,7 +11,8 @@ use tokio::sync::mpsc;
 
 use super::{blob, connected_app, core_update, sent_commands, text_input_paths};
 use crate::attachments::SaveState;
-use crate::{EntmootApp, MentionKey, Message};
+use crate::message::Arrow;
+use crate::{EntmootApp, MentionKey, Message, emoji};
 
 #[test]
 fn sending_while_files_upload_sends_once_they_finish() {
@@ -166,7 +167,7 @@ fn mentions_are_completed_in_the_composer_and_sent_as_tokens() {
     let _ = app.view(app.main_window);
 
     // Down, then Enter picks the second Alex instead of sending.
-    let _ = app.update(Message::MentionKey(MentionKey::Next));
+    let _ = app.update(Message::ArrowKey(Arrow::Down));
     let _ = app.update(Message::SendChat);
     assert_eq!(draft(&app), "hi @Alex ");
     assert!(sent_commands(&mut rx).is_empty());
@@ -474,6 +475,7 @@ fn the_emoji_picker_writes_emoji_and_reacts_to_messages() {
         ChatEvent, ChatMessage, MessageDeleted, ReactionSummary, chat_event,
     };
 
+    use crate::emoji::EmojiTab;
     use crate::{EmojiPicker, EmojiTarget, ServerSettingsPage};
 
     fn picker(app: &EntmootApp) -> Option<&EmojiPicker> {
@@ -541,10 +543,44 @@ fn the_emoji_picker_writes_emoji_and_reacts_to_messages() {
     assert!(picker(&app).is_none());
     assert!(sent_commands(&mut rx).is_empty());
 
-    // Esc that the search field takes closes the picker too.
+    // The arrow keys move the highlight, as hovering does, for Enter to pick; a new search
+    // starts over at its first emoji. Up and down leave the mention suggestions alone.
+    let _ = app.update(composer());
+    let _ = app.update(Message::EmojiSearchChanged("dog".into()));
+    let _ = app.update(Message::ArrowKey(Arrow::Right));
+    let _ = app.update(Message::ArrowKey(Arrow::Right));
+    let _ = app.update(Message::ArrowKey(Arrow::Left));
+    assert_eq!(picker(&app).unwrap().highlighted, 1);
+    let _ = app.update(Message::EmojiHighlighted(2));
+    let _ = app.update(Message::EmojiSearchChanged("dog ".into()));
+    assert_eq!(picker(&app).unwrap().highlighted, 0);
+    let _ = app.update(Message::ArrowKey(Arrow::Right));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::SubmitEmojiSearch);
+    assert_eq!(draft(&app), format!("nice 🦆{}", emoji::search("dog")[1]));
+    assert!(picker(&app).is_none());
+
+    // Moving down past the rows shown scrolls the grid; a new tab is back at its top.
+    let _ = app.update(composer());
+    let smileys = EmojiTab::Group(emojis::Group::SmileysAndEmotion);
+    let _ = app.update(Message::EmojiTabPicked(smileys));
+    for _ in 0..5 {
+        let _ = app.update(Message::ArrowKey(Arrow::Down));
+    }
+    assert_eq!(picker(&app).unwrap().scroll_y, 0.0, "six rows show");
+    let _ = app.update(Message::ArrowKey(Arrow::Down));
+    assert_eq!(picker(&app).unwrap().highlighted, 6 * emoji::GRID_COLUMNS);
+    assert!(picker(&app).unwrap().scroll_y > 0.0);
+    let _ = app.update(Message::EmojiTabPicked(smileys));
+    assert_eq!(picker(&app).unwrap().scroll_y, 0.0);
+
+    // Clicking outside it closes it, as does Esc that the search field takes.
+    let _ = app.update(Message::CloseEmojiPicker);
+    assert!(picker(&app).is_none());
     let _ = app.update(composer());
     let _ = app.update(Message::EscapePressed { captured: true });
     assert!(picker(&app).is_none());
+    assert_eq!(draft(&app), format!("nice 🦆{}", emoji::search("dog")[1]));
 
     // Opening Server Settings in place of the chat closes it.
     let _ = app.update(composer());

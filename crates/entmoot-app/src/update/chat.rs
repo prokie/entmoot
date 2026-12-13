@@ -6,15 +6,16 @@ use entmoot_client_core::{ClientCommand, UploadId};
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::wire::AttachmentInfo;
 use iced::widget::operation;
+use iced::widget::scrollable::AbsoluteOffset;
 use iced::{Task, window};
 
 use crate::attachments::{self, SaveState};
 use crate::chat::{ChatApplyOutcome, EditTarget, MESSAGE_PAGE_LIMIT, ParsedMarkdown, ReplyTarget};
 use crate::mentions;
-use crate::message::{ActiveStage, MentionKey, Message};
+use crate::message::{ActiveStage, Arrow, MentionKey, Message};
 use crate::state::{ComposerPaste, ConnectedServerState, EntmootApp, MentionPicker};
 use crate::subscription::parse_markdown;
-use crate::{CHAT_TIMELINE_ID, COMPOSER_INPUT_ID};
+use crate::{CHAT_TIMELINE_ID, COMPOSER_INPUT_ID, EMOJI_GRID_ID, emoji};
 
 impl EntmootApp {
     pub(super) fn select_text_channel(&mut self, id: String) -> Task<Message> {
@@ -126,6 +127,32 @@ impl EntmootApp {
             }
         }
         Task::none()
+    }
+
+    /// Moves the open emoji picker's highlight, scrolling its grid to show it, or else (up and
+    /// down) through the mention suggestions.
+    pub(super) fn handle_arrow_key(&mut self, arrow: Arrow) -> Task<Message> {
+        let Some(picker) = self.emoji_picker_mut() else {
+            return match arrow {
+                Arrow::Up => self.handle_mention_key(MentionKey::Previous),
+                Arrow::Down => self.handle_mention_key(MentionKey::Next),
+                Arrow::Left | Arrow::Right => Task::none(),
+            };
+        };
+        picker.highlighted = emoji::step(picker.highlighted, picker.shown().len(), arrow);
+        match emoji::scroll_to_show(picker.highlighted, picker.scroll_y) {
+            Some(y) => {
+                picker.scroll_y = y;
+                operation::scroll_to(
+                    EMOJI_GRID_ID,
+                    AbsoluteOffset {
+                        x: None,
+                        y: Some(y),
+                    },
+                )
+            }
+            None => Task::none(),
+        }
     }
 
     pub(super) fn handle_paste_shortcut(&mut self) {

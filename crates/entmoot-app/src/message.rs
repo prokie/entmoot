@@ -127,6 +127,16 @@ pub(crate) enum MentionKey {
     Accept,
 }
 
+/// An arrow key, moving the open emoji picker's highlight, or else (up and down) through the
+/// mention suggestions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arrow {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
 /// All Iced UI, subscription, and core-actor events processed by [`crate::EntmootApp::update`].
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
@@ -234,6 +244,9 @@ pub(crate) enum Message {
     PickMention(String),
     /// A key that moves through or accepts the mention suggestions, when they show.
     MentionKey(MentionKey),
+    /// An arrow key no text field took, or left or right whether one did: it moves the open
+    /// emoji picker's highlight, or else (up and down) through the mention suggestions.
+    ArrowKey(Arrow),
     /// Esc while connected: closes the image viewer, or else hides the mention suggestions.
     /// When a text field took it (`captured`, unfocusing itself), it also closes the emoji
     /// picker, whose search field has the focus while it is open; Esc that no field takes
@@ -360,8 +373,14 @@ pub(crate) enum Message {
     /// Picks this emoji in the open emoji picker: a clip's icon (empty removes it), a reaction,
     /// or the end of the message being written.
     PickEmoji(String),
-    /// Picks the first emoji the open emoji picker's search finds.
+    /// Enter in the open emoji picker: picks its highlighted emoji.
     SubmitEmojiSearch,
+    /// Highlights the emoji at this index of those the open emoji picker shows.
+    EmojiHighlighted(usize),
+    /// The open emoji picker's grid scrolled this far down.
+    EmojiGridScrolled(f32),
+    /// Closes the open emoji picker, clicked or scrolled outside.
+    CloseEmojiPicker,
     /// Plays a soundboard clip to everyone in the active voice channel.
     PlaySoundboardSound(String),
     /// Plays a soundboard clip of the viewed server to us alone, in a call or not.

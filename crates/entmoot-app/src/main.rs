@@ -61,6 +61,8 @@ pub(crate) const CHANNEL_NAME_INPUT_ID: Id = Id::new("channel-name-input");
 pub(crate) const CLIP_RENAME_INPUT_ID: Id = Id::new("clip-rename-input");
 /// The search field of the emoji picker, focused when it opens.
 pub(crate) const EMOJI_SEARCH_ID: Id = Id::new("emoji-search");
+/// The scrolling grid of the emoji picker, scrolled to show the emoji the arrow keys highlight.
+pub(crate) const EMOJI_GRID_ID: Id = Id::new("emoji-grid");
 
 /// Initial logical size of the main Entmoot window.
 pub(crate) const MAIN_WINDOW_SIZE: Size = Size::new(1180.0, 760.0);

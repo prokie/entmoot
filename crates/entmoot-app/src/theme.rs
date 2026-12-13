@@ -446,6 +446,53 @@ pub fn icon_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::S
     }
 }
 
+/// Slate blue behind the emoji picker's shown category.
+const EMOJI_TAB_ACTIVE: Color = Color::from_rgb(0.26, 0.33, 0.49);
+/// Behind the emoji highlighted in the emoji picker.
+const EMOJI_HIGHLIGHT: Color = Color::from_rgb(0.25, 0.28, 0.36);
+
+/// A category tab of the emoji picker: a pill, slate blue while its category is shown.
+pub fn emoji_tab_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let bg = match status {
+            _ if active => EMOJI_TAB_ACTIVE,
+            button::Status::Hovered | button::Status::Pressed => Color::from_rgb(0.23, 0.26, 0.32),
+            _ => Color::TRANSPARENT,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                radius: 999.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
+/// An emoji in the emoji picker's grid: filled while `highlighted` (by the mouse or the arrow
+/// keys, for Enter to pick), and outlined while `selected` (such as a clip's icon).
+pub fn emoji_cell_button(
+    selected: bool,
+    highlighted: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, _status: button::Status| button::Style {
+        background: Some(Background::Color(if highlighted {
+            EMOJI_HIGHLIGHT
+        } else if selected {
+            MENTION_PILL
+        } else {
+            Color::TRANSPARENT
+        })),
+        border: Border {
+            color: if selected { ACCENT } else { Color::TRANSPARENT },
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        ..button::Style::default()
+    }
+}
+
 /// An icon button shown over the right end of a hovered channel row: its background matches
 /// the row's (selected or hovered) so it covers what the row shows there, such as an unread
 /// count.

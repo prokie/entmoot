@@ -9,6 +9,7 @@ mod context_menu;
 mod emoji_picker;
 mod icons;
 mod image_viewer;
+mod popover;
 mod profile;
 mod reorder;
 mod server_menu;

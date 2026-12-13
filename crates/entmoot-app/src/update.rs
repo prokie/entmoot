@@ -22,6 +22,7 @@ use entmoot_proto::is_valid_soundboard_name;
 use entmoot_proto::wire::{ChannelKind, Role};
 use iced::keyboard::{self, Key};
 use iced::widget::operation;
+use iced::widget::scrollable::RelativeOffset;
 use iced::{Task, clipboard, window};
 
 use crate::channel_dialog::{ChannelDialog, ChannelDialogMsg, DialogOutcome};
@@ -30,8 +31,8 @@ use crate::mentions;
 use crate::message::{ActiveStage, Message, ServerSettingsPage};
 use crate::state::{ConfirmRemoval, DEFAULT_INVITE_EXPIRY_SECS, EntmootApp, VoiceUserDrag};
 use crate::{
-    CHANNEL_NAME_INPUT_ID, CLIP_RENAME_INPUT_ID, COMPOSER_INPUT_ID, EMOJI_SEARCH_ID,
-    RESTART_AFTER_EXIT, emoji,
+    CHANNEL_NAME_INPUT_ID, CLIP_RENAME_INPUT_ID, COMPOSER_INPUT_ID, EMOJI_GRID_ID, EMOJI_SEARCH_ID,
+    RESTART_AFTER_EXIT,
 };
 
 impl EntmootApp {
@@ -434,17 +435,21 @@ impl EntmootApp {
                 }
             }
             Message::MentionKey(key) => return self.handle_mention_key(key),
+            Message::ArrowKey(arrow) => return self.handle_arrow_key(arrow),
             Message::EscapePressed { captured } => {
+                let refocus = if captured {
+                    self.close_emoji_picker()
+                } else {
+                    Task::none()
+                };
                 if let Some(conn) = self.connected.as_mut() {
-                    if captured {
-                        conn.emoji_picker = None;
-                    }
                     if conn.image_viewer.take().is_some() {
                         self.sync_images();
                     } else {
                         conn.mention_picker.dismissed = true;
                     }
                 }
+                return refocus;
             }
             Message::PickFiles => {
                 return Task::perform(
@@ -803,22 +808,41 @@ impl EntmootApp {
                 if let Some(picker) = self.emoji_picker_mut() {
                     picker.tab = tab;
                     picker.search.clear();
+                    picker.rewind();
+                    // The click took the focus from the search field, which Enter needs.
+                    return Task::batch([
+                        operation::snap_to(EMOJI_GRID_ID, RelativeOffset::START),
+                        operation::focus(EMOJI_SEARCH_ID),
+                    ]);
                 }
             }
             Message::EmojiSearchChanged(search) => {
                 if let Some(picker) = self.emoji_picker_mut() {
                     picker.search = search;
+                    picker.rewind();
+                    return operation::snap_to(EMOJI_GRID_ID, RelativeOffset::START);
                 }
             }
             Message::PickEmoji(emoji) => return self.pick_emoji(&emoji),
             Message::SubmitEmojiSearch => {
-                let first = self
+                let highlighted = self
                     .emoji_picker_mut()
-                    .and_then(|picker| emoji::search(&picker.search).first().copied());
-                if let Some(first) = first {
-                    return self.pick_emoji(first);
+                    .and_then(|picker| picker.highlighted_emoji());
+                if let Some(emoji) = highlighted {
+                    return self.pick_emoji(emoji);
                 }
             }
+            Message::EmojiHighlighted(index) => {
+                if let Some(picker) = self.emoji_picker_mut() {
+                    picker.highlighted = index;
+                }
+            }
+            Message::EmojiGridScrolled(scroll_y) => {
+                if let Some(picker) = self.emoji_picker_mut() {
+                    picker.scroll_y = scroll_y;
+                }
+            }
+            Message::CloseEmojiPicker => return self.close_emoji_picker(),
             Message::PlaySoundboardSound(sound_id) => {
                 self.send_cmd(ClientCommand::PlaySoundboardSound { sound_id });
             }

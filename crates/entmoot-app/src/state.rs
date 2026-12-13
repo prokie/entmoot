@@ -25,7 +25,7 @@ use crate::attachments::{ImageCache, PendingUploads, SaveState, inline_image};
 use crate::channel_dialog::ChannelDialog;
 use crate::channel_drag::ChannelDrag;
 use crate::chat::ChatStore;
-use crate::emoji::EmojiTab;
+use crate::emoji::{self, EmojiTab};
 use crate::mentions::{self, MentionPick};
 use crate::message::{ActiveStage, Message, ParticipantMenu, ServerSettingsPage, SettingsPage};
 use crate::share_dialog::ShareDialog;
@@ -149,11 +149,57 @@ pub(crate) struct ClipRename {
 
 /// An open emoji picker: what it picks for, the tab shown, and the search typed so far, whose
 /// results replace the tab while it is not blank.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EmojiPicker {
     pub(crate) target: EmojiTarget,
     pub(crate) tab: EmojiTab,
     pub(crate) search: String,
+    /// Which of the emoji shown is highlighted, for Enter to pick and the footer to name: the
+    /// last one hovered or moved to with the arrow keys; the first of a new tab or search.
+    pub(crate) highlighted: usize,
+    /// How far down the grid of emoji is scrolled.
+    pub(crate) scroll_y: f32,
+}
+
+impl EmojiPicker {
+    /// A picker for `target`, at its suggestions.
+    fn new(target: EmojiTarget) -> Self {
+        Self {
+            target,
+            tab: EmojiTab::Suggested,
+            search: String::new(),
+            highlighted: 0,
+            scroll_y: 0.0,
+        }
+    }
+
+    /// Whether a search replaces the tab.
+    pub(crate) fn searching(&self) -> bool {
+        !self.search.trim().is_empty()
+    }
+
+    /// The emoji shown: what the search finds, or else the tab's.
+    pub(crate) fn shown(&self) -> Vec<&'static str> {
+        if self.searching() {
+            emoji::search(&self.search)
+        } else {
+            self.tab.emojis()
+        }
+    }
+
+    /// The highlighted emoji, if any are shown.
+    pub(crate) fn highlighted_emoji(&self) -> Option<&'static str> {
+        let shown = self.shown();
+        shown
+            .get(self.highlighted.min(shown.len().saturating_sub(1)))
+            .copied()
+    }
+
+    /// Back to the first emoji, at the top of the grid, for a new tab or search.
+    pub(crate) fn rewind(&mut self) {
+        self.highlighted = 0;
+        self.scroll_y = 0.0;
+    }
 }
 
 /// What an [`EmojiPicker`] picks for.
@@ -1210,12 +1256,23 @@ impl EntmootApp {
         {
             return false;
         }
-        conn.emoji_picker = Some(EmojiPicker {
-            target,
-            tab: EmojiTab::Suggested,
-            search: String::new(),
-        });
+        conn.emoji_picker = Some(EmojiPicker::new(target));
         true
+    }
+
+    /// Closes the emoji picker; the composer gets the focus back if it was for that.
+    pub(crate) fn close_emoji_picker(&mut self) -> Task<Message> {
+        let closed = self
+            .connected
+            .as_mut()
+            .and_then(|conn| conn.emoji_picker.take());
+        match closed {
+            Some(EmojiPicker {
+                target: EmojiTarget::Composer(_),
+                ..
+            }) => operation::focus(COMPOSER_INPUT_ID),
+            _ => Task::none(),
+        }
     }
 
     /// The open emoji picker, if any.

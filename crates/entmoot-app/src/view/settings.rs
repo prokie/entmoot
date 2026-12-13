@@ -221,7 +221,7 @@ pub(super) fn setting_row<'a>(
 }
 
 /// `content` under the controls of the rows above it, past the label column.
-pub(super) fn indented<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+fn indented<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     row![Space::new().width(LABEL_WIDTH), content.into()]
         .spacing(12)
         .into()
