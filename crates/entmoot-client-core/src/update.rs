@@ -46,9 +46,11 @@ pub(crate) const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
 /// update has finished exiting.
 const SECOND_CLEANUP_DELAY: Duration = Duration::from_secs(30);
 
-/// File name of the app's executable in its folder.
+/// File name of the app's executable in its folder. Windows releases also ship
+/// `entmoot-app.exe`, the app's name up to 0.2.4, as a launcher starting this one: those
+/// releases' updaters only install a release that has it, and start it once installed.
 const APP_EXE: &str = if cfg!(windows) {
-    "entmoot-app.exe"
+    "Entmoot.exe"
 } else {
     "entmoot-app"
 };
@@ -197,7 +199,7 @@ fn current_version() -> Version {
 }
 
 /// Folder of the running app, if this build can replace itself: a Windows build from the
-/// release workflow, run as `entmoot-app.exe`.
+/// release workflow, run as `Entmoot.exe`.
 fn install_dir() -> Option<PathBuf> {
     if !cfg!(windows) || RELEASE_PACKAGE.is_none() {
         return None;
@@ -904,7 +906,9 @@ mod tests {
 
         let mut names = unpack(&zip_path, &staging).unwrap();
         names.sort();
-        assert_eq!(names, ["avcodec-62.dll", APP_EXE]);
+        let mut expected = ["avcodec-62.dll", APP_EXE];
+        expected.sort_unstable();
+        assert_eq!(names, expected);
         assert_eq!(fs::read(staging.join(APP_EXE)).unwrap(), b"new app");
     }
 
@@ -971,10 +975,9 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
-        assert_eq!(
-            left,
-            ["avcodec-62.dll", APP_EXE, "entmoot.toml", "notes.old"]
-        );
+        let mut expected = ["avcodec-62.dll", APP_EXE, "entmoot.toml", "notes.old"];
+        expected.sort_unstable();
+        assert_eq!(left, expected);
     }
 
     /// A replaced file still held by the exiting old app is reported, and deleted by a later

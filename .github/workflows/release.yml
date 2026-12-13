@@ -79,7 +79,11 @@ jobs:
         run: |
           $out = Join-Path $env:RUNNER_TEMP $env:PACKAGE
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          Copy-Item target/release/entmoot-app.exe, target/release/entmoot-server.exe $out
+          Copy-Item target/release/entmoot-app.exe (Join-Path $out "Entmoot.exe")
+          Copy-Item target/release/entmoot-server.exe $out
+          # The app was entmoot-app.exe up to 0.2.4. Those installs' updaters only take a package
+          # that has that file, and start it once installed: here it starts Entmoot.exe.
+          Copy-Item target/release/entmoot-launcher.exe (Join-Path $out "entmoot-app.exe")
 
           # FFmpeg's libraries. libavcodec and libswscale need libavutil, and some builds also
           # libswresample.
@@ -114,7 +118,7 @@ jobs:
             throw "entmoot-server --help failed (exit code $LASTEXITCODE)"
           }
 
-          $exe = Join-Path $dir "entmoot-app.exe"
+          $exe = Join-Path $dir "Entmoot.exe"
           $app = Start-Process -FilePath $exe -PassThru
           $null = $app.Handle  # Without an open handle, ExitCode stays empty after exit.
           if ($app.WaitForExit(15000)) {
@@ -122,13 +126,26 @@ jobs:
             # exits are expected here, because the runner has no GPU.
             $code = $app.ExitCode
             if ($code -eq -1073741515 -or $code -eq -1073741511) {
-              throw "entmoot-app could not load its DLLs (exit code $code)"
+              throw "Entmoot could not load its DLLs (exit code $code)"
             }
-            Write-Host "entmoot-app exited with code $code after loading its DLLs"
+            Write-Host "Entmoot exited with code $code after loading its DLLs"
           } else {
             Stop-Process -Id $app.Id
-            Write-Host "entmoot-app started"
+            Write-Host "Entmoot started"
           }
+
+          # The launcher exits once it has started the app, and fails if it couldn't.
+          $launcher = Start-Process -FilePath (Join-Path $dir "entmoot-app.exe") -PassThru
+          $null = $launcher.Handle
+          if (-not $launcher.WaitForExit(15000)) {
+            Stop-Process -Id $launcher.Id
+            throw "entmoot-app.exe did not exit after starting Entmoot.exe"
+          }
+          if ($launcher.ExitCode -ne 0) {
+            throw "entmoot-app.exe could not start Entmoot.exe (exit code $($launcher.ExitCode))"
+          }
+          Get-Process -Name Entmoot -ErrorAction SilentlyContinue | Stop-Process -ErrorAction SilentlyContinue
+          Write-Host "entmoot-app.exe started Entmoot.exe"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -213,7 +230,7 @@ jobs:
             echo "| Linux server (x86-64, static) | [$srv]($base/$srv) |"
             echo "| Checksums | [SHA256SUMS.txt]($base/SHA256SUMS.txt) |"
             echo
-            echo "On Windows, unzip and run \`entmoot-app.exe\` (SmartScreen will prompt on first run: click **More info** -> **Run anyway**). On Linux, build the desktop app from source; see the [README](https://github.com/$GITHUB_REPOSITORY/blob/$tag/README.md) and [self-hosting guide](https://github.com/$GITHUB_REPOSITORY/blob/$tag/docs/self-hosting.md)."
+            echo "On Windows, unzip and run \`Entmoot.exe\` (SmartScreen will prompt on first run: click **More info** -> **Run anyway**). On Linux, build the desktop app from source; see the [README](https://github.com/$GITHUB_REPOSITORY/blob/$tag/README.md) and [self-hosting guide](https://github.com/$GITHUB_REPOSITORY/blob/$tag/docs/self-hosting.md)."
             echo
             git cliff --latest --strip all
             previous=$(git describe --tags --abbrev=0 "$tag^" 2>/dev/null || true)

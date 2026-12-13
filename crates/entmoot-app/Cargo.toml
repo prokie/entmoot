@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+# `src/bin/entmoot-launcher.rs` is the other binary: Windows releases ship it as
+# `entmoot-app.exe`, starting the app, which they ship as `Entmoot.exe`.
+default-run = "entmoot-app"
 
 [dependencies]
 chrono.workspace = true

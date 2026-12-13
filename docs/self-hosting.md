@@ -102,7 +102,7 @@ Owners and admins manage members from their profile cards: click someone in the 
 
 ## 5. Install the app
 
-- **Windows:** download `entmoot-<version>-windows-x64.zip` from the [releases page](https://github.com/prokie/entmoot/releases), unzip it anywhere and run `entmoot-app.exe`. The app isn't code-signed yet, so Windows SmartScreen asks first: click **More info**, then **Run anyway**.
+- **Windows:** download `entmoot-<version>-windows-x64.zip` from the [releases page](https://github.com/prokie/entmoot/releases), unzip it anywhere and run `Entmoot.exe`. The app isn't code-signed yet, so Windows SmartScreen asks first: click **More info**, then **Run anyway**.
 - **Linux:** build from source; see the [README](../README.md). There is no prebuilt Linux app yet, because it depends on your distribution's FFmpeg and PipeWire.
 
 ## Upgrading

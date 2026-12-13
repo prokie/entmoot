@@ -1,4 +1,5 @@
-//! Embeds the Entmoot application icon into the Windows `entmoot-app.exe` binary.
+//! Embeds the Entmoot application icon into the Windows app and its launcher (shipped as
+//! `Entmoot.exe` and `entmoot-app.exe`).
 //!
 //! Compiles `assets/entmoot.ico` directly into a Win32 `.res` resource file without requiring
 //! external resource compilers (`rc.exe` / `windres`) or build-dependency crates.
@@ -41,10 +42,10 @@ fn main() {
     let res_path = out_dir.join("entmoot-icon.res");
     fs::write(&res_path, res).expect("failed to write entmoot-icon.res");
 
-    println!(
-        "cargo:rustc-link-arg-bin=entmoot-app={}",
-        res_path.display()
-    );
+    // The launcher too, so shortcuts to it keep the app's icon.
+    for bin in ["entmoot-app", "entmoot-launcher"] {
+        println!("cargo:rustc-link-arg-bin={bin}={}", res_path.display());
+    }
 }
 
 /// Converts a Windows `.ico` file into a compiled Win32 `.res` resource object containing
