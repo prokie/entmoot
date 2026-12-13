@@ -11,6 +11,7 @@ pub(super) enum Icon {
     AudioLines,
     Bell,
     Car,
+    Check,
     ChevronDown,
     Copy,
     Eye,
@@ -61,11 +62,12 @@ pub(super) enum Icon {
 impl Icon {
     /// Every icon.
     #[cfg(test)]
-    const ALL: [Self; 49] = [
+    const ALL: [Self; 50] = [
         Self::Apple,
         Self::AudioLines,
         Self::Bell,
         Self::Car,
+        Self::Check,
         Self::ChevronDown,
         Self::Copy,
         Self::Eye,
@@ -119,6 +121,7 @@ impl Icon {
             Self::AudioLines => include_bytes!("../../assets/icons/audio-lines.svg"),
             Self::Bell => include_bytes!("../../assets/icons/bell.svg"),
             Self::Car => include_bytes!("../../assets/icons/car.svg"),
+            Self::Check => include_bytes!("../../assets/icons/check.svg"),
             Self::ChevronDown => include_bytes!("../../assets/icons/chevron-down.svg"),
             Self::Copy => include_bytes!("../../assets/icons/copy.svg"),
             Self::Eye => include_bytes!("../../assets/icons/eye.svg"),

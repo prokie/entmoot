@@ -39,6 +39,21 @@ const PAGE_MAX_WIDTH: f32 = 760.0;
 const VAD_RANGE_DBFS: (f32, f32) = (-65.0, -10.0);
 /// Height of the voice activity threshold slider and of the level meter behind it.
 const THRESHOLD_HEIGHT: f32 = 22.0;
+/// Resolutions offered for screen shares, as the stream's maximum height (`0` keeps the
+/// source's own).
+pub(super) const SCREEN_HEIGHTS: [u32; 5] = [720, 1080, 1440, 2160, 0];
+/// Framerates offered for screen shares.
+pub(super) const SCREEN_FRAMERATES: [u32; 4] = [15, 30, 60, 120];
+
+/// The name of a stream resolution given as its maximum `height`: `1080p`, `4K`, or `Source`
+/// for `0`.
+pub(super) fn resolution_label(height: u32) -> String {
+    match height {
+        0 => "Source".to_string(),
+        2160 => "4K".to_string(),
+        h => format!("{h}p"),
+    }
+}
 
 /// The name of `page`, in the sidebar and above the page.
 fn page_title(page: SettingsPage) -> &'static str {
@@ -253,7 +268,7 @@ fn slider_row<'a>(
 }
 
 /// A segmented control: one bar of mutually exclusive `options`, `selected` raised out of it.
-fn segmented<'a, T: Copy + PartialEq>(
+pub(super) fn segmented<'a, T: Copy + PartialEq>(
     options: impl IntoIterator<Item = (T, String)>,
     selected: T,
     on_select: impl Fn(T) -> Message,
@@ -283,7 +298,7 @@ fn switch<'a>(on: bool, message: Message) -> Element<'a, Message> {
 }
 
 /// A switch with `label` beside it, for a list of switches in a row's control column.
-fn switch_row<'a>(label: &'a str, on: bool, message: Message) -> Element<'a, Message> {
+pub(super) fn switch_row<'a>(label: &'a str, on: bool, message: Message) -> Element<'a, Message> {
     row![
         switch(on, message),
         text(label).size(BODY_SIZE).color(theme::TEXT_PRIMARY),
@@ -426,20 +441,13 @@ impl EntmootApp {
     fn stream_quality_rows(&self, kind: VideoStreamKind) -> [Element<'_, Message>; 3] {
         let quality = self.stream_quality(kind);
         let (heights, framerates, step): (&[u32], &[u32], u32) = match kind {
-            VideoStreamKind::VideoStreamScreen => {
-                (&[720, 1080, 1440, 2160, 0], &[15, 30, 60, 120], 500)
-            }
+            VideoStreamKind::VideoStreamScreen => (&SCREEN_HEIGHTS, &SCREEN_FRAMERATES, 500),
             VideoStreamKind::VideoStreamWebcam => (&[720, 1080], &[15, 30, 60], 100),
         };
 
-        let resolutions = heights.iter().map(|&height| {
-            let name = match height {
-                0 => "Source".to_string(),
-                2160 => "4K".to_string(),
-                h => format!("{h}p"),
-            };
-            (height, name)
-        });
+        let resolutions = heights
+            .iter()
+            .map(|&height| (height, resolution_label(height)));
         let framerates = framerates.iter().map(|&fps| (fps, format!("{fps} fps")));
 
         [

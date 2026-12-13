@@ -1376,26 +1376,43 @@ pub fn image_viewer_style(_theme: &Theme) -> container::Style {
     }
 }
 
-/// Selectable screen/window preview card in the Share Screen picker modal.
+/// Selectable screen/window preview card in the Share Screen picker modal: the `selected` one
+/// is edged in the slate-blue of switches and segmented controls.
 pub fn share_preview_card(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_theme: &Theme, status: button::Status| {
-        let bg = if selected {
-            Color::from_rgb(0.16, 0.22, 0.34)
-        } else {
-            match status {
-                button::Status::Hovered => Color::from_rgb(0.20, 0.23, 0.29),
-                _ => BG_SIDEBAR,
-            }
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let bg = match (selected, hovered) {
+            (true, _) => Color::from_rgb(0.21, 0.24, 0.31),
+            (false, true) => Color::from_rgb(0.18, 0.20, 0.26),
+            (false, false) => BG_SIDEBAR,
         };
         button::Style {
             background: Some(Background::Color(bg)),
             text_color: TEXT_PRIMARY,
             border: Border {
-                color: if selected { ACCENT } else { BORDER_SUBTLE },
+                color: if selected {
+                    CONTROL_FILL
+                } else {
+                    BORDER_SUBTLE
+                },
                 width: if selected { 2.0 } else { 1.0 },
                 radius: 8.0.into(),
             },
             ..button::Style::default()
         }
+    }
+}
+
+/// The round check mark on the selected Share Screen preview: slate-blue, ringed in dark so it
+/// stands out on bright pictures.
+pub fn selected_badge_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(CONTROL_FILL)),
+        border: Border {
+            color: BG_RAIL,
+            width: 1.5,
+            radius: 999.0.into(),
+        },
+        ..container::Style::default()
     }
 }
