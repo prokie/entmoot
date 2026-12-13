@@ -123,6 +123,8 @@ pub enum ClientCommand {
     CreateSoundboardSound {
         /// Display name shown on the soundboard button.
         name: String,
+        /// Emoji shown with the clip; empty for none.
+        emoji: String,
         /// Path to the local audio file to decode and upload.
         path: PathBuf,
     },
@@ -133,6 +135,15 @@ pub enum ClientCommand {
         sound_id: String,
         /// New display name shown on the soundboard button.
         name: String,
+    },
+    /// Set the emoji of a soundboard clip on the viewed server, or remove it when `emoji` is
+    /// empty (uploader or Admin/Owner only). The change arrives with the next
+    /// [`ClientUpdate::SoundboardUpdated`].
+    SetSoundboardSoundEmoji {
+        /// Soundboard clip ID to change.
+        sound_id: String,
+        /// New emoji; empty removes it.
+        emoji: String,
     },
     /// Delete a soundboard clip from the viewed server (uploader or Admin/Owner only).
     DeleteSoundboardSound {

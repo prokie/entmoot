@@ -28,6 +28,10 @@ const RECENT_PLAY_HIGHLIGHT: Duration = Duration::from_secs(4);
 const PROGRESS_GIRTH: f32 = 2.0;
 /// Maximum visible name length before the Unicode ellipsis.
 const TILE_NAME_MAX_CHARS: usize = 16;
+/// Width of the slot at a tile's left holding its clip's emoji, or the play icon.
+const TILE_ICON_WIDTH: f32 = 22.0;
+/// Text size of a clip's emoji on its tile.
+const TILE_EMOJI_SIZE: f32 = 17.0;
 
 impl EntmootApp {
     /// The soundboard modal: volume and mute, then the clips, played in our call when pressed.
@@ -260,8 +264,8 @@ impl EntmootApp {
             .into()
     }
 
-    /// Clip `sound`, played in our call when pressed if `can_play`, with its preview button
-    /// shown while hovered.
+    /// Clip `sound`, played in our call when pressed if `can_play`, led by its emoji (or a play
+    /// icon), with its preview button shown while hovered.
     fn view_soundboard_tile<'a>(
         sound: &'a SoundboardSoundInfo,
         can_play: bool,
@@ -276,7 +280,7 @@ impl EntmootApp {
         } else {
             (theme::TEXT_MUTED, theme::TEXT_HINT)
         };
-        let play_row = row![
+        let icon: Element<'a, Message> = if sound.emoji.is_empty() {
             icons::icon(
                 Icon::Play,
                 13.0,
@@ -287,7 +291,18 @@ impl EntmootApp {
                 } else {
                     theme::TEXT_HINT
                 },
-            ),
+            )
+            .into()
+        } else {
+            text(&sound.emoji)
+                .size(TILE_EMOJI_SIZE)
+                .wrapping(Wrapping::None)
+                .into()
+        };
+        let play_row = row![
+            container(icon)
+                .center_x(Length::Fixed(TILE_ICON_WIDTH))
+                .clip(true),
             column![
                 with_tooltip(
                     text(ellipsize_name(&sound.name, TILE_NAME_MAX_CHARS))

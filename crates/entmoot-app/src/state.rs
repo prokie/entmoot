@@ -12,11 +12,11 @@ use entmoot_client_core::{
 };
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::CertFingerprint;
-use entmoot_proto::is_valid_soundboard_name;
 use entmoot_proto::wire::{
     AttachmentInfo, BanInfo, ChannelInfo, ChannelKind, Role, SoundboardSoundInfo, UserInfo,
     VideoStreamInfo, VideoStreamKind, VoiceParticipant,
 };
+use entmoot_proto::{is_valid_soundboard_emoji, is_valid_soundboard_name};
 use iced::{Task, window};
 use tokio::sync::mpsc;
 
@@ -120,6 +120,8 @@ pub(crate) struct ServerSettings {
     /// The soundboard clip being renamed on the Soundboard page, if any; dropped when another
     /// page is shown.
     pub(crate) clip_rename: Option<ClipRename>,
+    /// The emoji picker open on the Soundboard page, if any; dropped when another page is shown.
+    pub(crate) clip_icon_picker: Option<ClipIconPicker>,
     /// How long invites made on the Invites & Bans page last, in seconds (`0` = forever).
     pub(crate) invite_expiry_secs: u64,
 }
@@ -133,6 +135,7 @@ impl ServerSettings {
             bans: None,
             filter: String::new(),
             clip_rename: None,
+            clip_icon_picker: None,
             invite_expiry_secs: DEFAULT_INVITE_EXPIRY_SECS,
         }
     }
@@ -143,6 +146,23 @@ impl ServerSettings {
 pub(crate) struct ClipRename {
     pub(crate) sound_id: String,
     pub(crate) draft: String,
+}
+
+/// The emoji picker open in Server Settings → Soundboard: whose icon it picks, and the emoji
+/// typed into it so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ClipIconPicker {
+    pub(crate) target: ClipIconTarget,
+    pub(crate) draft: String,
+}
+
+/// Whose icon a [`ClipIconPicker`] picks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClipIconTarget {
+    /// The clip being added.
+    NewClip,
+    /// The clip with this ID.
+    Clip(String),
 }
 
 /// A paste into the composer: the channel's draft before it and after it.
@@ -210,6 +230,8 @@ pub(crate) struct ConnectedServerState {
     pub(crate) soundboard_filter_input: String,
     /// Draft name for a new soundboard clip being uploaded.
     pub(crate) soundboard_name_input: String,
+    /// Emoji picked for a new soundboard clip being uploaded; empty for none.
+    pub(crate) soundboard_emoji_input: String,
     /// Audio file chosen to upload to the soundboard.
     pub(crate) soundboard_pending_file: Option<PathBuf>,
     /// True while a soundboard clip is being validated, uploaded, and registered.
@@ -1098,6 +1120,7 @@ impl EntmootApp {
             settings.page = page;
             settings.filter.clear();
             settings.clip_rename = None;
+            settings.clip_icon_picker = None;
         }
         self.settings_page = None;
         self.show_connected_server();
@@ -1157,6 +1180,71 @@ impl EntmootApp {
                 sound_id: rename.sound_id,
                 name,
             });
+        }
+    }
+
+    /// Opens the emoji picker for `target` in the viewed server's settings, or closes it if it
+    /// is open for `target` already. A clip we may not change gets none.
+    pub(crate) fn toggle_clip_icon_picker(&mut self, target: ClipIconTarget) {
+        let Some(conn) = self.connected.as_mut() else {
+            return;
+        };
+        if let ClipIconTarget::Clip(sound_id) = &target
+            && !conn
+                .soundboard_sounds
+                .iter()
+                .any(|s| &s.id == sound_id && conn.can_manage_soundboard_sound(s))
+        {
+            return;
+        }
+        let Some(settings) = conn.server_settings.as_mut() else {
+            return;
+        };
+        if settings
+            .clip_icon_picker
+            .take_if(|picker| picker.target == target)
+            .is_none()
+        {
+            settings.clip_icon_picker = Some(ClipIconPicker {
+                target,
+                draft: String::new(),
+            });
+        }
+    }
+
+    /// Gives the clip the open emoji picker is for `emoji` (trimmed; empty removes its icon),
+    /// and closes the picker. An emoji that is not valid keeps it open; an unchanged one sends
+    /// nothing.
+    pub(crate) fn pick_clip_icon(&mut self, emoji: &str) {
+        let emoji = emoji.trim();
+        if !is_valid_soundboard_emoji(emoji) {
+            return;
+        }
+        let Some(conn) = self.connected.as_mut() else {
+            return;
+        };
+        let Some(picker) = conn
+            .server_settings
+            .as_mut()
+            .and_then(|settings| settings.clip_icon_picker.take())
+        else {
+            return;
+        };
+        match picker.target {
+            ClipIconTarget::NewClip => conn.soundboard_emoji_input = emoji.to_owned(),
+            ClipIconTarget::Clip(sound_id) => {
+                let changed = conn
+                    .soundboard_sounds
+                    .iter()
+                    .find(|s| s.id == sound_id)
+                    .is_some_and(|s| s.emoji != emoji && conn.can_manage_soundboard_sound(s));
+                if changed {
+                    self.send_cmd(ClientCommand::SetSoundboardSoundEmoji {
+                        sound_id,
+                        emoji: emoji.to_owned(),
+                    });
+                }
+            }
         }
     }
 

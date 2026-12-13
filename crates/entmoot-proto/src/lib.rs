@@ -40,6 +40,10 @@ pub const MAX_SOUNDBOARD_FILE_BYTES: u64 = 5 * 1024 * 1024;
 /// Maximum number of soundboard sounds stored per server.
 pub const MAX_SOUNDBOARD_SOUNDS: usize = 64;
 
+/// Most characters (Unicode scalar values) a soundboard clip's emoji may have: room for the
+/// longest emoji sequences, such as a family with skin tones.
+pub const MAX_SOUNDBOARD_EMOJI_CHARS: usize = 16;
+
 /// Whether `name`, already trimmed, is a display name servers accept: 1 to
 /// [`MAX_DISPLAY_NAME_CHARS`] characters.
 pub fn is_valid_display_name(name: &str) -> bool {
@@ -53,6 +57,13 @@ pub fn is_valid_soundboard_name(name: &str) -> bool {
     (1..=MAX_SOUNDBOARD_NAME_CHARS).contains(&len) && !name.chars().any(char::is_control)
 }
 
+/// Whether `emoji`, already trimmed, is a soundboard clip emoji servers accept: empty (none),
+/// or 1 to [`MAX_SOUNDBOARD_EMOJI_CHARS`] characters with no spaces or control characters.
+pub fn is_valid_soundboard_emoji(emoji: &str) -> bool {
+    emoji.chars().count() <= MAX_SOUNDBOARD_EMOJI_CHARS
+        && !emoji.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +74,16 @@ mod tests {
         assert!(is_valid_display_name("Treebeard"));
         assert!(is_valid_display_name(&"é".repeat(32)));
         assert!(!is_valid_display_name(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn soundboard_emoji_are_empty_or_short_without_spaces() {
+        assert!(is_valid_soundboard_emoji(""));
+        assert!(is_valid_soundboard_emoji("📢"));
+        assert!(is_valid_soundboard_emoji("❤️"));
+        assert!(is_valid_soundboard_emoji("👨🏻‍👩🏻‍👧🏻‍👦🏻"));
+        assert!(!is_valid_soundboard_emoji("📢 📢"));
+        assert!(!is_valid_soundboard_emoji("📢\n"));
+        assert!(!is_valid_soundboard_emoji(&"📢".repeat(17)));
     }
 }

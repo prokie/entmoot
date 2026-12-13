@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use entmoot_audio::decode_audio_clip;
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::{
-    MAX_SOUNDBOARD_FILE_BYTES, MAX_SOUNDBOARD_NAME_CHARS, is_valid_soundboard_name,
+    MAX_SOUNDBOARD_EMOJI_CHARS, MAX_SOUNDBOARD_FILE_BYTES, MAX_SOUNDBOARD_NAME_CHARS,
+    is_valid_soundboard_emoji, is_valid_soundboard_name,
 };
 use tracing::{debug, info, warn};
 
@@ -63,6 +64,7 @@ pub(super) enum SoundboardEvent {
         host: String,
         port: u16,
         name: String,
+        emoji: String,
         result: Result<(BlobHash, Arc<[f32]>), String>,
     },
 }
@@ -93,11 +95,24 @@ impl ActorState {
         info!(muted, "saved soundboard mute setting");
     }
 
-    pub(super) async fn create_soundboard_sound(&mut self, name: String, path: PathBuf) {
+    pub(super) async fn create_soundboard_sound(
+        &mut self,
+        name: String,
+        emoji: String,
+        path: PathBuf,
+    ) {
         let trimmed = name.trim().to_string();
-        if !is_valid_soundboard_name(&trimmed) {
-            let msg =
-                format!("Sound name must be 1..={MAX_SOUNDBOARD_NAME_CHARS} printable characters.");
+        let emoji = emoji.trim().to_string();
+        let invalid = if !is_valid_soundboard_name(&trimmed) {
+            Some(format!(
+                "Sound name must be 1..={MAX_SOUNDBOARD_NAME_CHARS} printable characters."
+            ))
+        } else if !is_valid_soundboard_emoji(&emoji) {
+            Some(invalid_emoji_message())
+        } else {
+            None
+        };
+        if let Some(msg) = invalid {
             self.update_tx
                 .emit(ClientUpdate::SoundboardUploadFinished {
                     result: Err(msg.clone()),
@@ -130,6 +145,7 @@ impl ActorState {
                     host,
                     port,
                     name: trimmed,
+                    emoji,
                     result,
                 })
                 .await;
@@ -160,6 +176,34 @@ impl ActorState {
                 self.update_tx
                     .emit(ClientUpdate::Error(format!(
                         "Rename soundboard clip failed: {e}"
+                    )))
+                    .await;
+            }
+        }
+    }
+
+    pub(super) async fn set_soundboard_sound_emoji(&mut self, sound_id: String, emoji: String) {
+        let emoji = emoji.trim();
+        if !is_valid_soundboard_emoji(emoji) {
+            self.update_tx
+                .emit(ClientUpdate::Error(invalid_emoji_message()))
+                .await;
+            return;
+        }
+        let Some(conn) = self.servers.viewed.as_mut() else {
+            return;
+        };
+        match conn
+            .session
+            .set_soundboard_sound_emoji(&sound_id, emoji)
+            .await
+        {
+            Ok(info) => info!(%sound_id, emoji = %info.emoji, "set soundboard clip emoji"),
+            Err(e) => {
+                warn!(%sound_id, error = %e, "failed to set soundboard sound emoji");
+                self.update_tx
+                    .emit(ClientUpdate::Error(format!(
+                        "Changing the soundboard clip's icon failed: {e}"
                     )))
                     .await;
             }
@@ -340,6 +384,7 @@ impl ActorState {
                 host,
                 port,
                 name,
+                emoji,
                 result,
             } => {
                 let (hash, samples) = match result {
@@ -367,7 +412,11 @@ impl ActorState {
                         .await;
                     return;
                 };
-                match conn.session.create_soundboard_sound(&name, hash).await {
+                match conn
+                    .session
+                    .create_soundboard_sound(&name, emoji, hash)
+                    .await
+                {
                     Ok(info) => {
                         info!(sound_id = %info.id, name = %info.name, "added soundboard clip");
                         self.insert_soundboard_cache(info.blob_hash.clone(), samples);
@@ -399,6 +448,14 @@ impl ActorState {
         }
         self.soundboard_pcm_cache.insert(blob_hash, samples);
     }
+}
+
+/// Says what makes a soundboard clip's emoji valid.
+fn invalid_emoji_message() -> String {
+    format!(
+        "A clip's icon must be one emoji (at most {MAX_SOUNDBOARD_EMOJI_CHARS} characters, no \
+         spaces)."
+    )
 }
 
 async fn prepare_and_upload_clip(

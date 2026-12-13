@@ -523,6 +523,8 @@ message SoundboardSoundInfo {
   // User ID of the member who added this sound; absent if that member left.
   optional string created_by_user_id = 5;
   int64 created_at_ms = 6;
+  // Emoji shown with the clip to tell it apart at a glance; empty when it has none.
+  string emoji = 7;
 }
 
 message SoundboardList {
@@ -533,6 +535,8 @@ message CreateSoundboardSoundRequest {
   string name = 1;
   // BLAKE3 hash of the audio clip previously uploaded on a blob stream.
   string blob_hash = 2;
+  // Emoji shown with the clip (trimmed; empty for none, else 1..=16 characters without spaces).
+  string emoji = 3;
 }
 
 message CreateSoundboardSoundResponse {
@@ -552,6 +556,16 @@ message RenameSoundboardSoundRequest {
 }
 
 message RenameSoundboardSoundResponse {
+  SoundboardSoundInfo sound = 1;
+}
+
+message SetSoundboardSoundEmojiRequest {
+  string sound_id = 1;
+  // New emoji (trimmed; empty removes it, else 1..=16 characters without spaces).
+  string emoji = 2;
+}
+
+message SetSoundboardSoundEmojiResponse {
   SoundboardSoundInfo sound = 1;
 }
 
@@ -797,6 +811,7 @@ message ClientEnvelope {
     DeleteSoundboardSoundRequest delete_soundboard_sound = 36;
     PlaySoundboardSoundRequest play_soundboard_sound = 37;
     RenameSoundboardSoundRequest rename_soundboard_sound = 38;
+    SetSoundboardSoundEmojiRequest set_soundboard_sound_emoji = 39;
   }
 }
 
@@ -853,5 +868,6 @@ message ServerEnvelope {
     // The server's soundboard changed; clients replace theirs with this list.
     SoundboardList soundboard_updated = 45;
     RenameSoundboardSoundResponse rename_soundboard_sound = 46;
+    SetSoundboardSoundEmojiResponse set_soundboard_sound_emoji = 47;
   }
 }

@@ -47,7 +47,8 @@ pub(crate) use message::{
 #[cfg(test)]
 pub(crate) use state::FullscreenState;
 pub(crate) use state::{
-    ClipRename, ConfirmRemoval, ConnectedServerState, EntmootApp, LocalVideoState, ServerSettings,
+    ClipIconPicker, ClipIconTarget, ClipRename, ConfirmRemoval, ConnectedServerState, EntmootApp,
+    LocalVideoState, ServerSettings,
 };
 
 pub(crate) const CHAT_TIMELINE_ID: Id = Id::new("chat-timeline");

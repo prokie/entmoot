@@ -385,11 +385,14 @@ impl ActorState {
             ClientCommand::PreviewSound(effect) => self.preview_sound(effect),
             ClientCommand::SetSoundboardVolume(volume) => self.set_soundboard_volume(volume),
             ClientCommand::SetSoundboardMuted(muted) => self.set_soundboard_muted(muted),
-            ClientCommand::CreateSoundboardSound { name, path } => {
-                self.create_soundboard_sound(name, path).await;
+            ClientCommand::CreateSoundboardSound { name, emoji, path } => {
+                self.create_soundboard_sound(name, emoji, path).await;
             }
             ClientCommand::RenameSoundboardSound { sound_id, name } => {
                 self.rename_soundboard_sound(sound_id, name).await;
+            }
+            ClientCommand::SetSoundboardSoundEmoji { sound_id, emoji } => {
+                self.set_soundboard_sound_emoji(sound_id, emoji).await;
             }
             ClientCommand::DeleteSoundboardSound { sound_id } => {
                 self.delete_soundboard_sound(sound_id).await;

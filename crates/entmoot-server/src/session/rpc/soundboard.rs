@@ -1,11 +1,12 @@
-//! Soundboard RPCs: adding, renaming and deleting clips, and playing clips to the caller's voice
+//! Soundboard RPCs: adding, renaming, re-emojiing and deleting clips, and playing clips to the caller's voice
 //! room.
 
 use entmoot_proto::wire::server_envelope::Payload as Reply;
 use entmoot_proto::wire::{
     CreateSoundboardSoundRequest, CreateSoundboardSoundResponse, DeleteSoundboardSoundRequest,
     DeleteSoundboardSoundResponse, PlaySoundboardSoundRequest, PlaySoundboardSoundResponse,
-    RenameSoundboardSoundRequest, RenameSoundboardSoundResponse,
+    RenameSoundboardSoundRequest, RenameSoundboardSoundResponse, SetSoundboardSoundEmojiRequest,
+    SetSoundboardSoundEmojiResponse,
 };
 use tracing::{info, warn};
 
@@ -20,7 +21,13 @@ impl RpcCtx<'_> {
         match self
             .state
             .soundboard
-            .create(&self.state.blobs, &req.name, &req.blob_hash, &self.user.id)
+            .create(
+                &self.state.blobs,
+                &req.name,
+                &req.emoji,
+                &req.blob_hash,
+                &self.user.id,
+            )
             .await
         {
             Ok(sound) => {
@@ -28,6 +35,7 @@ impl RpcCtx<'_> {
                     user_id = %self.user.id,
                     sound_id = %sound.id,
                     name = %sound.name,
+                    emoji = %sound.emoji,
                     duration_ms = sound.duration_ms,
                     "created soundboard sound"
                 );
@@ -62,6 +70,35 @@ impl RpcCtx<'_> {
                 })
             }
             Err(e) => soundboard_error_reply(&self.user.id, "rename soundboard sound", e),
+        }
+    }
+
+    pub(super) async fn set_soundboard_sound_emoji(
+        &self,
+        req: SetSoundboardSoundEmojiRequest,
+    ) -> Reply {
+        let role = match self.current_role().await {
+            Ok(role) => role,
+            Err(reply) => return *reply,
+        };
+        match self
+            .state
+            .soundboard
+            .set_emoji(&req.sound_id, &req.emoji, &self.user.id, role)
+            .await
+        {
+            Ok(sound) => {
+                info!(
+                    user_id = %self.user.id,
+                    sound_id = %sound.id,
+                    emoji = %sound.emoji,
+                    "set soundboard sound emoji"
+                );
+                Reply::SetSoundboardSoundEmoji(SetSoundboardSoundEmojiResponse {
+                    sound: Some(sound.to_wire()),
+                })
+            }
+            Err(e) => soundboard_error_reply(&self.user.id, "set soundboard sound emoji", e),
         }
     }
 

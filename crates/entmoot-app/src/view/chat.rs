@@ -375,8 +375,7 @@ impl EntmootApp {
             )
         } else {
             (
-                "Enter to send  •  @ to mention  •  **bold**  *italic*  `code`  > quote  •  \
-                 Drop or paste files to attach",
+                "Enter to send",
                 if draft.is_empty() {
                     theme::TEXT_HINT
                 } else {

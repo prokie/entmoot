@@ -517,6 +517,7 @@ fn soundboard_plays_previews_uploads_renames_and_deletes_by_permission() {
         duration_ms: 1200,
         created_by_user_id: Some("alice".into()),
         created_at_ms: 1,
+        emoji: String::new(),
     };
     let other_clip = SoundboardSoundInfo {
         id: "s2".into(),
@@ -525,6 +526,7 @@ fn soundboard_plays_previews_uploads_renames_and_deletes_by_permission() {
         duration_ms: 800,
         created_by_user_id: Some("bob".into()),
         created_at_ms: 2,
+        emoji: String::new(),
     };
     let _ = app.update(core_update(ClientUpdate::SoundboardUpdated(vec![
         own_clip.clone(),
@@ -714,4 +716,161 @@ fn soundboard_plays_previews_uploads_renames_and_deletes_by_permission() {
     let conn = app.connected.as_ref().unwrap();
     assert!(!conn.soundboard_open);
     assert!(conn.server_settings.is_some());
+}
+
+#[test]
+fn clip_icons_are_picked_for_new_clips_and_our_own() {
+    use std::path::PathBuf;
+
+    use entmoot_proto::wire::SoundboardSoundInfo;
+
+    use crate::{ClipIconPicker, ClipIconTarget, ServerSettingsPage};
+
+    fn picker(app: &EntmootApp) -> Option<&ClipIconPicker> {
+        let settings = app.connected.as_ref()?.server_settings.as_ref()?;
+        settings.clip_icon_picker.as_ref()
+    }
+    let escape = || {
+        Message::KeyboardEvent(keyboard::Event::KeyPressed {
+            key: Key::Named(keyboard::key::Named::Escape),
+            modified_key: Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        })
+    };
+
+    let mut app = connected_app();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    app.cmd_tx = Some(tx);
+    app.connected.as_mut().unwrap().self_user = UserInfo {
+        id: "alice".into(),
+        display_name: "Alice".into(),
+        role: Role::Member as i32,
+        online: true,
+        ..UserInfo::default()
+    };
+    let own_clip = SoundboardSoundInfo {
+        id: "s1".into(),
+        name: "Airhorn".into(),
+        blob_hash: "a".repeat(64),
+        duration_ms: 1200,
+        created_by_user_id: Some("alice".into()),
+        created_at_ms: 1,
+        emoji: String::new(),
+    };
+    let other_clip = SoundboardSoundInfo {
+        id: "s2".into(),
+        name: "Quack".into(),
+        created_by_user_id: Some("bob".into()),
+        emoji: "🦆".into(),
+        ..own_clip.clone()
+    };
+    let _ = app.update(core_update(ClientUpdate::SoundboardUpdated(vec![
+        own_clip.clone(),
+        other_clip.clone(),
+    ])));
+    let _ = app.update(Message::ShowSoundboard(true));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Soundboard));
+
+    // Bob's clip keeps its icon: no picker opens for it.
+    let _ = app.update(Message::ToggleClipIconPicker(ClipIconTarget::Clip(
+        "s2".into(),
+    )));
+    assert!(picker(&app).is_none());
+
+    // The new clip's icon is picked in the form, and sent with the clip.
+    let _ = app.update(Message::ToggleClipIconPicker(ClipIconTarget::NewClip));
+    assert_eq!(
+        picker(&app).map(|p| &p.target),
+        Some(&ClipIconTarget::NewClip)
+    );
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::PickClipIcon("📢".into()));
+    assert!(picker(&app).is_none());
+    assert_eq!(app.connected.as_ref().unwrap().soundboard_emoji_input, "📢");
+    let _ = app.update(Message::SoundboardFilePicked(Some(PathBuf::from(
+        "airhorn.mp3",
+    ))));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::SubmitSoundboardSound);
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::CreateSoundboardSound { name, emoji, .. }]
+            if name == "airhorn" && emoji == "📢"
+    ));
+    let _ = app.update(core_update(ClientUpdate::SoundboardUploadFinished {
+        result: Ok(own_clip.clone()),
+    }));
+    assert!(
+        app.connected
+            .as_ref()
+            .unwrap()
+            .soundboard_emoji_input
+            .is_empty()
+    );
+
+    // Our own clip's icon button toggles its picker.
+    let own = || Message::ToggleClipIconPicker(ClipIconTarget::Clip("s1".into()));
+    let _ = app.update(own());
+    assert!(picker(&app).is_some());
+    let _ = app.update(own());
+    assert!(picker(&app).is_none());
+
+    // A typed emoji with spaces is refused, keeping the picker open; a valid one is sent
+    // trimmed, and closes it.
+    let _ = app.update(own());
+    let _ = app.update(Message::ClipIconDraftChanged("🎉 🎉".into()));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::SubmitClipIconDraft);
+    assert!(picker(&app).is_some());
+    assert!(sent_commands(&mut rx).is_empty());
+    let _ = app.update(Message::ClipIconDraftChanged(" 🎉 ".into()));
+    let _ = app.update(Message::SubmitClipIconDraft);
+    assert!(picker(&app).is_none());
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::SetSoundboardSoundEmoji { sound_id, emoji }]
+            if sound_id == "s1" && emoji == "🎉"
+    ));
+
+    // Removing an icon it does not have sends nothing; removing the one it has sends it empty.
+    let _ = app.update(own());
+    let _ = app.update(Message::PickClipIcon(String::new()));
+    assert!(sent_commands(&mut rx).is_empty());
+    let party = SoundboardSoundInfo {
+        emoji: "🎉".into(),
+        ..own_clip.clone()
+    };
+    let _ = app.update(core_update(ClientUpdate::SoundboardUpdated(vec![
+        party.clone(),
+        other_clip.clone(),
+    ])));
+    let _ = app.update(Message::ShowSoundboard(true));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::ShowServerSettings(ServerSettingsPage::Soundboard));
+    let _ = app.update(own());
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::PickClipIcon(String::new()));
+    assert!(matches!(
+        sent_commands(&mut rx).as_slice(),
+        [ClientCommand::SetSoundboardSoundEmoji { sound_id, emoji }]
+            if sound_id == "s1" && emoji.is_empty()
+    ));
+
+    // A clip deleted while its picker is open takes the picker with it.
+    let _ = app.update(own());
+    let _ = app.update(core_update(ClientUpdate::SoundboardUpdated(vec![
+        other_clip.clone(),
+    ])));
+    assert!(picker(&app).is_none());
+
+    // Esc closes the picker, before the settings.
+    let _ = app.update(Message::ToggleClipIconPicker(ClipIconTarget::NewClip));
+    let _ = app.update(escape());
+    assert!(picker(&app).is_none());
+    assert!(app.connected.as_ref().unwrap().server_settings.is_some());
 }

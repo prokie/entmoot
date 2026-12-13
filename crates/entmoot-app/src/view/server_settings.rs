@@ -7,7 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use entmoot_client_core::ListedInvite;
 use entmoot_proto::wire::{BanInfo, Role, SoundboardSoundInfo, UserInfo};
-use entmoot_proto::{MAX_SOUNDBOARD_DURATION_MS, MAX_SOUNDBOARD_SOUNDS, is_valid_soundboard_name};
+use entmoot_proto::{
+    MAX_SOUNDBOARD_DURATION_MS, MAX_SOUNDBOARD_SOUNDS, is_valid_soundboard_emoji,
+    is_valid_soundboard_name,
+};
 use iced::widget::text::Wrapping;
 use iced::widget::{
     Column, Row, Space, button, column, container, image, row, text, text_input, tooltip,
@@ -18,7 +21,7 @@ use super::chat::OFFLINE_OPACITY;
 use super::icons::{self, Icon};
 use super::profile::{moderation_button, role_label, role_picker, short_key};
 use super::settings::{
-    BODY_SIZE, NOTE_SIZE, card, card_with_header, header_with, indented_note, nav_item,
+    BODY_SIZE, NOTE_SIZE, card, card_with_header, header_with, indented, indented_note, nav_item,
     page_header, secondary_button, setting_row, settings_page,
 };
 use super::sidebar::server_monogram;
@@ -27,9 +30,22 @@ use super::{CHANNEL_LIST_SPACING, avatar, hairline, with_tooltip};
 use crate::chat::format_timestamp_ms;
 use crate::state::INVITE_EXPIRY_PRESETS_SECS;
 use crate::{
-    CLIP_RENAME_INPUT_ID, ClipRename, ConnectedServerState, EntmootApp, Message, ServerSettings,
-    ServerSettingsPage, theme,
+    CLIP_RENAME_INPUT_ID, ClipIconPicker, ClipIconTarget, ClipRename, ConnectedServerState,
+    EntmootApp, Message, ServerSettings, ServerSettingsPage, theme,
 };
+
+/// The emoji the clip icon picker offers, picked with one click; others can be pasted in.
+const CLIP_ICONS: [&str; 40] = [
+    "📢", "📣", "🔔", "🎺", "🥁", "🎸", "🎹", "🎤", "🎵", "🎶", "👏", "🙌", "👋", "😂", "🤣", "😱",
+    "😮", "😢", "😡", "🤔", "😴", "🤫", "💥", "💨", "🔥", "⚡", "💣", "🚨", "⏰", "🎉", "🏆", "💀",
+    "👻", "🤖", "🐐", "🐶", "🐱", "🦆", "🐔", "💩",
+];
+/// Side of the square slot holding a clip's emoji in Server Settings.
+const CLIP_ICON_SLOT: f32 = 32.0;
+/// Text size of a clip's emoji in Server Settings.
+const CLIP_EMOJI_SIZE: f32 = 18.0;
+/// Width of the field taking an emoji the clip icon picker does not offer.
+const CLIP_ICON_FIELD_WIDTH: f32 = 220.0;
 
 /// Width of the server's picture on the Overview page.
 const SERVER_AVATAR_SIZE: f32 = 64.0;
@@ -148,10 +164,18 @@ impl EntmootApp {
                 view_connection_card(conn),
             ],
             ServerSettingsPage::Members => vec![view_members_card(conn, &settings.filter)],
-            ServerSettingsPage::Soundboard => vec![
-                view_clips_card(conn, &settings.filter, settings.clip_rename.as_ref()),
-                view_add_clip_card(conn),
-            ],
+            ServerSettingsPage::Soundboard => {
+                let picker = settings.clip_icon_picker.as_ref();
+                vec![
+                    view_clips_card(
+                        conn,
+                        &settings.filter,
+                        settings.clip_rename.as_ref(),
+                        picker,
+                    ),
+                    view_add_clip_card(conn, picker),
+                ]
+            }
             ServerSettingsPage::InvitesAndBans => vec![
                 view_invites_card(
                     conn,
@@ -399,11 +423,13 @@ fn member_row<'a>(conn: &'a ConnectedServerState, user: &'a UserInfo) -> Element
 }
 
 /// The server's clips whose names contain `filter`, each with a button previewing it, and ones
-/// renaming and deleting it where we may; the clip `rename` names shows its name field instead.
+/// changing its icon, renaming and deleting it where we may; the clip `rename` names shows its
+/// name field instead, and the one `picker` picks an icon for shows the emoji picker under it.
 fn view_clips_card<'a>(
     conn: &'a ConnectedServerState,
     filter: &'a str,
     rename: Option<&'a ClipRename>,
+    picker: Option<&'a ClipIconPicker>,
 ) -> Element<'a, Message> {
     let search = text_input("Search clips", filter)
         .on_input(Message::ServerSettingsFilterChanged)
@@ -426,7 +452,10 @@ fn view_clips_card<'a>(
     } else {
         hairline_list(clips.into_iter().map(|sound| {
             let renaming = rename.filter(|r| r.sound_id == sound.id);
-            clip_row(conn, sound, renaming)
+            let picking = picker.filter(
+                |p| matches!(&p.target, ClipIconTarget::Clip(sound_id) if *sound_id == sound.id),
+            );
+            clip_row(conn, sound, renaming, picking)
         }))
     };
     card_with_header(
@@ -442,13 +471,15 @@ fn view_clips_card<'a>(
     )
 }
 
-/// Clip `sound` in the clip list: a button previewing it, its name, length and who added it,
-/// and buttons renaming and deleting it where we may. While `rename` holds it, its name is a
-/// field with buttons saving and cancelling the new name.
+/// Clip `sound` in the clip list: a button previewing it, its emoji, its name, length and who
+/// added it, and buttons renaming and deleting it where we may, where its emoji is also a button
+/// opening the emoji picker. While `rename` holds it, its name is a field with buttons saving
+/// and cancelling the new name; while `picker` is open for it, the picker is under it.
 fn clip_row<'a>(
     conn: &'a ConnectedServerState,
     sound: &'a SoundboardSoundInfo,
     rename: Option<&'a ClipRename>,
+    picker: Option<&'a ClipIconPicker>,
 ) -> Element<'a, Message> {
     let added_by = match &sound.created_by_user_id {
         Some(id) => member_name(conn, id),
@@ -461,12 +492,34 @@ fn clip_row<'a>(
     .size(NOTE_SIZE)
     .color(theme::TEXT_MUTED);
     let can_manage = conn.can_manage_soundboard_sound(sound);
-    if let Some(rename) = rename.filter(|_| can_manage) {
-        return clip_rename_row(sound, rename, details);
+    let icon = clip_icon_slot(
+        &sound.emoji,
+        can_manage.then(|| ClipIconTarget::Clip(sound.id.clone())),
+        picker.is_some(),
+    );
+    let clip = match rename.filter(|_| can_manage) {
+        Some(rename) => clip_rename_row(sound, rename, icon, details),
+        None => clip_summary_row(sound, can_manage, icon, details),
+    };
+    match picker.filter(|_| can_manage) {
+        Some(picker) => column![clip, clip_icon_picker(picker, &sound.emoji)]
+            .spacing(10)
+            .into(),
+        None => clip,
     }
+}
 
+/// Clip `sound` in the clip list while not renamed: a button previewing it, its `icon`, its name
+/// over `details`, and, if we `can_manage` it, buttons renaming and deleting it.
+fn clip_summary_row<'a>(
+    sound: &'a SoundboardSoundInfo,
+    can_manage: bool,
+    icon: Element<'a, Message>,
+    details: text::Text<'a>,
+) -> Element<'a, Message> {
     let mut clip = row![
         preview_button(&sound.id),
+        icon,
         column![
             text(&sound.name).size(BODY_SIZE).color(theme::TEXT_PRIMARY),
             details,
@@ -494,11 +547,13 @@ fn clip_row<'a>(
     clip.into()
 }
 
-/// Clip `sound` while it is renamed: its name field over `details`, Save (when the typed name
-/// is valid and new) and Cancel. Enter saves a valid name, or just closes on an unchanged one.
+/// Clip `sound` while it is renamed: its `icon`, its name field over `details`, Save (when the
+/// typed name is valid and new) and Cancel. Enter saves a valid name, or just closes on an
+/// unchanged one.
 fn clip_rename_row<'a>(
     sound: &'a SoundboardSoundInfo,
     rename: &'a ClipRename,
+    icon: Element<'a, Message>,
     details: text::Text<'a>,
 ) -> Element<'a, Message> {
     let typed = rename.draft.trim();
@@ -525,6 +580,7 @@ fn clip_rename_row<'a>(
     };
     row![
         preview_button(&sound.id),
+        icon,
         column![name, details].spacing(4).width(Length::Fill),
         save,
         button(text("Cancel").size(12))
@@ -535,6 +591,98 @@ fn clip_rename_row<'a>(
     .spacing(10)
     .align_y(Alignment::Center)
     .into()
+}
+
+/// The square slot holding a clip's `emoji` (empty for none). With a `target`, it is a button
+/// opening (or, while `open`, closing) the emoji picker for it, showing a smiley while there is
+/// no emoji.
+fn clip_icon_slot<'a>(
+    emoji: &'a str,
+    target: Option<ClipIconTarget>,
+    open: bool,
+) -> Element<'a, Message> {
+    let face: Element<'a, Message> = if !emoji.is_empty() {
+        text(emoji)
+            .size(CLIP_EMOJI_SIZE)
+            .wrapping(Wrapping::None)
+            .into()
+    } else if target.is_some() {
+        icons::icon(Icon::SmilePlus, 16.0, theme::TEXT_MUTED).into()
+    } else {
+        Space::new().into()
+    };
+    let face = container(face)
+        .center(Length::Fixed(CLIP_ICON_SLOT))
+        .clip(true);
+    let Some(target) = target else {
+        return face.into();
+    };
+    with_tooltip(
+        button(face)
+            .padding(0)
+            .style(theme::icon_button(open))
+            .on_press(Message::ToggleClipIconPicker(target)),
+        if emoji.is_empty() {
+            "Add an icon"
+        } else {
+            "Change icon"
+        },
+        tooltip::Position::Top,
+    )
+}
+
+/// The emoji picker `picker`, with the clip's `current` emoji (empty for none) highlighted:
+/// the [`CLIP_ICONS`], a field taking any other emoji, and a button removing the icon when
+/// there is one.
+fn clip_icon_picker<'a>(picker: &'a ClipIconPicker, current: &str) -> Element<'a, Message> {
+    let choices = CLIP_ICONS
+        .iter()
+        .fold(Row::new().spacing(4), |choices, &emoji| {
+            choices.push(
+                button(
+                    container(text(emoji).size(CLIP_EMOJI_SIZE))
+                        .center(Length::Fixed(CLIP_ICON_SLOT)),
+                )
+                .padding(0)
+                .style(theme::icon_button(emoji == current))
+                .on_press(Message::PickClipIcon(emoji.to_owned())),
+            )
+        })
+        .wrap()
+        .vertical_spacing(4);
+
+    let typed = picker.draft.trim();
+    let can_use = !typed.is_empty() && is_valid_soundboard_emoji(typed);
+    let mut field = text_input("Or paste any other emoji", &picker.draft)
+        .on_input(Message::ClipIconDraftChanged)
+        .size(BODY_SIZE)
+        .padding([6, 10])
+        .width(CLIP_ICON_FIELD_WIDTH);
+    let mut use_typed = button(text("Use").size(12)).padding([5, 12]);
+    if can_use {
+        field = field.on_submit(Message::SubmitClipIconDraft);
+        use_typed = use_typed
+            .style(theme::primary_button(false))
+            .on_press(Message::SubmitClipIconDraft);
+    } else {
+        use_typed = use_typed.style(theme::toggle_button(false, false));
+    }
+    let mut other = row![field, use_typed, Space::new().width(Length::Fill)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if !current.is_empty() {
+        other = other.push(
+            button(text("Remove Icon").size(12))
+                .padding([5, 10])
+                .style(theme::soft_danger_button)
+                .on_press(Message::PickClipIcon(String::new())),
+        );
+    }
+    container(column![choices, other].spacing(10))
+        .padding(10)
+        .width(Length::Fill)
+        .style(theme::composer_style)
+        .into()
 }
 
 /// A button playing clip `sound_id` to us alone.
@@ -549,8 +697,12 @@ pub(super) fn preview_button<'a>(sound_id: &str) -> Element<'a, Message> {
     )
 }
 
-/// The form adding a clip: an audio file, and the name it is shown by.
-fn view_add_clip_card(conn: &ConnectedServerState) -> Element<'_, Message> {
+/// The form adding a clip: an audio file, the emoji and the name it is shown by, with the emoji
+/// picker under its emoji while `picker` is open for it.
+fn view_add_clip_card<'a>(
+    conn: &'a ConnectedServerState,
+    picker: Option<&'a ClipIconPicker>,
+) -> Element<'a, Message> {
     let header = header_with(
         "Add a Clip",
         format!(
@@ -638,15 +790,32 @@ fn view_add_clip_card(conn: &ConnectedServerState) -> Element<'_, Message> {
             .padding([5, 14])
             .style(theme::toggle_button(false, false))
     };
+    let picker = picker.filter(|p| p.target == ClipIconTarget::NewClip && !uploading);
+    let icon = row![
+        clip_icon_slot(
+            &conn.soundboard_emoji_input,
+            (!uploading).then_some(ClipIconTarget::NewClip),
+            picker.is_some(),
+        ),
+        text("Optional. Shown on the clip's tile, to find it at a glance.")
+            .size(NOTE_SIZE)
+            .color(theme::TEXT_MUTED),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    let mut form = column![setting_row("Audio File", file), setting_row("Icon", icon),];
+    if let Some(picker) = picker {
+        form = form.push(indented(clip_icon_picker(
+            picker,
+            &conn.soundboard_emoji_input,
+        )));
+    }
     card_with_header(
         header,
-        column![
-            setting_row("Audio File", file),
-            setting_row(
-                "Name",
-                row![name, add].spacing(8).align_y(Alignment::Center)
-            ),
-        ],
+        form.push(setting_row(
+            "Name",
+            row![name, add].spacing(8).align_y(Alignment::Center),
+        )),
     )
 }
 

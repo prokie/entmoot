@@ -18,6 +18,7 @@ use crate::channel_dialog::ChannelDialogMsg;
 use crate::channel_drag::DropEdge;
 use crate::chat::ParsedMarkdown;
 use crate::share_dialog::ShareDialogMsg;
+use crate::state::ClipIconTarget;
 use crate::video_stage::VideoLayout;
 
 /// An audio or webcam device entry shown in Settings pick lists (`id: None` = System Default).
@@ -343,6 +344,15 @@ pub(crate) enum Message {
     SubmitRenameSoundboardSound,
     /// Stops renaming the soundboard clip, keeping its name.
     CancelRenameSoundboardSound,
+    /// Opens the emoji picker for a soundboard clip's icon in Server Settings → Soundboard, or
+    /// closes it if it is open for that clip already.
+    ToggleClipIconPicker(ClipIconTarget),
+    /// Updates the emoji typed into the open clip icon picker.
+    ClipIconDraftChanged(String),
+    /// Gives the clip whose icon picker is open this emoji; empty removes its icon.
+    PickClipIcon(String),
+    /// Gives the clip whose icon picker is open the emoji typed into it.
+    SubmitClipIconDraft,
     /// Plays a soundboard clip to everyone in the active voice channel.
     PlaySoundboardSound(String),
     /// Plays a soundboard clip of the viewed server to us alone, in a call or not.

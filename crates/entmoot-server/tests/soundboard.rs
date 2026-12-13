@@ -95,7 +95,7 @@ async fn soundboard_upload_sync_play_permissions_and_gc() {
     // Invalid (non-audio) blob is rejected.
     let bad_hash = upload_bytes(&alice, b"hello not audio").await;
     assert_eq!(
-        rejection_code(alice.create_soundboard_sound("Bad", bad_hash).await),
+        rejection_code(alice.create_soundboard_sound("Bad", "", bad_hash).await),
         "INVALID_ARGUMENT"
     );
 
@@ -103,7 +103,11 @@ async fn soundboard_upload_sync_play_permissions_and_gc() {
     let long_wav = make_test_wav(8_000, 88_000);
     let long_hash = upload_bytes(&alice, &long_wav).await;
     assert_eq!(
-        rejection_code(alice.create_soundboard_sound("Too Long", long_hash).await),
+        rejection_code(
+            alice
+                .create_soundboard_sound("Too Long", "", long_hash)
+                .await
+        ),
         "INVALID_ARGUMENT"
     );
 
@@ -111,10 +115,11 @@ async fn soundboard_upload_sync_play_permissions_and_gc() {
     let wav = make_test_wav(48_000, 24_000);
     let wav_hash = upload_bytes(&alice, &wav).await;
     let created = alice
-        .create_soundboard_sound("  Airhorn  ", wav_hash)
+        .create_soundboard_sound("  Airhorn  ", "📢", wav_hash)
         .await
         .unwrap();
     assert_eq!(created.name, "Airhorn");
+    assert_eq!(created.emoji, "📢");
     assert_eq!(created.duration_ms, 500);
     assert_eq!(
         created.created_by_user_id.as_deref(),
@@ -133,6 +138,7 @@ async fn soundboard_upload_sync_play_permissions_and_gc() {
         .await;
     assert_eq!(latecomer.initial_soundboard_sounds().len(), 1);
     assert_eq!(latecomer.initial_soundboard_sounds()[0].name, "Airhorn");
+    assert_eq!(latecomer.initial_soundboard_sounds()[0].emoji, "📢");
     latecomer.close().await;
 
     // Playing while not in voice is refused.
@@ -188,6 +194,25 @@ async fn soundboard_upload_sync_play_permissions_and_gc() {
     assert_eq!(bob_list[0].name, "Foghorn");
     assert_eq!(recv_soundboard_updated(&mut owner).await[0].name, "Foghorn");
     assert_eq!(recv_soundboard_updated(&mut alice).await[0].name, "Foghorn");
+
+    // Only Alice (or an Admin/Owner) changes its emoji, which everyone receives.
+    assert_eq!(
+        rejection_code(bob.set_soundboard_sound_emoji(&created.id, "🦆").await),
+        "FORBIDDEN"
+    );
+    assert_eq!(
+        rejection_code(alice.set_soundboard_sound_emoji(&created.id, "🦆 🦆").await),
+        "INVALID_ARGUMENT"
+    );
+    let ducked = alice
+        .set_soundboard_sound_emoji(&created.id, "🦆")
+        .await
+        .unwrap();
+    assert_eq!(ducked.emoji, "🦆");
+    assert_eq!(ducked.name, "Foghorn");
+    assert_eq!(recv_soundboard_updated(&mut bob).await[0].emoji, "🦆");
+    assert_eq!(recv_soundboard_updated(&mut owner).await[0].emoji, "🦆");
+    assert_eq!(recv_soundboard_updated(&mut alice).await[0].emoji, "🦆");
 
     // Owner can delete Alice's clip; everyone receives the empty soundboard list.
     owner.delete_soundboard_sound(&created.id).await.unwrap();

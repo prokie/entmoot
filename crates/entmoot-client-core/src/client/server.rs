@@ -7,8 +7,9 @@ use entmoot_proto::wire::{
     DeleteSoundboardSoundRequest, LeaveServerRequest, ListBansRequest, ListChannelsRequest,
     ListInvitesRequest, ListInvitesResponse, ListUsersRequest, PlaySoundboardSoundRequest,
     RemoveMemberRequest, RenameSoundboardSoundRequest, RevokeInviteRequest, Role, SetAvatarRequest,
-    SetDisplayNameRequest, SetMemberRoleRequest, SetServerAvatarRequest, SoundboardSoundInfo,
-    UnbanRequest, UpdateChannelRequest, UserInfo, client_envelope, server_envelope,
+    SetDisplayNameRequest, SetMemberRoleRequest, SetServerAvatarRequest,
+    SetSoundboardSoundEmojiRequest, SoundboardSoundInfo, UnbanRequest, UpdateChannelRequest,
+    UserInfo, client_envelope, server_envelope,
 };
 
 use super::{ClientError, ClientSession};
@@ -335,10 +336,12 @@ impl ClientSession {
         }
     }
 
-    /// Registers a previously uploaded audio blob as a soundboard clip on the server.
+    /// Registers a previously uploaded audio blob as a soundboard clip on the server, named
+    /// `name` and shown with `emoji` (empty for none).
     pub async fn create_soundboard_sound(
         &mut self,
         name: impl Into<String>,
+        emoji: impl Into<String>,
         blob_hash: BlobHash,
     ) -> Result<SoundboardSoundInfo, ClientError> {
         match self
@@ -346,6 +349,7 @@ impl ClientSession {
                 CreateSoundboardSoundRequest {
                     name: name.into(),
                     blob_hash: blob_hash.to_string(),
+                    emoji: emoji.into(),
                 },
             ))
             .await?
@@ -383,6 +387,35 @@ impl ClientSession {
             }),
             other => Err(ClientError::UnexpectedResponse(format!(
                 "expected RenameSoundboardSoundResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Sets a soundboard clip's emoji, or removes it when `emoji` is empty (uploader or
+    /// Admin/Owner only), and returns the clip as changed.
+    pub async fn set_soundboard_sound_emoji(
+        &mut self,
+        sound_id: impl Into<String>,
+        emoji: impl Into<String>,
+    ) -> Result<SoundboardSoundInfo, ClientError> {
+        match self
+            .request(client_envelope::Payload::SetSoundboardSoundEmoji(
+                SetSoundboardSoundEmojiRequest {
+                    sound_id: sound_id.into(),
+                    emoji: emoji.into(),
+                },
+            ))
+            .await?
+        {
+            server_envelope::Payload::SetSoundboardSoundEmoji(resp) => {
+                resp.sound.ok_or_else(|| {
+                    ClientError::UnexpectedResponse(
+                        "SetSoundboardSoundEmojiResponse missing sound".into(),
+                    )
+                })
+            }
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected SetSoundboardSoundEmojiResponse, got {other:?}"
             ))),
         }
     }

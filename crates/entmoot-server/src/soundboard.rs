@@ -1,5 +1,5 @@
-//! Server-wide soundboard administration: validated clip creation, permission-checked renaming
-//! and deletion, and pushing the full soundboard list to every connected session after each change.
+//! Server-wide soundboard administration: validated clip creation, permission-checked renaming,
+//! emoji changes and deletion, and pushing the full soundboard list to every connected session after each change.
 
 use std::fs::File;
 use std::io::ErrorKind;
@@ -8,8 +8,9 @@ use std::path::Path;
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::wire::{Role, SoundboardSoundInfo};
 use entmoot_proto::{
-    MAX_SOUNDBOARD_DURATION_MS, MAX_SOUNDBOARD_FILE_BYTES, MAX_SOUNDBOARD_NAME_CHARS,
-    MAX_SOUNDBOARD_SOUNDS, is_valid_soundboard_name,
+    MAX_SOUNDBOARD_DURATION_MS, MAX_SOUNDBOARD_EMOJI_CHARS, MAX_SOUNDBOARD_FILE_BYTES,
+    MAX_SOUNDBOARD_NAME_CHARS, MAX_SOUNDBOARD_SOUNDS, is_valid_soundboard_emoji,
+    is_valid_soundboard_name,
 };
 use symphonia::core::codecs::audio::AudioDecoderOptions;
 use symphonia::core::errors::Error as SymphoniaError;
@@ -81,16 +82,18 @@ impl SoundboardDirectory {
         self.updates.subscribe()
     }
 
-    /// Validates an uploaded audio blob, persists the soundboard clip, and publishes the updated
-    /// list to every connected session.
+    /// Validates an uploaded audio blob, persists the soundboard clip named `name` with `emoji`
+    /// (empty for none), and publishes the updated list to every connected session.
     pub async fn create(
         &self,
         blobs: &BlobStore,
         name: &str,
+        emoji: &str,
         blob_hash: &str,
         created_by: &str,
     ) -> Result<SoundboardSoundRow, SoundboardError> {
         let name = validate_sound_name(name)?;
+        let emoji = validate_sound_emoji(emoji)?;
         let hash = BlobHash::parse(blob_hash)
             .map_err(|e| SoundboardError::InvalidArgument(format!("invalid blob hash: {e}")))?;
 
@@ -124,7 +127,7 @@ impl SoundboardDirectory {
         }
         let row = self
             .db
-            .create_soundboard_sound(name, &hash.to_string(), duration_ms, created_by)
+            .create_soundboard_sound(name, emoji, &hash.to_string(), duration_ms, created_by)
             .await?;
         self.publish().await;
         Ok(row)
@@ -150,6 +153,29 @@ impl SoundboardDirectory {
             .ok_or(SoundboardError::NotFound)?;
         self.publish().await;
         Ok(renamed)
+    }
+
+    /// Sets the emoji of `sound_id` to `emoji` (trimmed; empty removes it) if `requester_id`
+    /// created it or holds [`Role::Admin`] / [`Role::Owner`], and publishes the updated
+    /// soundboard list.
+    pub async fn set_emoji(
+        &self,
+        sound_id: &str,
+        emoji: &str,
+        requester_id: &str,
+        requester_role: Role,
+    ) -> Result<SoundboardSoundRow, SoundboardError> {
+        let emoji = validate_sound_emoji(emoji)?;
+        let _change = self.changes.lock().await;
+        self.check_can_manage(sound_id, requester_id, requester_role)
+            .await?;
+        let updated = self
+            .db
+            .set_soundboard_sound_emoji(sound_id, emoji)
+            .await?
+            .ok_or(SoundboardError::NotFound)?;
+        self.publish().await;
+        Ok(updated)
     }
 
     /// Deletes `sound_id` if `requester_id` created it or holds [`Role::Admin`] / [`Role::Owner`],
@@ -213,6 +239,18 @@ pub fn validate_sound_name(name: &str) -> Result<&str, SoundboardError> {
     if !is_valid_soundboard_name(trimmed) {
         return Err(SoundboardError::InvalidArgument(format!(
             "sound name must be 1..={MAX_SOUNDBOARD_NAME_CHARS} printable characters"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Trims `emoji` and checks it is empty or 1..=[`MAX_SOUNDBOARD_EMOJI_CHARS`] characters without
+/// spaces or control characters.
+pub fn validate_sound_emoji(emoji: &str) -> Result<&str, SoundboardError> {
+    let trimmed = emoji.trim();
+    if !is_valid_soundboard_emoji(trimmed) {
+        return Err(SoundboardError::InvalidArgument(format!(
+            "sound emoji must be empty or 1..={MAX_SOUNDBOARD_EMOJI_CHARS} characters without spaces"
         )));
     }
     Ok(trimmed)
@@ -407,7 +445,9 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(matches!(
-            directory.create(&blobs, "Oops", &bad_hash, &alice.id).await,
+            directory
+                .create(&blobs, "Oops", "", &bad_hash, &alice.id)
+                .await,
             Err(SoundboardError::InvalidArgument(_))
         ));
 
@@ -421,7 +461,7 @@ mod tests {
             .to_string();
         assert!(matches!(
             directory
-                .create(&blobs, "Too Long", &long_hash, &alice.id)
+                .create(&blobs, "Too Long", "", &long_hash, &alice.id)
                 .await,
             Err(SoundboardError::InvalidArgument(_))
         ));
@@ -430,10 +470,11 @@ mod tests {
         let wav = make_wav_bytes(48_000, 24_000);
         let wav_hash = blobs.store_bytes(&wav).await.unwrap().unwrap().to_string();
         let sound = directory
-            .create(&blobs, "  Airhorn  ", &wav_hash, &alice.id)
+            .create(&blobs, "  Airhorn  ", " 📢 ", &wav_hash, &alice.id)
             .await
             .unwrap();
         assert_eq!(sound.name, "Airhorn");
+        assert_eq!(sound.emoji, "📢");
         assert_eq!(sound.duration_ms, 500);
         assert_eq!(rx.borrow_and_update().len(), 1);
         assert!(
@@ -471,6 +512,34 @@ mod tests {
         assert_eq!(renamed.name, "Foghorn");
         assert_eq!(renamed.blob_hash, sound.blob_hash);
         assert_eq!(rx.borrow_and_update()[0].name, "Foghorn");
+        assert_eq!(renamed.emoji, "📢", "renaming keeps the emoji");
+
+        // Only Alice (or an Admin/Owner) changes its emoji, to a valid one or none.
+        assert!(matches!(
+            directory
+                .set_emoji(&sound.id, "🦆", &bob.id, Role::Member)
+                .await,
+            Err(SoundboardError::Forbidden)
+        ));
+        assert!(matches!(
+            directory
+                .set_emoji(&sound.id, "🦆 🦆", &alice.id, Role::Member)
+                .await,
+            Err(SoundboardError::InvalidArgument(_))
+        ));
+        let ducked = directory
+            .set_emoji(&sound.id, "🦆", &alice.id, Role::Member)
+            .await
+            .unwrap();
+        assert_eq!(ducked.emoji, "🦆");
+        assert_eq!(ducked.name, "Foghorn");
+        assert_eq!(rx.borrow_and_update()[0].emoji, "🦆");
+        let cleared = directory
+            .set_emoji(&sound.id, " ", &owner.id, Role::Owner)
+            .await
+            .unwrap();
+        assert_eq!(cleared.emoji, "");
+        assert_eq!(rx.borrow_and_update()[0].emoji, "");
 
         // Alice can delete her own sound.
         directory
@@ -481,7 +550,7 @@ mod tests {
 
         // Owner can delete Alice's sound.
         let sound2 = directory
-            .create(&blobs, "Drumroll", &wav_hash, &alice.id)
+            .create(&blobs, "Drumroll", "", &wav_hash, &alice.id)
             .await
             .unwrap();
         directory

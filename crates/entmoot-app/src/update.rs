@@ -744,10 +744,11 @@ impl EntmootApp {
                     }
                     let path = conn.soundboard_pending_file.clone()?;
                     conn.soundboard_uploading = true;
-                    Some((name, path))
+                    let emoji = conn.soundboard_emoji_input.trim().to_string();
+                    Some((name, emoji, path))
                 });
-                if let Some((name, path)) = pending {
-                    self.send_cmd(ClientCommand::CreateSoundboardSound { name, path });
+                if let Some((name, emoji, path)) = pending {
+                    self.send_cmd(ClientCommand::CreateSoundboardSound { name, emoji, path });
                 }
             }
             Message::DeleteSoundboardSound(sound_id) => {
@@ -784,6 +785,30 @@ impl EntmootApp {
                     .and_then(|conn| conn.server_settings.as_mut())
                 {
                     settings.clip_rename = None;
+                }
+            }
+            Message::ToggleClipIconPicker(target) => self.toggle_clip_icon_picker(target),
+            Message::ClipIconDraftChanged(draft) => {
+                if let Some(picker) = self
+                    .connected
+                    .as_mut()
+                    .and_then(|conn| conn.server_settings.as_mut())
+                    .and_then(|settings| settings.clip_icon_picker.as_mut())
+                {
+                    picker.draft = draft;
+                }
+            }
+            Message::PickClipIcon(emoji) => self.pick_clip_icon(&emoji),
+            Message::SubmitClipIconDraft => {
+                let typed = self
+                    .connected
+                    .as_ref()
+                    .and_then(|conn| conn.server_settings.as_ref())
+                    .and_then(|settings| settings.clip_icon_picker.as_ref())
+                    .map(|picker| picker.draft.trim().to_owned())
+                    .filter(|typed| !typed.is_empty());
+                if let Some(typed) = typed {
+                    self.pick_clip_icon(&typed);
                 }
             }
             Message::PlaySoundboardSound(sound_id) => {
@@ -1007,6 +1032,10 @@ impl EntmootApp {
                         || std::mem::take(&mut conn.soundboard_open)
                         || std::mem::take(&mut conn.confirm_leave)
                         || std::mem::take(&mut conn.server_menu_open)
+                        || conn
+                            .server_settings
+                            .as_mut()
+                            .is_some_and(|settings| settings.clip_icon_picker.take().is_some())
                         || conn
                             .server_settings
                             .as_mut()
