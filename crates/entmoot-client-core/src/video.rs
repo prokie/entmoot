@@ -119,6 +119,11 @@ pub struct VideoViewerTelemetry {
     /// Largest gap between frames the UI drew over the last second of frames, in ms; `None`
     /// until a second has been measured.
     pub shown_worst_gap_ms: Option<f32>,
+    /// Size of the largest frame received over the last 5 to 10 seconds, in bytes; `0` before
+    /// the first frame.
+    pub largest_frame_bytes: u32,
+    /// Whether that largest frame was a keyframe.
+    pub largest_frame_keyframe: bool,
     /// Latest received GOP ID (if any).
     pub latest_gop_id: Option<u32>,
 }

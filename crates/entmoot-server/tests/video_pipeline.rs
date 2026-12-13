@@ -296,6 +296,7 @@ async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audi
     assert!(bob_track_stats.frames_decoded >= 4);
     assert!(bob_track_stats.bytes_received > 0);
     assert!(bob_track_stats.keyframes_received >= 1);
+    assert!(bob_track_stats.largest_frame_bytes > 0);
     assert!(bob_track_stats.decode_ms > 0.0);
     assert!(
         bob_track_stats.frames_shown >= 1,

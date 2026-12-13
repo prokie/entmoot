@@ -96,6 +96,20 @@ impl RateMeter {
     }
 }
 
+/// Formats a byte count as `850 B`, `4.2 KB`, `182 KB` or `1.4 MB`, in decimal units like the
+/// bit rates.
+pub fn format_bytes(bytes: f64) -> String {
+    if bytes >= 1_000_000.0 {
+        format!("{:.1} MB", bytes / 1_000_000.0)
+    } else if bytes >= 10_000.0 {
+        format!("{:.0} KB", bytes / 1_000.0)
+    } else if bytes >= 1_000.0 {
+        format!("{:.1} KB", bytes / 1_000.0)
+    } else {
+        format!("{bytes:.0} B")
+    }
+}
+
 /// Formats a bit rate as `850 kbps` or `12.3 Mbps`.
 pub fn format_bitrate(bits_per_sec: f64) -> String {
     if bits_per_sec >= 1_000_000.0 {
@@ -149,6 +163,14 @@ mod tests {
         assert_eq!(meter.rate(Counter::WatchFrames(2)), Some(30.0));
         meter.clear();
         assert_eq!(meter.rate(Counter::WatchFrames(1)), None);
+    }
+
+    #[test]
+    fn formats_byte_counts() {
+        assert_eq!(format_bytes(850.0), "850 B");
+        assert_eq!(format_bytes(4_200.0), "4.2 KB");
+        assert_eq!(format_bytes(182_400.0), "182 KB");
+        assert_eq!(format_bytes(1_400_000.0), "1.4 MB");
     }
 
     #[test]

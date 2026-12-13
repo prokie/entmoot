@@ -7,6 +7,10 @@ use std::time::Duration;
 /// How long each [`WorstGap`] window lasts, in µs.
 const GAP_WINDOW_US: u64 = 1_000_000;
 
+/// How long each [`RecentLargest`] window lasts, in µs: long enough that the two windows it
+/// keeps always hold a keyframe at the default 2 s keyframe interval.
+const LARGEST_WINDOW_US: u64 = 5_000_000;
+
 /// Folds `sample` into the running average in `avg_us` (about the last 16 frames). Only one
 /// thread writes it.
 pub(super) fn update_average_us(avg_us: &AtomicU32, sample: Duration) {
@@ -83,6 +87,64 @@ impl ArrivalJitter {
     }
 }
 
+/// An encoded frame's size, and whether it was a keyframe.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FrameSize {
+    pub(crate) bytes: u32,
+    pub(crate) keyframe: bool,
+}
+
+impl FrameSize {
+    /// Packs the size into one `u64`, to share it through an atomic.
+    pub(crate) fn to_bits(self) -> u64 {
+        u64::from(self.bytes) | (u64::from(self.keyframe) << 32)
+    }
+
+    /// Unpacks a size packed by [`Self::to_bits`].
+    pub(crate) fn from_bits(bits: u64) -> Self {
+        Self {
+            bytes: bits as u32,
+            keyframe: (bits >> 32) & 1 == 1,
+        }
+    }
+}
+
+/// The largest frame over the last 5 to 10 seconds. It keeps the previous window too, so a
+/// keyframe, which comes only every few seconds, doesn't vanish whenever a window starts.
+#[derive(Debug, Default)]
+pub(crate) struct RecentLargest {
+    window_start_us: Option<u64>,
+    current: FrameSize,
+    previous: FrameSize,
+}
+
+impl RecentLargest {
+    /// Records a frame of `size` at `at_us` on a monotonic µs clock, and returns the largest
+    /// frame of the current and previous windows.
+    pub(crate) fn record(&mut self, at_us: u64, size: FrameSize) -> FrameSize {
+        let start = *self.window_start_us.get_or_insert(at_us);
+        let elapsed = at_us.saturating_sub(start);
+        if elapsed >= LARGEST_WINDOW_US {
+            // After a pause of two windows or more, the last window isn't recent either.
+            self.previous = if elapsed >= 2 * LARGEST_WINDOW_US {
+                FrameSize::default()
+            } else {
+                self.current
+            };
+            self.current = FrameSize::default();
+            self.window_start_us = Some(at_us);
+        }
+        if size.bytes > self.current.bytes {
+            self.current = size;
+        }
+        if self.previous.bytes > self.current.bytes {
+            self.previous
+        } else {
+            self.current
+        }
+    }
+}
+
 /// Stores `value` in `atomic` as whole microseconds, saturating.
 pub(super) fn store_us(atomic: &AtomicU32, value: Duration) {
     atomic.store(
@@ -148,6 +210,45 @@ mod tests {
             bursty_jitter > Duration::from_millis(10),
             "bursty jitter {bursty_jitter:?}"
         );
+    }
+
+    #[test]
+    fn largest_frame_outlives_one_window_but_not_two() {
+        let key = FrameSize {
+            bytes: 180_000,
+            keyframe: true,
+        };
+        let small = |bytes| FrameSize {
+            bytes,
+            keyframe: false,
+        };
+        let mut largest = RecentLargest::default();
+        assert_eq!(largest.record(0, key), key);
+        assert_eq!(largest.record(1_000_000, small(12_000)), key);
+        // A new window keeps the keyframe from the last one.
+        assert_eq!(largest.record(5_000_000, small(10_000)), key);
+        assert_eq!(largest.record(6_000_000, small(40_000)), key);
+        // The window after that no longer has it.
+        assert_eq!(largest.record(10_000_000, small(11_000)), small(40_000));
+        // A pause of two windows forgets everything before it.
+        assert_eq!(largest.record(30_000_000, small(9_000)), small(9_000));
+    }
+
+    #[test]
+    fn frame_sizes_round_trip_through_bits() {
+        for size in [
+            FrameSize::default(),
+            FrameSize {
+                bytes: u32::MAX,
+                keyframe: true,
+            },
+            FrameSize {
+                bytes: 12_345,
+                keyframe: false,
+            },
+        ] {
+            assert_eq!(FrameSize::from_bits(size.to_bits()), size);
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 use super::icons::{self, Icon};
 use super::voice::{codec_label, kind_label};
-use crate::stats::{Counter, format_bitrate};
+use crate::stats::{Counter, format_bitrate, format_bytes};
 use crate::video_stage::{FILMSTRIP_TILE_HEIGHT, FILMSTRIP_TILE_WIDTH, VideoLayout, grid_columns};
 use crate::video_tile::VideoTile;
 use crate::{ConnectedServerState, EntmootApp, LocalVideoState, Message, theme};
@@ -234,6 +234,17 @@ impl EntmootApp {
                 .rate(bytes)
                 .map_or_else(|| "–".to_string(), |b| format_bitrate(b * 8.0)),
         ));
+        // A keyframe many times the average frame holds up the frames behind it.
+        let average = match (self.rates.rate(bytes), self.rates.rate(frames)) {
+            (Some(bytes), Some(frames)) if frames > 0.0 => format_bytes(bytes / frames),
+            _ => "–".to_string(),
+        };
+        let largest = match (t.largest_frame_bytes, t.largest_frame_keyframe) {
+            (0, _) => "–".to_string(),
+            (bytes, true) => format!("{} (keyframe)", format_bytes(f64::from(bytes))),
+            (bytes, false) => format_bytes(f64::from(bytes)),
+        };
+        details.push(("Frame size", format!("avg {average}, largest {largest}")));
         details.push(("Jitter", format!("{:.1} ms", t.jitter_ms)));
         // Delay we add: waiting for the decoder (a backlog), then decoding.
         details.push((
@@ -1048,6 +1059,8 @@ mod tests {
                 decode_ms: 4.3,
                 shown_worst_gap_ms: Some(50.0),
                 sender_worst_gap_ms: Some(17.0),
+                largest_frame_bytes: 182_400,
+                largest_frame_keyframe: true,
                 latest_gop_id: Some(1),
                 ..VideoViewerTelemetry::default()
             },
@@ -1064,6 +1077,7 @@ mod tests {
             ("Frame rate", "– fps decoded, – shown"),
             ("Frame gaps", "worst 50 ms (sender 17 ms)"),
             ("Keyframes", "3 (1 requested)"),
+            ("Frame size", "avg –, largest 182 KB (keyframe)"),
         ] {
             assert!(
                 badge.details.contains(&(row.0, row.1.to_string())),

@@ -15,7 +15,9 @@ use tracing::{debug, info, warn};
 
 use crate::client::{VideoGopReceiver, VideoStreamTransport};
 
-use super::timing::{ArrivalJitter, WorstGap, average_ms, store_us, update_average_us};
+use super::timing::{
+    ArrivalJitter, FrameSize, RecentLargest, WorstGap, average_ms, store_us, update_average_us,
+};
 use super::{VideoEngineError, VideoFrameSlot, VideoViewerTelemetry};
 
 /// Minimum delay between consecutive automatic recovery PLI requests per watched track.
@@ -58,6 +60,8 @@ struct WatchedTrackShared {
     jitter_us: AtomicU32,
     /// See [`VideoViewerTelemetry::sender_worst_gap_ms`]; in µs, `0` until measured.
     sender_worst_gap_us: AtomicU32,
+    /// The largest recent frame, packed by [`FrameSize::to_bits`].
+    largest_frame: AtomicU64,
     last_pli_ms: AtomicU64,
     started_at: Instant,
     pli_tx: tokio_mpsc::UnboundedSender<u32>,
@@ -120,6 +124,7 @@ impl WatchedTrackShared {
         let raw_gop = self.latest_gop_id.load(Ordering::Acquire);
         let shown = self.frame_slot.shown_stats();
         let sender_worst_gap_us = self.sender_worst_gap_us.load(Ordering::Relaxed);
+        let largest_frame = FrameSize::from_bits(self.largest_frame.load(Ordering::Relaxed));
         VideoViewerTelemetry {
             track_id: self.track_id,
             codec,
@@ -138,6 +143,8 @@ impl WatchedTrackShared {
             sender_worst_gap_ms: (sender_worst_gap_us != 0)
                 .then(|| sender_worst_gap_us as f32 / 1000.0),
             shown_worst_gap_ms: shown.worst_gap.map(|gap| gap.as_secs_f32() * 1000.0),
+            largest_frame_bytes: largest_frame.bytes,
+            largest_frame_keyframe: largest_frame.keyframe,
             latest_gop_id: (raw_gop != NO_GOP_RECEIVED).then_some(raw_gop as u32),
         }
     }
@@ -213,6 +220,7 @@ impl VideoViewerManager {
             decode_avg_us: AtomicU32::new(0),
             jitter_us: AtomicU32::new(0),
             sender_worst_gap_us: AtomicU32::new(0),
+            largest_frame: AtomicU64::new(0),
             last_pli_ms: AtomicU64::new(0),
             started_at: Instant::now(),
             pli_tx: self.pli_tx.clone(),
@@ -410,6 +418,7 @@ fn run_video_decode_loop(
     let mut decoded_out: Vec<VideoFrame> = Vec::with_capacity(2);
     let mut jitter = ArrivalJitter::default();
     let mut sender_gaps = WorstGap::default();
+    let mut largest = RecentLargest::default();
 
     while !shared.stop_flag.load(Ordering::Acquire) {
         let unit = match pkt_rx.recv_timeout(Duration::from_millis(25)) {
@@ -441,6 +450,14 @@ fn run_video_decode_loop(
         }
 
         let is_keyframe = (frame_hdr.flags & VideoFrameHeader::FLAG_KEYFRAME) != 0;
+        let size = FrameSize {
+            bytes: u32::try_from(unit.payload.len()).unwrap_or(u32::MAX),
+            keyframe: is_keyframe,
+        };
+        shared.largest_frame.store(
+            largest.record(arrival_us, size).to_bits(),
+            Ordering::Relaxed,
+        );
         let gop_w = u32::from(gop_hdr.width);
         let gop_h = u32::from(gop_hdr.height);
 
