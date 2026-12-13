@@ -724,6 +724,7 @@ fn clip_icons_are_picked_for_new_clips_and_our_own() {
 
     use entmoot_proto::wire::SoundboardSoundInfo;
 
+    use crate::emoji::EmojiTab;
     use crate::{ClipIconPicker, ClipIconTarget, ServerSettingsPage};
 
     fn picker(app: &EntmootApp) -> Option<&ClipIconPicker> {
@@ -820,16 +821,26 @@ fn clip_icons_are_picked_for_new_clips_and_our_own() {
     let _ = app.update(own());
     assert!(picker(&app).is_none());
 
-    // A typed emoji with spaces is refused, keeping the picker open; a valid one is sent
-    // trimmed, and closes it.
+    // It opens at its suggestions. A tab shows its category, and clears the search.
     let _ = app.update(own());
-    let _ = app.update(Message::ClipIconDraftChanged("🎉 🎉".into()));
+    assert_eq!(picker(&app).map(|p| p.tab), Some(EmojiTab::Suggested));
+    let _ = app.update(Message::ClipIconSearchChanged("duck".into()));
     let _ = app.view(app.main_window);
-    let _ = app.update(Message::SubmitClipIconDraft);
+    let animals = EmojiTab::Group(emojis::Group::AnimalsAndNature);
+    let _ = app.update(Message::ClipIconTabPicked(animals));
+    assert_eq!(picker(&app).map(|p| p.tab), Some(animals));
+    assert_eq!(picker(&app).map(|p| p.search.as_str()), Some(""));
+    let _ = app.view(app.main_window);
+
+    // Enter on a search finding nothing keeps the picker open; on one finding emoji it sends
+    // the first, and closes it.
+    let _ = app.update(Message::ClipIconSearchChanged("no such emoji".into()));
+    let _ = app.view(app.main_window);
+    let _ = app.update(Message::SubmitClipIconSearch);
     assert!(picker(&app).is_some());
     assert!(sent_commands(&mut rx).is_empty());
-    let _ = app.update(Message::ClipIconDraftChanged(" 🎉 ".into()));
-    let _ = app.update(Message::SubmitClipIconDraft);
+    let _ = app.update(Message::ClipIconSearchChanged(" 🎉 ".into()));
+    let _ = app.update(Message::SubmitClipIconSearch);
     assert!(picker(&app).is_none());
     assert!(matches!(
         sent_commands(&mut rx).as_slice(),

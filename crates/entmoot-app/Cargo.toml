@@ -11,6 +11,7 @@ default-run = "entmoot-app"
 
 [dependencies]
 chrono.workspace = true
+emojis.workspace = true
 entmoot-client-core.workspace = true
 entmoot-proto.workspace = true
 iced.workspace = true
@@ -21,6 +22,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+cosmic-text.workspace = true
 entmoot-video.workspace = true
 naga.workspace = true
 tempfile.workspace = true

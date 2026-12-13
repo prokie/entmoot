@@ -103,6 +103,8 @@ jobs:
           }
 
           Copy-Item README.md, docs/self-hosting.md, deploy/entmoot.example.toml $out
+          # Entmoot.exe has Noto Color Emoji built in; its license (SIL OFL 1.1) goes with it.
+          Copy-Item crates/entmoot-app/assets/fonts/LICENSE (Join-Path $out "NotoColorEmoji-LICENSE.txt")
           Get-ChildItem $out | Format-Table Name, Length
           Compress-Archive -Path $out -DestinationPath "$env:PACKAGE.zip"
 

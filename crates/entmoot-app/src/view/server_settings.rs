@@ -7,13 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use entmoot_client_core::ListedInvite;
 use entmoot_proto::wire::{BanInfo, Role, SoundboardSoundInfo, UserInfo};
-use entmoot_proto::{
-    MAX_SOUNDBOARD_DURATION_MS, MAX_SOUNDBOARD_SOUNDS, is_valid_soundboard_emoji,
-    is_valid_soundboard_name,
-};
+use entmoot_proto::{MAX_SOUNDBOARD_DURATION_MS, MAX_SOUNDBOARD_SOUNDS, is_valid_soundboard_name};
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Column, Row, Space, button, column, container, image, row, text, text_input, tooltip,
+    Column, Row, Space, button, column, container, image, row, scrollable, text, text_input,
+    tooltip,
 };
 use iced::{Alignment, Color, Element, Font, Length, Padding};
 
@@ -28,24 +26,22 @@ use super::sidebar::server_monogram;
 use super::soundboard::format_duration_ms;
 use super::{CHANNEL_LIST_SPACING, avatar, hairline, with_tooltip};
 use crate::chat::format_timestamp_ms;
+use crate::emoji::{self, EMOJI_FONT, EmojiTab};
 use crate::state::INVITE_EXPIRY_PRESETS_SECS;
 use crate::{
-    CLIP_RENAME_INPUT_ID, ClipIconPicker, ClipIconTarget, ClipRename, ConnectedServerState,
-    EntmootApp, Message, ServerSettings, ServerSettingsPage, theme,
+    CLIP_ICON_SEARCH_ID, CLIP_RENAME_INPUT_ID, ClipIconPicker, ClipIconTarget, ClipRename,
+    ConnectedServerState, EntmootApp, Message, ServerSettings, ServerSettingsPage, theme,
 };
 
-/// The emoji the clip icon picker offers, picked with one click; others can be pasted in.
-const CLIP_ICONS: [&str; 40] = [
-    "📢", "📣", "🔔", "🎺", "🥁", "🎸", "🎹", "🎤", "🎵", "🎶", "👏", "🙌", "👋", "😂", "🤣", "😱",
-    "😮", "😢", "😡", "🤔", "😴", "🤫", "💥", "💨", "🔥", "⚡", "💣", "🚨", "⏰", "🎉", "🏆", "💀",
-    "👻", "🤖", "🐐", "🐶", "🐱", "🦆", "🐔", "💩",
-];
-/// Side of the square slot holding a clip's emoji in Server Settings.
+/// Side of the square slot holding a clip's emoji in Server Settings, and of each emoji button
+/// in the clip icon picker.
 const CLIP_ICON_SLOT: f32 = 32.0;
 /// Text size of a clip's emoji in Server Settings.
 const CLIP_EMOJI_SIZE: f32 = 18.0;
-/// Width of the field taking an emoji the clip icon picker does not offer.
-const CLIP_ICON_FIELD_WIDTH: f32 = 220.0;
+/// Side of a tab button of the clip icon picker.
+const EMOJI_TAB_SIZE: f32 = 28.0;
+/// Tallest the clip icon picker's emoji grid grows before it scrolls.
+const EMOJI_GRID_MAX_HEIGHT: f32 = 216.0;
 
 /// Width of the server's picture on the Overview page.
 const SERVER_AVATAR_SIZE: f32 = 64.0;
@@ -603,6 +599,7 @@ fn clip_icon_slot<'a>(
 ) -> Element<'a, Message> {
     let face: Element<'a, Message> = if !emoji.is_empty() {
         text(emoji)
+            .font(EMOJI_FONT)
             .size(CLIP_EMOJI_SIZE)
             .wrapping(Wrapping::None)
             .into()
@@ -631,54 +628,80 @@ fn clip_icon_slot<'a>(
     )
 }
 
-/// The emoji picker `picker`, with the clip's `current` emoji (empty for none) highlighted:
-/// the [`CLIP_ICONS`], a field taking any other emoji, and a button removing the icon when
-/// there is one.
+/// The emoji picker `picker`, with the clip's `current` emoji (empty for none) highlighted: a
+/// search field (and a button removing the icon when there is one), the tabs, and the shown
+/// tab's emoji, or, while the search is not blank, the emoji it finds.
 fn clip_icon_picker<'a>(picker: &'a ClipIconPicker, current: &str) -> Element<'a, Message> {
-    let choices = CLIP_ICONS
-        .iter()
-        .fold(Row::new().spacing(4), |choices, &emoji| {
-            choices.push(
-                button(
-                    container(text(emoji).size(CLIP_EMOJI_SIZE))
-                        .center(Length::Fixed(CLIP_ICON_SLOT)),
-                )
-                .padding(0)
-                .style(theme::icon_button(emoji == current))
-                .on_press(Message::PickClipIcon(emoji.to_owned())),
-            )
-        })
-        .wrap()
-        .vertical_spacing(4);
-
-    let typed = picker.draft.trim();
-    let can_use = !typed.is_empty() && is_valid_soundboard_emoji(typed);
-    let mut field = text_input("Or paste any other emoji", &picker.draft)
-        .on_input(Message::ClipIconDraftChanged)
-        .size(BODY_SIZE)
-        .padding([6, 10])
-        .width(CLIP_ICON_FIELD_WIDTH);
-    let mut use_typed = button(text("Use").size(12)).padding([5, 12]);
-    if can_use {
-        field = field.on_submit(Message::SubmitClipIconDraft);
-        use_typed = use_typed
-            .style(theme::primary_button(false))
-            .on_press(Message::SubmitClipIconDraft);
-    } else {
-        use_typed = use_typed.style(theme::toggle_button(false, false));
-    }
-    let mut other = row![field, use_typed, Space::new().width(Length::Fill)]
-        .spacing(8)
-        .align_y(Alignment::Center);
+    let searching = !picker.search.trim().is_empty();
+    let mut top = row![
+        text_input("Search emoji", &picker.search)
+            .id(CLIP_ICON_SEARCH_ID)
+            .on_input(Message::ClipIconSearchChanged)
+            .on_submit(Message::SubmitClipIconSearch)
+            .size(BODY_SIZE)
+            .padding([6, 10])
+            .width(Length::Fill),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
     if !current.is_empty() {
-        other = other.push(
+        top = top.push(
             button(text("Remove Icon").size(12))
                 .padding([5, 10])
                 .style(theme::soft_danger_button)
                 .on_press(Message::PickClipIcon(String::new())),
         );
     }
-    container(column![choices, other].spacing(10))
+
+    let tabs = EmojiTab::all().fold(Row::new().spacing(2), |tabs, tab| {
+        tabs.push(with_tooltip(
+            button(
+                container(text(tab.icon()).font(EMOJI_FONT).size(15))
+                    .center(Length::Fixed(EMOJI_TAB_SIZE)),
+            )
+            .padding(0)
+            .style(theme::icon_button(!searching && tab == picker.tab))
+            .on_press(Message::ClipIconTabPicked(tab)),
+            tab.label(),
+            tooltip::Position::Top,
+        ))
+    });
+
+    let shown = if searching {
+        emoji::search(&picker.search)
+    } else {
+        picker.tab.emojis()
+    };
+    let grid: Element<'a, Message> = if shown.is_empty() {
+        text(format!("No emoji match “{}”.", picker.search.trim()))
+            .size(NOTE_SIZE)
+            .color(theme::TEXT_MUTED)
+            .into()
+    } else {
+        let buttons = shown
+            .into_iter()
+            .fold(Row::new().spacing(4), |grid, emoji| {
+                grid.push(
+                    button(
+                        container(text(emoji).font(EMOJI_FONT).size(CLIP_EMOJI_SIZE))
+                            .center(Length::Fixed(CLIP_ICON_SLOT)),
+                    )
+                    .padding(0)
+                    .style(theme::icon_button(emoji == current))
+                    .on_press(Message::PickClipIcon(emoji.to_owned())),
+                )
+            });
+        container(
+            scrollable(buttons.wrap().vertical_spacing(4))
+                .height(Length::Shrink)
+                .width(Length::Fill),
+        )
+        .max_height(EMOJI_GRID_MAX_HEIGHT)
+        .width(Length::Fill)
+        .into()
+    };
+
+    container(column![top, tabs, grid].spacing(10))
         .padding(10)
         .width(Length::Fill)
         .style(theme::composer_style)

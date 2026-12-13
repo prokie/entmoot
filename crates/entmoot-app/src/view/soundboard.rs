@@ -16,6 +16,7 @@ use iced::{Alignment, Element, Font, Length};
 use super::icons::{self, Icon};
 use super::server_settings::preview_button;
 use super::{modal_close_button, with_tooltip};
+use crate::emoji::EMOJI_FONT;
 use crate::{ConnectedServerState, EntmootApp, Message, ServerSettingsPage, theme};
 
 /// Maximum height of the scrollable sound grid inside the modal.
@@ -295,6 +296,7 @@ impl EntmootApp {
             .into()
         } else {
             text(&sound.emoji)
+                .font(EMOJI_FONT)
                 .size(TILE_EMOJI_SIZE)
                 .wrapping(Wrapping::None)
                 .into()

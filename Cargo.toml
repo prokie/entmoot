@@ -52,8 +52,15 @@ chrono = { version = "0.4.46", default-features = false, features = [
     "std",
 ] }
 clap = { version = "4.6.10", features = ["derive"] }
+# Dev-only: checks that `entmoot-app`'s bundled emoji font draws every emoji it offers, shaped
+# as `iced` shapes text. Must be the `cosmic-text` that `iced` uses (0.15 for iced 0.14): bump
+# it only with `iced`.
+cosmic-text = "0.15.0"
 directories = "6.0.0"
 ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pem"] }
+# The emoji offered for soundboard clip icons, by category, with names to search them by. Its
+# Unicode version must not pass that of the bundled emoji font (`emoji::tests` checks).
+emojis = "0.9.1"
 # `image-without-codecs`: the client core decodes images itself, off the UI thread. `svg`: the
 # app's icons.
 iced = { version = "0.14", features = [

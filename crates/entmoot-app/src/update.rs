@@ -29,7 +29,10 @@ use crate::channel_drag::ChannelDrag;
 use crate::mentions;
 use crate::message::{ActiveStage, Message, ServerSettingsPage};
 use crate::state::{ConfirmRemoval, DEFAULT_INVITE_EXPIRY_SECS, EntmootApp, VoiceUserDrag};
-use crate::{CHANNEL_NAME_INPUT_ID, CLIP_RENAME_INPUT_ID, COMPOSER_INPUT_ID, RESTART_AFTER_EXIT};
+use crate::{
+    CHANNEL_NAME_INPUT_ID, CLIP_ICON_SEARCH_ID, CLIP_RENAME_INPUT_ID, COMPOSER_INPUT_ID,
+    RESTART_AFTER_EXIT, emoji,
+};
 
 impl EntmootApp {
     /// Applies one [`Message`] and reconciles video-stage layout, fullscreen, and popout state.
@@ -787,28 +790,29 @@ impl EntmootApp {
                     settings.clip_rename = None;
                 }
             }
-            Message::ToggleClipIconPicker(target) => self.toggle_clip_icon_picker(target),
-            Message::ClipIconDraftChanged(draft) => {
-                if let Some(picker) = self
-                    .connected
-                    .as_mut()
-                    .and_then(|conn| conn.server_settings.as_mut())
-                    .and_then(|settings| settings.clip_icon_picker.as_mut())
-                {
-                    picker.draft = draft;
+            Message::ToggleClipIconPicker(target) => {
+                if self.toggle_clip_icon_picker(target) {
+                    return operation::focus(CLIP_ICON_SEARCH_ID);
+                }
+            }
+            Message::ClipIconTabPicked(tab) => {
+                if let Some(picker) = self.clip_icon_picker_mut() {
+                    picker.tab = tab;
+                    picker.search.clear();
+                }
+            }
+            Message::ClipIconSearchChanged(search) => {
+                if let Some(picker) = self.clip_icon_picker_mut() {
+                    picker.search = search;
                 }
             }
             Message::PickClipIcon(emoji) => self.pick_clip_icon(&emoji),
-            Message::SubmitClipIconDraft => {
-                let typed = self
-                    .connected
-                    .as_ref()
-                    .and_then(|conn| conn.server_settings.as_ref())
-                    .and_then(|settings| settings.clip_icon_picker.as_ref())
-                    .map(|picker| picker.draft.trim().to_owned())
-                    .filter(|typed| !typed.is_empty());
-                if let Some(typed) = typed {
-                    self.pick_clip_icon(&typed);
+            Message::SubmitClipIconSearch => {
+                let first = self
+                    .clip_icon_picker_mut()
+                    .and_then(|picker| emoji::search(&picker.search).first().copied());
+                if let Some(first) = first {
+                    self.pick_clip_icon(first);
                 }
             }
             Message::PlaySoundboardSound(sound_id) => {

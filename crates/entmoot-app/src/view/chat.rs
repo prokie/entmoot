@@ -24,6 +24,7 @@ use crate::chat::{
     QUICK_REACTIONS, continues_group, format_full_timestamp_ms, format_time_of_day_ms,
     format_timestamp_ms,
 };
+use crate::emoji::EMOJI_FONT;
 use crate::{
     CHAT_TIMELINE_ID, COMPOSER_INPUT_ID, ConnectedServerState, EntmootApp, Message, mentions, theme,
 };
@@ -394,7 +395,7 @@ impl EntmootApp {
                 container(
                     row![
                         with_tooltip(attach_btn, "Attach files", tooltip::Position::Top),
-                        text_input(&format!("Message #{ch_name} (Markdown supported)…"), draft)
+                        text_input(&format!("Message #{ch_name}…"), draft)
                             .id(COMPOSER_INPUT_ID)
                             .on_input(Message::ChatDraftChanged)
                             .on_paste(Message::ChatDraftPasted)
@@ -583,9 +584,14 @@ impl EntmootApp {
             let mut pills = Row::new().spacing(6).align_y(Alignment::Center);
             for reaction in &msg.reactions {
                 let reacted = reaction.user_ids.iter().any(|u| u == &conn.self_user.id);
-                let label = format!("{} {}", reaction.emoji, reaction.user_ids.len());
+                let label = row![
+                    text(&reaction.emoji).font(EMOJI_FONT).size(12),
+                    text(reaction.user_ids.len()).size(12),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center);
                 pills = pills.push(
-                    button(text(label).size(12))
+                    button(label)
                         .padding([3, 8])
                         .style(theme::reaction_pill_button(reacted))
                         .on_press(Message::ToggleReaction {
@@ -602,7 +608,7 @@ impl EntmootApp {
             let mut picker = Row::new().spacing(4).align_y(Alignment::Center);
             for &emoji in QUICK_REACTIONS {
                 picker = picker.push(
-                    button(text(emoji).size(13))
+                    button(text(emoji).font(EMOJI_FONT).size(13))
                         .padding([3, 7])
                         .style(theme::reaction_pill_button(false))
                         .on_press(Message::ToggleReaction {

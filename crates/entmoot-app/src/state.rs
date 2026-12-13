@@ -24,6 +24,7 @@ use crate::attachments::{ImageCache, PendingUploads, SaveState, inline_image};
 use crate::channel_dialog::ChannelDialog;
 use crate::channel_drag::ChannelDrag;
 use crate::chat::ChatStore;
+use crate::emoji::EmojiTab;
 use crate::mentions::{self, MentionPick};
 use crate::message::{ActiveStage, Message, ParticipantMenu, ServerSettingsPage, SettingsPage};
 use crate::share_dialog::ShareDialog;
@@ -148,12 +149,13 @@ pub(crate) struct ClipRename {
     pub(crate) draft: String,
 }
 
-/// The emoji picker open in Server Settings → Soundboard: whose icon it picks, and the emoji
-/// typed into it so far.
+/// The emoji picker open in Server Settings → Soundboard: whose icon it picks, the tab shown,
+/// and the search typed so far, whose results replace the tab while it is not blank.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ClipIconPicker {
     pub(crate) target: ClipIconTarget,
-    pub(crate) draft: String,
+    pub(crate) tab: EmojiTab,
+    pub(crate) search: String,
 }
 
 /// Whose icon a [`ClipIconPicker`] picks.
@@ -1183,11 +1185,12 @@ impl EntmootApp {
         }
     }
 
-    /// Opens the emoji picker for `target` in the viewed server's settings, or closes it if it
-    /// is open for `target` already. A clip we may not change gets none.
-    pub(crate) fn toggle_clip_icon_picker(&mut self, target: ClipIconTarget) {
+    /// Opens the emoji picker for `target` in the viewed server's settings, at its suggestions,
+    /// or closes it if it is open for `target` already. A clip we may not change gets none.
+    /// Returns whether it opened.
+    pub(crate) fn toggle_clip_icon_picker(&mut self, target: ClipIconTarget) -> bool {
         let Some(conn) = self.connected.as_mut() else {
-            return;
+            return false;
         };
         if let ClipIconTarget::Clip(sound_id) = &target
             && !conn
@@ -1195,21 +1198,34 @@ impl EntmootApp {
                 .iter()
                 .any(|s| &s.id == sound_id && conn.can_manage_soundboard_sound(s))
         {
-            return;
+            return false;
         }
         let Some(settings) = conn.server_settings.as_mut() else {
-            return;
+            return false;
         };
         if settings
             .clip_icon_picker
             .take_if(|picker| picker.target == target)
-            .is_none()
+            .is_some()
         {
-            settings.clip_icon_picker = Some(ClipIconPicker {
-                target,
-                draft: String::new(),
-            });
+            return false;
         }
+        settings.clip_icon_picker = Some(ClipIconPicker {
+            target,
+            tab: EmojiTab::Suggested,
+            search: String::new(),
+        });
+        true
+    }
+
+    /// The open clip icon picker, if any.
+    pub(crate) fn clip_icon_picker_mut(&mut self) -> Option<&mut ClipIconPicker> {
+        self.connected
+            .as_mut()?
+            .server_settings
+            .as_mut()?
+            .clip_icon_picker
+            .as_mut()
     }
 
     /// Gives the clip the open emoji picker is for `emoji` (trimmed; empty removes its icon),
