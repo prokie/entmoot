@@ -25,6 +25,8 @@ pub struct VideoStageState {
     pub spotlight_track: Option<u32>,
     /// Whether the filmstrip of non-spotlighted tiles is shown below the spotlight.
     pub show_filmstrip: bool,
+    /// Video track whose `Stream Stats` popover is currently pinned open hands-free.
+    pub pinned_stats_track: Option<u32>,
 }
 
 impl Default for VideoStageState {
@@ -33,6 +35,7 @@ impl Default for VideoStageState {
             layout: VideoLayout::Grid,
             spotlight_track: None,
             show_filmstrip: true,
+            pinned_stats_track: None,
         }
     }
 }
@@ -61,28 +64,53 @@ impl VideoStageState {
         self.show_filmstrip = !self.show_filmstrip;
     }
 
+    /// Toggles the pinned `Stream Stats` popover for `track_id`.
+    pub fn toggle_pinned_stats(&mut self, track_id: u32) {
+        if self.pinned_stats_track == Some(track_id) {
+            self.pinned_stats_track = None;
+        } else {
+            self.pinned_stats_track = Some(track_id);
+        }
+    }
+
+    /// Clears any pinned `Stream Stats` popover.
+    pub fn unpin_stats(&mut self) {
+        self.pinned_stats_track = None;
+    }
+
     /// Resets layout state when leaving a voice channel or disconnecting.
     pub fn reset(&mut self) {
         *self = Self::default();
     }
 
-    /// Reconciles `spotlight_track` against the currently active video tracks.
+    /// Reconciles `spotlight_track` and `pinned_stats_track` against the currently active video
+    /// tracks.
     ///
-    /// If the pinned track ended (or none was picked yet in Spotlight mode), picks the first
-    /// active screen share if one is present, otherwise the first active tile.
+    /// If the pinned spotlight track ended (or none was picked yet in Spotlight mode), picks the
+    /// first active screen share if one is present, otherwise the first active tile. Any pinned
+    /// stats popover whose track ended or moved into the filmstrip is cleared.
     pub fn reconcile(&mut self, active_tracks: &[(u32, VideoStreamKind)]) {
         if active_tracks.is_empty() {
             self.spotlight_track = None;
+            self.pinned_stats_track = None;
             return;
         }
         let still_active = self
             .spotlight_track
             .is_some_and(|id| active_tracks.iter().any(|(t, _)| *t == id));
-        if still_active {
-            return;
-        }
-        if self.layout == VideoLayout::Spotlight || self.spotlight_track.is_some() {
+        if !still_active
+            && (self.layout == VideoLayout::Spotlight || self.spotlight_track.is_some())
+        {
             self.spotlight_track = preferred_spotlight(active_tracks);
+        }
+        if let Some(pinned) = self.pinned_stats_track {
+            let visible_on_stage = active_tracks.iter().any(|(t, _)| *t == pinned)
+                && (self.layout != VideoLayout::Spotlight
+                    || active_tracks.len() <= 1
+                    || self.resolved_spotlight(active_tracks) == Some(pinned));
+            if !visible_on_stage {
+                self.pinned_stats_track = None;
+            }
         }
     }
 
@@ -181,5 +209,37 @@ mod tests {
         stage.spotlight(5, &[(5, SCREEN)]);
         stage.reset();
         assert_eq!(stage, VideoStageState::default());
+    }
+
+    #[test]
+    fn pinned_stats_toggle_unpin_and_clear_when_track_leaves_or_demotes() {
+        let mut stage = VideoStageState::default();
+        let tracks = [(10, CAM), (20, SCREEN)];
+
+        stage.toggle_pinned_stats(10);
+        assert_eq!(stage.pinned_stats_track, Some(10));
+        stage.reconcile(&tracks);
+        assert_eq!(stage.pinned_stats_track, Some(10));
+
+        // Clicking again unpins.
+        stage.toggle_pinned_stats(10);
+        assert_eq!(stage.pinned_stats_track, None);
+
+        // Pinning track 10 then switching to Spotlight demotes 10 to the filmstrip (20 takes
+        // spotlight), which clears the pin automatically.
+        stage.toggle_pinned_stats(10);
+        stage.set_layout(VideoLayout::Spotlight, &tracks);
+        assert_eq!(stage.pinned_stats_track, None);
+
+        // Pinning the spotlighted track survives reconcile until it leaves.
+        stage.toggle_pinned_stats(20);
+        stage.reconcile(&tracks);
+        assert_eq!(stage.pinned_stats_track, Some(20));
+        stage.reconcile(&[(10, CAM)]);
+        assert_eq!(stage.pinned_stats_track, None);
+
+        stage.toggle_pinned_stats(10);
+        stage.unpin_stats();
+        assert_eq!(stage.pinned_stats_track, None);
     }
 }

@@ -737,6 +737,49 @@ pub fn video_overlay_pill_style(_theme: &Theme) -> container::Style {
     }
 }
 
+/// Interactive stream quality pill button over a video tile: translucent dark when unpinned,
+/// tinted slate-blue with a crisp accent border while its `Stream Stats` popover is pinned open.
+pub fn video_overlay_pill_button(pinned: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_theme: &Theme, status: button::Status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let (bg, border_color) = if pinned {
+            (
+                if hovered {
+                    Color::from_rgba(0.20, 0.27, 0.40, 0.92)
+                } else {
+                    Color::from_rgba(0.16, 0.22, 0.34, 0.88)
+                },
+                Color { a: 0.75, ..ACCENT },
+            )
+        } else {
+            (
+                Color {
+                    a: if hovered { 0.86 } else { 0.72 },
+                    ..BG_VOICE_BAR
+                },
+                if hovered {
+                    Color {
+                        a: 0.5,
+                        ..BORDER_SUBTLE
+                    }
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: TEXT_PRIMARY,
+            border: Border {
+                color: border_color,
+                width: 1.0,
+                radius: 6.0.into(),
+            },
+            ..button::Style::default()
+        }
+    }
+}
+
 /// Black backdrop behind a fullscreen video tile, visible in the letterbox bars.
 pub fn video_tile_style(_theme: &Theme) -> container::Style {
     container::Style {

@@ -42,6 +42,18 @@ impl EntmootApp {
         self.close_hidden_emoji_picker();
         let active_tracks = self.active_video_tracks();
         self.video_stage.reconcile(&active_tracks);
+        let viewing_voice_stage = self.connected.as_ref().is_some_and(|c| {
+            c.active_voice_channel.is_some()
+                && c.active_stage == ActiveStage::VoiceStage
+                && c.server_settings.is_none()
+        }) && self.settings_page.is_none()
+            && !self.show_join_panel;
+        if !self.show_stream_info
+            || self.fullscreen.is_some()
+            || (self.popout_window.is_none() && !viewing_voice_stage)
+        {
+            self.video_stage.unpin_stats();
+        }
 
         // The stream can end, or the connection drop, while it is fullscreen.
         if let Some(fs) = self.fullscreen
@@ -632,15 +644,28 @@ impl EntmootApp {
                 }
             }
             Message::ToggleFilmstrip => self.video_stage.toggle_filmstrip(),
-            Message::OpenPopoutWindow => return self.open_popout_window(),
+            Message::TogglePinStreamStats(track_id) => {
+                if self.show_stream_info {
+                    self.video_stage.toggle_pinned_stats(track_id);
+                }
+            }
+            Message::UnpinStreamStats => self.video_stage.unpin_stats(),
+            Message::OpenPopoutWindow => {
+                self.video_stage.unpin_stats();
+                return self.open_popout_window();
+            }
             Message::PopOutStream(track_id) => {
+                self.video_stage.unpin_stats();
                 let tracks = self.active_video_tracks();
                 if tracks.len() > 1 {
                     self.video_stage.spotlight(track_id, &tracks);
                 }
                 return self.open_popout_window();
             }
-            Message::ClosePopoutWindow => return self.close_popout_window(),
+            Message::ClosePopoutWindow => {
+                self.video_stage.unpin_stats();
+                return self.close_popout_window();
+            }
             Message::FocusPopoutWindow => {
                 if let Some(id) = self.popout_window {
                     return window::gain_focus(id);

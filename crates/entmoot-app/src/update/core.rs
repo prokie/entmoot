@@ -624,10 +624,11 @@ impl EntmootApp {
                         .sample(Counter::WebcamCaptured, webcam.frames_captured, now);
                 }
                 for (track_id, watching) in &snap.watching {
-                    let [frames, shown, bytes] = Counter::watching(*track_id);
+                    let [frames, shown, bytes, dropped] = Counter::watching(*track_id);
                     self.rates.sample(frames, watching.frames_decoded, now);
                     self.rates.sample(shown, watching.frames_shown, now);
                     self.rates.sample(bytes, watching.bytes_received, now);
+                    self.rates.sample(dropped, watching.frames_dropped, now);
                 }
                 self.video_telemetry = snap;
             }

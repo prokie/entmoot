@@ -20,6 +20,7 @@ mod settings;
 mod share_dialog;
 mod sidebar;
 mod soundboard;
+mod stream_stats;
 mod update;
 mod video;
 mod voice;

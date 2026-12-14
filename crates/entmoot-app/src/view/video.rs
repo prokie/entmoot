@@ -8,6 +8,10 @@
 
 use super::audio_hud::format_audio_codec;
 use super::icons::{self, Icon};
+use super::stream_stats::{
+    MetricSeverity, StatsRow, StatsSection, StatsSpan, TileBadge, dropped_severity,
+    frame_gap_severity, is_software_backend, jitter_severity, view_stream_stats_badge,
+};
 use super::voice::{codec_label, kind_label};
 use crate::stats::{Counter, format_bitrate, format_bytes};
 use crate::video_stage::{FILMSTRIP_TILE_HEIGHT, FILMSTRIP_TILE_WIDTH, VideoLayout, grid_columns};
@@ -60,17 +64,6 @@ struct StreamAudio {
     muted: bool,
 }
 
-/// A tile's corner badge: its format (`1440p60 • AV1`) or a status, and the stats shown when it
-/// is hovered.
-#[derive(Debug, Clone, PartialEq)]
-struct TileBadge {
-    label: String,
-    /// Whether frames are flowing (a green light) rather than awaited (amber).
-    live: bool,
-    /// Rows of the Stream Stats popover, as label and value; none for a bare status.
-    details: Vec<(&'static str, String)>,
-}
-
 impl ActiveVideoTile {
     fn kind_tag(&self) -> &'static str {
         kind_label(self.kind)
@@ -87,6 +80,11 @@ struct TileChrome {
     /// Whether the owner's name stays shown rather than only while hovered (with several tiles,
     /// to tell them apart).
     name_always: bool,
+    /// Whether this tile's `Stream Stats` popover is currently pinned open.
+    stats_pinned: bool,
+    /// Left boundary of the video stage in window coordinates, so the `Stream Stats` popover
+    /// clamps inside the stage instead of overflowing over the sidebar.
+    stage_min_x: f32,
 }
 
 impl EntmootApp {
@@ -124,19 +122,20 @@ impl EntmootApp {
                 Some(t) if t.frames_decoded > 0 && !self.show_stream_info => None,
                 Some(t) if t.frames_decoded > 0 => {
                     let codec = stream_info.map(|info| codec_label(info.codec()));
+                    let target_fps = stream_info.map(|info| info.fps_num).filter(|&fps| fps > 0);
                     let audio_track_id = stream_info
                         .filter(|info| info.audio_track_id != 0)
                         .map(|info| info.audio_track_id);
                     Some(TileBadge {
                         label: format_badge(t.height, stream_info.map(|info| info.fps_num), codec),
                         live: true,
-                        details: self.watch_details(t, codec, audio_track_id),
+                        sections: self.watch_details(t, codec, target_fps, audio_track_id),
                     })
                 }
                 _ => Some(TileBadge {
                     label: "Waiting for a keyframe…".to_string(),
                     live: false,
-                    details: Vec::new(),
+                    sections: Vec::new(),
                 }),
             };
 
@@ -212,15 +211,16 @@ impl EntmootApp {
         })
     }
 
-    /// The Stream Stats rows of a watched stream, in pipeline order: what arrives, how long it
-    /// waits and decodes, and what reaches the screen.
+    /// The Stream Stats sections of a watched stream (`Format`, `Timing & Health`, and `Audio`),
+    /// with monospace values and anomaly highlighting matching the voice debug HUD.
     fn watch_details(
         &self,
         t: &VideoViewerTelemetry,
         codec: Option<&str>,
+        target_fps: Option<u32>,
         audio_track_id: Option<u32>,
-    ) -> Vec<(&'static str, String)> {
-        let [frames, shown, bytes] = Counter::watching(t.track_id);
+    ) -> Vec<StatsSection> {
+        let [frames, shown, bytes, dropped] = Counter::watching(t.track_id);
         let rate = |counter| {
             self.rates
                 .rate(counter)
@@ -228,12 +228,26 @@ impl EntmootApp {
         };
         let ms =
             |value: Option<f32>| value.map_or_else(|| "–".to_string(), |v| format!("{v:.0} ms"));
-        let mut details = vec![("Resolution", format!("{}×{}", t.width, t.height))];
+
+        // 1. Format
+        let mut format_rows = vec![StatsRow::simple(
+            "Resolution",
+            format!("{}×{}", t.width, t.height),
+        )];
         if let Some(codec) = codec {
-            details.push(("Codec", codec.to_string()));
+            format_rows.push(StatsRow::simple("Codec", codec));
         }
-        details.push(("Decoder", t.backend_label.clone()));
-        details.push((
+        let decoder_severity = if is_software_backend(&t.backend_label) {
+            MetricSeverity::Warn
+        } else {
+            MetricSeverity::Normal
+        };
+        format_rows.push(StatsRow::colored(
+            "Decoder",
+            t.backend_label.clone(),
+            decoder_severity,
+        ));
+        format_rows.push(StatsRow::simple(
             "Bitrate",
             self.rates
                 .rate(bytes)
@@ -249,39 +263,74 @@ impl EntmootApp {
             (bytes, true) => format!("{} (keyframe)", format_bytes(f64::from(bytes))),
             (bytes, false) => format_bytes(f64::from(bytes)),
         };
-        details.push(("Frame size", format!("avg {average}, largest {largest}")));
-        details.push(("Jitter", format!("{:.1} ms", t.jitter_ms)));
-        // Delay we add: waiting for the decoder (a backlog), then decoding.
-        details.push((
-            "Frame time",
-            format!("queue {:.1} + decode {:.1} ms", t.queue_ms, t.decode_ms),
+        format_rows.push(StatsRow::simple(
+            "Frame size",
+            format!("avg {average}, largest {largest}"),
         ));
-        // Frames decoded but replaced before a redraw never reach the screen.
-        details.push((
-            "Frame rate",
-            format!("{} fps decoded, {} shown", rate(frames), rate(shown)),
-        ));
-        // A stall on screen the sender's timestamps don't have came from the network or us.
-        details.push((
-            "Frame gaps",
-            format!(
-                "worst {} (sender {})",
-                ms(t.shown_worst_gap_ms),
-                ms(t.sender_worst_gap_ms)
+
+        // 2. Timing & Health
+        let gap_severity = frame_gap_severity(t.shown_worst_gap_ms, target_fps);
+        let requested_severity = if t.recovery_requests > 0 {
+            MetricSeverity::Warn
+        } else {
+            MetricSeverity::Normal
+        };
+        let drop_sev = dropped_severity(t.frames_dropped, self.rates.rate(dropped));
+        let timing_rows = vec![
+            StatsRow::colored(
+                "Jitter",
+                format!("{:.1} ms", t.jitter_ms),
+                jitter_severity(t.jitter_ms),
             ),
-        ));
-        details.push((
-            "Keyframes",
-            format!(
-                "{} ({} requested)",
-                t.keyframes_received, t.recovery_requests
+            // Delay we add: waiting for the decoder (a backlog), then decoding.
+            StatsRow::simple(
+                "Frame time",
+                format!("queue {:.1} + decode {:.1} ms", t.queue_ms, t.decode_ms),
             ),
-        ));
-        details.push(("Dropped", t.frames_dropped.to_string()));
+            // Frames decoded but replaced before a redraw never reach the screen.
+            StatsRow::simple(
+                "Frame rate",
+                format!("{} fps decoded, {} shown", rate(frames), rate(shown)),
+            ),
+            // A stall on screen the sender's timestamps don't have came from the network or us.
+            StatsRow {
+                label: "Frame gaps",
+                spans: vec![
+                    StatsSpan::with_severity(
+                        format!("worst {}", ms(t.shown_worst_gap_ms)),
+                        gap_severity,
+                    ),
+                    StatsSpan::muted(format!(" (sender {})", ms(t.sender_worst_gap_ms))),
+                ],
+            },
+            StatsRow {
+                label: "Keyframes",
+                spans: vec![
+                    StatsSpan::value(format!("{}", t.keyframes_received)),
+                    StatsSpan::muted(" ("),
+                    StatsSpan::with_severity(
+                        format!("{} requested", t.recovery_requests),
+                        requested_severity,
+                    ),
+                    StatsSpan::muted(")"),
+                ],
+            },
+            StatsRow::colored("Dropped", t.frames_dropped.to_string(), drop_sev),
+        ];
+
+        let mut sections = vec![
+            StatsSection { rows: format_rows },
+            StatsSection { rows: timing_rows },
+        ];
+
+        // 3. Audio (when paired stream audio is active)
         if let Some(audio) = audio_track_id.and_then(|id| self.remote_audio_summary(id)) {
-            details.push(("Audio", audio));
+            sections.push(StatsSection {
+                rows: vec![StatsRow::simple("Audio", audio)],
+            });
         }
-        details
+
+        sections
     }
 
     /// The badge of our own `source` stream: its format, and the encoder's live stats.
@@ -312,21 +361,40 @@ impl EntmootApp {
         };
         let codec = codec_label(info.codec());
         let chroma = if info.chroma_444 { " 4:4:4" } else { "" };
-        let mut details = vec![
-            (
+        let encoder_severity = if is_software_backend(backend_label) {
+            MetricSeverity::Warn
+        } else {
+            MetricSeverity::Normal
+        };
+        let mut format_rows = vec![
+            StatsRow::simple(
                 "Resolution",
                 format!("{}×{} at {} fps", info.width, info.height, info.fps_num),
             ),
-            ("Codec", format!("{codec}{chroma}")),
-            ("Encoder", backend_label.to_string()),
+            StatsRow::simple("Codec", format!("{codec}{chroma}")),
+            StatsRow::colored("Encoder", backend_label.to_string(), encoder_severity),
         ];
+        let mut timing_rows = Vec::new();
+        let mut audio_rows = Vec::new();
         if let Some(p) = telemetry {
+            let sent = self
+                .rates
+                .rate(bytes)
+                .map_or_else(|| "–".to_string(), |b| format_bitrate(b * 8.0));
+            format_rows.push(StatsRow::simple(
+                "Bitrate",
+                format!(
+                    "{sent} of {}",
+                    format_bitrate(f64::from(p.bitrate_kbps) * 1000.0)
+                ),
+            ));
+
             let rate = |counter| {
                 self.rates
                     .rate(counter)
                     .map_or_else(|| "–".to_string(), |fps| format!("{fps:.0}"))
             };
-            details.push((
+            timing_rows.push(StatsRow::simple(
                 "Frame rate",
                 format!(
                     "{} of {} fps ({} captured)",
@@ -335,24 +403,13 @@ impl EntmootApp {
                     rate(captured)
                 ),
             ));
-            let sent = self
-                .rates
-                .rate(bytes)
-                .map_or_else(|| "–".to_string(), |b| format_bitrate(b * 8.0));
-            details.push((
-                "Bitrate",
-                format!(
-                    "{sent} of {}",
-                    format_bitrate(f64::from(p.bitrate_kbps) * 1000.0)
-                ),
-            ));
             // Where each frame's time goes; together they must fit in 1/target_fps.
             let upload = if p.upload_ms > 0.0 {
                 format!(" + upload {:.1}", p.upload_ms)
             } else {
                 String::new()
             };
-            details.push((
+            timing_rows.push(StatsRow::simple(
                 "Frame time",
                 format!(
                     "convert {:.1}{upload} + encode {:.1} ms",
@@ -371,16 +428,23 @@ impl EntmootApp {
                     ),
                     None => audio_sent,
                 };
-                details.push((
+                audio_rows.push(StatsRow::simple(
                     "Audio",
                     format!("{}  •  {audio_rate}", format_audio_codec(&audio_codec)),
                 ));
             }
         }
+        let mut sections = vec![StatsSection { rows: format_rows }];
+        if !timing_rows.is_empty() {
+            sections.push(StatsSection { rows: timing_rows });
+        }
+        if !audio_rows.is_empty() {
+            sections.push(StatsSection { rows: audio_rows });
+        }
         TileBadge {
             label: format_badge(info.height, Some(info.fps_num), Some(codec)),
             live: true,
-            details,
+            sections,
         }
     }
 
@@ -539,19 +603,26 @@ impl EntmootApp {
         tiles: Vec<ActiveVideoTile>,
         in_popout: bool,
     ) -> Element<'a, Message> {
+        let stage_min_x = if in_popout {
+            0.0
+        } else {
+            super::RAIL_WIDTH + super::SIDEBAR_WIDTH
+        };
         if let [tile] = tiles.as_slice() {
             // A lone stream pops out the whole stage; there is nothing to spotlight.
             let chrome = TileChrome {
                 pop_out: (!in_popout).then_some(Message::OpenPopoutWindow),
                 spotlight: false,
                 name_always: false,
+                stats_pinned: self.video_stage.pinned_stats_track == Some(tile.track_id),
+                stage_min_x,
             };
             return self.view_fitted_tile(tile.clone(), chrome);
         }
 
         match self.video_stage.layout {
-            VideoLayout::Grid => self.view_video_grid(&tiles, in_popout),
-            VideoLayout::Spotlight => self.view_video_spotlight(&tiles, in_popout),
+            VideoLayout::Grid => self.view_video_grid(&tiles, in_popout, stage_min_x),
+            VideoLayout::Spotlight => self.view_video_spotlight(&tiles, in_popout, stage_min_x),
         }
     }
 
@@ -560,6 +631,7 @@ impl EntmootApp {
         &'a self,
         tiles: &[ActiveVideoTile],
         in_popout: bool,
+        stage_min_x: f32,
     ) -> Element<'a, Message> {
         let cols = grid_columns(tiles.len());
         let mut rows = Column::new()
@@ -581,6 +653,8 @@ impl EntmootApp {
                     pop_out: (!in_popout).then_some(Message::PopOutStream(tile.track_id)),
                     spotlight: true,
                     name_always: true,
+                    stats_pinned: self.video_stage.pinned_stats_track == Some(tile.track_id),
+                    stage_min_x,
                 };
                 row_el = row_el.push(
                     container(self.view_fitted_tile(tile.clone(), chrome))
@@ -602,6 +676,7 @@ impl EntmootApp {
         &'a self,
         tiles: &[ActiveVideoTile],
         in_popout: bool,
+        stage_min_x: f32,
     ) -> Element<'a, Message> {
         let active_refs: Vec<(u32, VideoStreamKind)> =
             tiles.iter().map(|t| (t.track_id, t.kind)).collect();
@@ -618,6 +693,8 @@ impl EntmootApp {
             pop_out: (!in_popout).then_some(Message::PopOutStream(primary.track_id)),
             spotlight: false,
             name_always: true,
+            stats_pinned: self.video_stage.pinned_stats_track == Some(primary.track_id),
+            stage_min_x,
         };
         let mut col = Column::new()
             .spacing(10)
@@ -799,7 +876,7 @@ fn view_tile_frame<'a>(
     let mut base = stack![video, outline];
     if let Some(badge) = &tile.badge {
         base = base.push(corner(
-            view_badge(badge),
+            view_stream_stats_badge(track_id, badge, chrome.stats_pinned, chrome.stage_min_x),
             Alignment::Start,
             Alignment::Start,
         ));
@@ -886,51 +963,6 @@ pub(super) fn view_viewer_count<'a>(names: &[String], on_video: bool) -> Element
         pill,
         container(list).padding(12).style(theme::menu_style),
         position,
-    )
-    .gap(6)
-    .into()
-}
-
-/// `badge` as a translucent pill with a status light; hovering it shows its Stream Stats.
-fn view_badge<'a>(badge: &TileBadge) -> Element<'a, Message> {
-    let light = if badge.live {
-        theme::SPEAKING_GREEN
-    } else {
-        theme::WARN_AMBER
-    };
-    let pill = container(
-        row![
-            container(Space::new().width(7).height(7)).style(theme::status_dot_style(light)),
-            text(badge.label.clone())
-                .size(11)
-                .color(theme::TEXT_PRIMARY),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .padding([3, 8])
-    .style(theme::video_overlay_pill_style);
-    if badge.details.is_empty() {
-        return pill.into();
-    }
-
-    let mut stats = Column::new()
-        .spacing(5)
-        .push(text("Stream Stats").size(13).color(theme::TEXT_PRIMARY))
-        .push(Space::new().height(2));
-    for (label, value) in &badge.details {
-        stats = stats.push(
-            row![
-                text(*label).size(11).color(theme::TEXT_MUTED).width(76),
-                text(value.clone()).size(11).color(theme::TEXT_PRIMARY),
-            ]
-            .spacing(8),
-        );
-    }
-    tooltip(
-        pill,
-        container(stats).padding(12).style(theme::menu_style),
-        tooltip::Position::Bottom,
     )
     .gap(6)
     .into()
@@ -1070,17 +1102,20 @@ mod tests {
         let waiting = tile_badge(&app).expect("a stream's status shows either way");
         assert_eq!(waiting.label, "Waiting for a keyframe…");
         assert!(!waiting.live);
+        assert!(!waiting.has_stats());
 
         app.video_telemetry.watching.insert(
             7,
             VideoViewerTelemetry {
                 track_id: 7,
-                backend_label: "av1".into(),
+                backend_label: "libdav1d (Software)".into(),
                 width: 1920,
                 height: 1080,
                 frames_decoded: 1,
+                frames_dropped: 3,
                 keyframes_received: 3,
                 recovery_requests: 1,
+                jitter_ms: 18.5,
                 decode_ms: 4.3,
                 shown_worst_gap_ms: Some(50.0),
                 sender_worst_gap_ms: Some(17.0),
@@ -1092,24 +1127,102 @@ mod tests {
         );
         assert_eq!(tile_badge(&app), None, "details start hidden");
 
+        // Pinning is ignored while Show Stream Information is off.
+        let _ = app.update(Message::TogglePinStreamStats(7));
+        assert_eq!(app.video_stage.pinned_stats_track, None);
+
         let _ = app.update(Message::ToggleStreamInfo);
         let badge = tile_badge(&app).unwrap();
         assert_eq!(badge.label, "1080p");
         assert!(badge.live);
+        assert_eq!(badge.sections.len(), 2, "Format and Timing & Health groups");
+
+        let all_rows: Vec<(&str, String)> = badge
+            .sections
+            .iter()
+            .flat_map(|s| s.rows.iter())
+            .map(|r| (r.label, r.plain_value()))
+            .collect();
         for row in [
-            ("Decoder", "av1"),
+            ("Decoder", "libdav1d (Software)"),
             ("Frame time", "queue 0.0 + decode 4.3 ms"),
             ("Frame rate", "– fps decoded, – shown"),
             ("Frame gaps", "worst 50 ms (sender 17 ms)"),
             ("Keyframes", "3 (1 requested)"),
             ("Frame size", "avg –, largest 182 KB (keyframe)"),
+            ("Dropped", "3"),
         ] {
             assert!(
-                badge.details.contains(&(row.0, row.1.to_string())),
-                "{row:?} in {:?}",
-                badge.details
+                all_rows.contains(&(row.0, row.1.to_string())),
+                "{row:?} in {all_rows:?}"
             );
         }
+
+        // Anomaly highlighting: software decoder, jitter >= 15 ms, worst gap >= 50 ms,
+        // requested keyframes > 0 (only requested span), dropped > 0.
+        let find_row = |label: &str| {
+            badge
+                .sections
+                .iter()
+                .flat_map(|s| s.rows.iter())
+                .find(|r| r.label == label)
+                .unwrap()
+        };
+        assert_eq!(find_row("Decoder").spans[0].color, theme::WARN_AMBER);
+        assert_eq!(find_row("Jitter").spans[0].color, theme::WARN_AMBER);
+        assert_eq!(find_row("Frame gaps").spans[0].color, theme::WARN_AMBER);
+        assert_eq!(find_row("Frame gaps").spans[1].color, theme::TEXT_MUTED);
+        assert_eq!(find_row("Keyframes").spans[0].color, theme::HUD_VALUE);
+        assert_eq!(find_row("Keyframes").spans[2].color, theme::WARN_AMBER);
+        assert_eq!(find_row("Dropped").spans[0].color, theme::WARN_AMBER);
+    }
+
+    #[test]
+    fn stream_stats_pin_toggles_and_auto_clears_on_navigation_or_stream_end() {
+        use entmoot_client_core::ClientUpdate;
+
+        let mut app = connected_app();
+        let _ = app.update(Message::CoreUpdate(Box::new(ClientUpdate::VoiceJoined {
+            channel_id: "lounge".into(),
+            assigned_track_id: 1,
+            participants: Vec::new(),
+            active_streams: Vec::new(),
+            active_speakers: Vec::new(),
+            bitrate_kbps: 192,
+        })));
+        let _ = app.update(watching(7));
+        let _ = app.update(Message::ToggleStreamInfo);
+
+        // Click pill to pin; renders cleanly in pinned state.
+        let _ = app.update(Message::TogglePinStreamStats(7));
+        assert_eq!(app.video_stage.pinned_stats_track, Some(7));
+        let _ = app.view(app.main_window);
+
+        // Unpin button clears it.
+        let _ = app.update(Message::UnpinStreamStats);
+        assert_eq!(app.video_stage.pinned_stats_track, None);
+
+        // Re-pin, then switching away from the focused video view (to text chat) clears it.
+        let _ = app.update(Message::TogglePinStreamStats(7));
+        assert_eq!(app.video_stage.pinned_stats_track, Some(7));
+        let _ = app.update(Message::SelectTextChannel("general".into()));
+        assert_eq!(app.video_stage.pinned_stats_track, None);
+
+        // Return to voice stage, pin, then stopping the stream clears it.
+        let _ = app.update(Message::JoinVoiceChannel("lounge".into()));
+        let _ = app.update(Message::TogglePinStreamStats(7));
+        assert_eq!(app.video_stage.pinned_stats_track, Some(7));
+        let _ = app.update(Message::CoreUpdate(Box::new(
+            ClientUpdate::VideoStreamUnwatched { track_id: 7 },
+        )));
+        assert_eq!(app.video_stage.pinned_stats_track, None);
+
+        // Re-watch, pin, then turning off Show Stream Information clears it.
+        let _ = app.update(watching(7));
+        let _ = app.update(Message::TogglePinStreamStats(7));
+        assert_eq!(app.video_stage.pinned_stats_track, Some(7));
+        let _ = app.update(Message::ToggleStreamInfo);
+        assert_eq!(app.video_stage.pinned_stats_track, None);
     }
 
     #[test]

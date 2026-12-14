@@ -450,6 +450,10 @@ pub(crate) enum Message {
     SpotlightStream(u32),
     /// Shows or hides the horizontal filmstrip below the spotlighted tile.
     ToggleFilmstrip,
+    /// Pins or unpins the `Stream Stats` popover for a specific video tile.
+    TogglePinStreamStats(u32),
+    /// Dismisses any pinned `Stream Stats` popover.
+    UnpinStreamStats,
     /// Opens the video popout window (or focuses it if already open).
     OpenPopoutWindow,
     /// Opens the popout window focused on a specific video tile.

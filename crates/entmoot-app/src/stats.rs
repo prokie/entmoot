@@ -45,15 +45,18 @@ pub enum Counter {
     WatchShown(u32),
     /// Encoded bytes received for a watched video track.
     WatchBytes(u32),
+    /// Frames dropped for a watched video track.
+    WatchDropped(u32),
 }
 
 impl Counter {
     /// The counters kept for watched video track `track_id`.
-    pub fn watching(track_id: u32) -> [Self; 3] {
+    pub fn watching(track_id: u32) -> [Self; 4] {
         [
             Self::WatchFrames(track_id),
             Self::WatchShown(track_id),
             Self::WatchBytes(track_id),
+            Self::WatchDropped(track_id),
         ]
     }
 }
