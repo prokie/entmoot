@@ -20,6 +20,7 @@ use crate::chat::{ParsedMarkdown, SelectionBlock};
 use crate::emoji::EmojiTab;
 use crate::share_dialog::ShareDialogMsg;
 use crate::state::EmojiTarget;
+use crate::tray::TrayEvent;
 use crate::video_stage::VideoLayout;
 
 /// An audio or webcam device entry shown in Settings pick lists (`id: None` = System Default).
@@ -148,6 +149,11 @@ pub(crate) enum Message {
     CoreUpdate(Box<ClientUpdate>),
     KeyboardEvent(keyboard::Event),
     WindowClosed(window::Id),
+    /// The OS asked to close a window (its close button, `Alt+F4`). The main window hides in
+    /// the tray while there is one; otherwise the window closes.
+    WindowCloseRequested(window::Id),
+    /// The tray icon asked to show the main window or to quit.
+    Tray(TrayEvent),
     ShowJoinView,
     /// Opens the settings at a page, or closes them if that page is open.
     ToggleSettings(SettingsPage),

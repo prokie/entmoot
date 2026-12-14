@@ -27,6 +27,7 @@ mod subscription;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod tray;
 mod update;
 mod video_stage;
 mod video_tile;
@@ -96,6 +97,10 @@ pub(crate) fn window_platform_settings() -> window::settings::PlatformSpecific {
 pub(crate) static RESTART_AFTER_EXIT: AtomicBool = AtomicBool::new(false);
 
 fn main() -> iced::Result {
+    // Before logging starts, so a second launch leaves the running one's log alone.
+    if tray::show_running_instance() {
+        return Ok(());
+    }
     logging::init(&profile_store().log_dir());
 
     let result = iced::daemon(EntmootApp::boot, EntmootApp::update, EntmootApp::view)

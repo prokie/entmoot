@@ -4,6 +4,7 @@ mod chat;
 mod media;
 mod moderation;
 mod servers;
+mod tray;
 
 use entmoot_client_core::{ClientCommand, ClientUpdate, SavedServer, VideoFrameSlot};
 use entmoot_proto::blob::BlobHash;

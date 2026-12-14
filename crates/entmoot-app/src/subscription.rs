@@ -18,7 +18,8 @@ use crate::state::{EntmootApp, ServerStatus};
 const PULSE_TICK: Duration = Duration::from_millis(50);
 
 impl EntmootApp {
-    /// Active Iced subscriptions: the core actor channel, window close/focus/drop events,
+    /// Active Iced subscriptions: the core actor channel, the tray icon (Windows), window
+    /// close requests and close/focus/drop events,
     /// keyboard listeners when needed, toast fade ticks, and animation ticks (animated images, the
     /// soundboard's progress, connecting servers' pulsing dots).
     pub(crate) fn subscription(&self) -> Subscription<Message> {
@@ -27,8 +28,11 @@ impl EntmootApp {
         }
         let mut subs = vec![
             Subscription::run(client_actor_stream),
+            window::close_requests().map(Message::WindowCloseRequested),
             window::close_events().map(Message::WindowClosed),
         ];
+        #[cfg(target_os = "windows")]
+        subs.push(Subscription::run(crate::tray::events).map(Message::Tray));
         // Push-to-Talk and Esc (to leave a fullscreen stream, close a dialog, the settings or the
         // server's settings, or cancel a channel drag) need key events.
         let dialog_open = self.connected.as_ref().is_some_and(|c| {

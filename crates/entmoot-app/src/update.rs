@@ -31,6 +31,7 @@ use crate::chat::ChatSelection;
 use crate::mentions;
 use crate::message::{ActiveStage, Message, ServerSettingsPage};
 use crate::state::{ConfirmRemoval, DEFAULT_INVITE_EXPIRY_SECS, EntmootApp, VoiceUserDrag};
+use crate::tray::TrayEvent;
 use crate::{
     CHANNEL_NAME_INPUT_ID, CLIP_RENAME_INPUT_ID, COMPOSER_INPUT_ID, EMOJI_GRID_ID, EMOJI_SEARCH_ID,
     RESTART_AFTER_EXIT,
@@ -98,6 +99,8 @@ impl EntmootApp {
             }
             Message::KeyboardEvent(ev) => return self.handle_keyboard_event(ev),
             Message::WindowClosed(id) => return self.handle_window_closed(id),
+            Message::WindowCloseRequested(id) => return self.handle_window_close_requested(id),
+            Message::Tray(event) => return self.handle_tray_event(event),
             Message::ShowJoinView => {
                 self.show_join_panel = true;
                 self.offline_server = None;
@@ -1188,6 +1191,41 @@ impl EntmootApp {
             self.handle_keyboard_ptt(ev);
         }
         Task::none()
+    }
+
+    /// Hides the main window in the tray while there is one, and closes any other window
+    /// (which, for the main window, quits).
+    fn handle_window_close_requested(&mut self, id: window::Id) -> Task<Message> {
+        if id != self.main_window || !self.tray_ready || self.shutting_down {
+            return window::close(id);
+        }
+        tracing::info!("main window hidden in the tray");
+        // Hiding leaves fullscreen too.
+        if self.fullscreen.is_some_and(|fs| fs.window == id) {
+            self.fullscreen = None;
+        }
+        window::set_mode(id, window::Mode::Hidden)
+    }
+
+    fn handle_tray_event(&mut self, event: TrayEvent) -> Task<Message> {
+        match event {
+            TrayEvent::Ready => {
+                self.tray_ready = true;
+                Task::none()
+            }
+            TrayEvent::Show => {
+                let id = self.main_window;
+                Task::batch([
+                    window::set_mode(id, window::Mode::Windowed),
+                    window::minimize(id, false),
+                    window::gain_focus(id),
+                ])
+            }
+            TrayEvent::Quit => {
+                tracing::info!("quitting from the tray");
+                Task::batch([window::close(self.main_window), self.begin_shutdown()])
+            }
+        }
     }
 
     fn handle_window_closed(&mut self, id: window::Id) -> Task<Message> {

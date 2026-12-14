@@ -881,6 +881,9 @@ pub(crate) struct EntmootApp {
     pub(crate) focused_windows: HashSet<window::Id>,
     /// Waiting for the core actor to close its QUIC sessions before calling `iced::exit()`.
     pub(crate) shutting_down: bool,
+    /// Whether our icon is in the system tray, so closing the main window hides it there
+    /// instead of quitting.
+    pub(crate) tray_ready: bool,
 }
 
 impl EntmootApp {
@@ -891,6 +894,8 @@ impl EntmootApp {
             position: window::Position::Centered,
             icon: icon::window_icon(),
             platform_specific: window_platform_settings(),
+            // Closing it hides it in the tray while there is one; see `WindowCloseRequested`.
+            exit_on_close_request: false,
             ..window::Settings::default()
         });
         (
@@ -960,6 +965,7 @@ impl EntmootApp {
                 fullscreen: None,
                 focused_windows: HashSet::from([main_window]),
                 shutting_down: false,
+                tray_ready: false,
             },
             open_main.discard(),
         )
