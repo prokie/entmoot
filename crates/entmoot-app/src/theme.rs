@@ -30,6 +30,9 @@ pub const TEXT_MUTED: Color = Color::from_rgb(0.60, 0.64, 0.72);
 pub const TEXT_HINT: Color = Color::from_rgba(0.60, 0.64, 0.72, 0.55);
 /// Idle icons: between [`TEXT_MUTED`] and [`TEXT_PRIMARY`], so thin strokes stay legible.
 pub const ICON: Color = Color::from_rgb(0.74, 0.77, 0.84);
+/// Nominal numeric values in the voice debug HUD: calmer than [`TEXT_PRIMARY`], crisper than
+/// [`TEXT_MUTED`] labels, so healthy metrics stay unobtrusive while anomalies pop.
+pub const HUD_VALUE: Color = Color::from_rgb(0.78, 0.81, 0.87);
 
 /// Text of a mention pill (`@Name`) in a message.
 pub const MENTION_TEXT: Color = Color::from_rgb(0.78, 0.85, 1.0);
@@ -91,6 +94,22 @@ pub fn card_style(_theme: &Theme) -> container::Style {
             color: BORDER_SUBTLE,
             width: 1.0,
             radius: 10.0.into(),
+        },
+        ..container::Style::default()
+    }
+}
+
+/// Slim debug HUD bar tucked beneath the voice channel header when "Show Audio Information" is on.
+pub fn audio_hud_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(BG_CARD)),
+        border: Border {
+            color: Color {
+                a: 0.7,
+                ..BORDER_SUBTLE
+            },
+            width: 1.0,
+            radius: 8.0.into(),
         },
         ..container::Style::default()
     }

@@ -12,7 +12,7 @@ mod viewer;
 
 use std::collections::HashMap;
 
-use entmoot_audio::AudioError;
+use entmoot_audio::{AudioError, AudioTrackCodecInfo};
 use entmoot_proto::media::VideoCodecId;
 use entmoot_video::VideoError;
 use thiserror::Error;
@@ -78,6 +78,10 @@ pub struct VideoPublishTelemetry {
     pub encode_ms: f32,
     /// Cumulative paired screen/game audio Opus datagrams sent.
     pub audio_packets_sent: u64,
+    /// Cumulative paired screen/game audio Opus payload bytes sent.
+    pub audio_bytes_sent: u64,
+    /// Codec settings of the paired screen/game audio encoder, when audio is attached.
+    pub audio_codec: Option<AudioTrackCodecInfo>,
 }
 
 /// Live telemetry snapshot for a single watched remote video stream.

@@ -7,7 +7,9 @@ use bytes::Bytes;
 use entmoot_proto::media::AudioPacketHeader;
 use tracing::debug;
 
-use crate::codec::{AudioError, FrameDurationMode, OpusVoiceDecoder};
+use crate::codec::{
+    AudioError, AudioTrackCodecInfo, FrameDurationMode, OpusVoiceDecoder, inspect_audio_packet,
+};
 use crate::jitter::{JitterBuffer, JitterBufferConfig, JitterStats, PopResult};
 
 /// Maximum per-user linear volume boost (`2.0` = `200%`).
@@ -111,6 +113,7 @@ struct RemoteTrack {
     decoder: OpusVoiceDecoder,
     control: TrackControl,
     activity: TrackActivity,
+    codec_info: Option<AudioTrackCodecInfo>,
     hold_countdown: u8,
 }
 
@@ -169,11 +172,14 @@ impl AudioMixer {
         let is_screen_audio = (header.flags & AudioPacketHeader::FLAG_SCREEN_AUDIO) != 0;
         if let Some(track) = self.tracks.get_mut(&header.track_id) {
             track.control.is_screen_audio = is_screen_audio;
+            update_track_codec(&mut track.codec_info, header, &payload);
             track.jitter.push(header, payload);
             return Ok(());
         }
 
         let decoder = OpusVoiceDecoder::new(self.frame_mode)?;
+        let mut codec_info = None;
+        update_track_codec(&mut codec_info, header, &payload);
         let mut jitter = JitterBuffer::new(self.jitter_cfg);
         jitter.push(header, payload);
 
@@ -194,6 +200,7 @@ impl AudioMixer {
                 decoder,
                 control,
                 activity: TrackActivity::default(),
+                codec_info,
                 hold_countdown: 0,
             },
         );
@@ -235,6 +242,11 @@ impl AudioMixer {
     /// Returns jitter and loss-recovery statistics for `track_id`.
     pub fn track_stats(&self, track_id: u32) -> Option<JitterStats> {
         self.tracks.get(&track_id).map(|t| t.jitter.stats())
+    }
+
+    /// Returns observed codec settings for `track_id`, once a non-DTX packet has arrived.
+    pub fn track_codec_info(&self, track_id: u32) -> Option<AudioTrackCodecInfo> {
+        self.tracks.get(&track_id).and_then(|t| t.codec_info)
     }
 
     /// Decodes one frame from every active track, applies per-user gain, stream ducking, and
@@ -318,6 +330,24 @@ impl AudioMixer {
 
         self.limiter.process_in_place(out_stereo);
         Ok(())
+    }
+}
+
+fn update_track_codec(
+    slot: &mut Option<AudioTrackCodecInfo>,
+    header: AudioPacketHeader,
+    payload: &[u8],
+) {
+    if let Some(info) = inspect_audio_packet(header, payload) {
+        let prev_dtx = slot.and_then(|c| c.dtx);
+        *slot = Some(AudioTrackCodecInfo {
+            dtx: prev_dtx,
+            ..info
+        });
+    } else if (header.flags & AudioPacketHeader::FLAG_DTX) != 0
+        && let Some(existing) = slot.as_mut()
+    {
+        existing.dtx = Some(true);
     }
 }
 
@@ -614,5 +644,41 @@ mod tests {
             (0.05..0.18).contains(&rms),
             "pre-configured 25% volume must attenuate track 42 (got rms={rms})"
         );
+    }
+
+    #[test]
+    fn tracks_received_bytes_and_preserves_codec_info_across_dtx() {
+        let mut enc = OpusVoiceEncoder::new(
+            77,
+            AudioProfile::DEFAULT_VOICE_STEREO,
+            FrameDurationMode::Ms10,
+        )
+        .unwrap();
+        let mut mixer = AudioMixer::new(FrameDurationMode::Ms10, JitterBufferConfig::default());
+        let mut pkt_buf = [0u8; MAX_OPUS_PACKET_BYTES];
+
+        let pcm = tone(440.0, 0.5, 480, 2, 0);
+        let info = enc.encode_frame(&pcm, &mut pkt_buf).unwrap();
+        mixer
+            .push_packet(
+                info.header,
+                Bytes::copy_from_slice(&pkt_buf[..info.payload_len]),
+            )
+            .unwrap();
+
+        let stats = mixer.track_stats(77).unwrap();
+        assert_eq!(stats.bytes_received, info.payload_len as u64);
+        let codec = mixer.track_codec_info(77).unwrap();
+        assert_eq!(codec.channels, 2);
+        assert_eq!(codec.frame_duration_us, 10_000);
+        assert_eq!(codec.dtx, None);
+
+        // A trailing DTX marker must not erase observed codec settings and marks DTX as seen.
+        let dtx_hdr = enc.emit_dtx_marker();
+        mixer.push_packet(dtx_hdr, Bytes::new()).unwrap();
+        let codec_after = mixer.track_codec_info(77).unwrap();
+        assert_eq!(codec_after.channels, 2);
+        assert_eq!(codec_after.frame_duration_us, 10_000);
+        assert_eq!(codec_after.dtx, Some(true));
     }
 }

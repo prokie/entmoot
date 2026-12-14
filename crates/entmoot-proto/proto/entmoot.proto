@@ -142,6 +142,10 @@ message Ping {
 message Pong {
   uint64 client_time_us = 1;
   uint64 server_time_us = 2;
+  // Cumulative QUIC packets the server sent to this client on the primary connection, and how
+  // many of them were declared lost (downlink loss). Zero on servers that predate these fields.
+  uint64 server_sent_packets = 3;
+  uint64 server_lost_packets = 4;
 }
 
 message ListChannelsRequest {}

@@ -25,9 +25,9 @@ pub use client::{
     VideoGopReceiver, VideoGopSender, VideoStreamTransport, VoiceDatagramTransport,
 };
 pub use entmoot_audio::{
-    AudioAppSource, AudioDeviceInfo, AudioDeviceKind, JitterStats, MicTestSnapshot,
-    NoiseSuppressionMode, SUPPORTED_CLIP_EXTENSIONS, SYSTEM_AUDIO_SOURCE_ID, SoundEffect,
-    TrackActivity, VoiceDspConfig,
+    AudioAppSource, AudioDeviceInfo, AudioDeviceKind, AudioTrackCodecInfo, JitterStats,
+    MicTestSnapshot, NoiseSuppressionMode, OpusBandwidth, OpusMode, SUPPORTED_CLIP_EXTENSIONS,
+    SYSTEM_AUDIO_SOURCE_ID, SoundEffect, TrackActivity, VoiceDspConfig,
 };
 pub use entmoot_video::{CaptureSourceKind, CaptureTargetInfo, CaptureThumbnail, WebcamDeviceInfo};
 pub use identity::{ClientIdentity, IdentityError};

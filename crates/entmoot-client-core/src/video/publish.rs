@@ -7,7 +7,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use entmoot_audio::{
-    AudioProfile, CaptureStream, FrameDurationMode, MAX_OPUS_PACKET_BYTES, OpusVoiceEncoder,
+    AudioProfile, AudioTrackCodecInfo, CaptureStream, FrameDurationMode, MAX_OPUS_PACKET_BYTES,
+    OpusVoiceEncoder,
 };
 use entmoot_proto::media::{VideoCodecId, VideoFrameHeader, VideoGopHeader};
 use entmoot_proto::wire::VideoStreamKind;
@@ -97,6 +98,8 @@ struct SharedPublishState {
     upload_avg_us: AtomicU32,
     encode_avg_us: AtomicU32,
     audio_packets_sent: AtomicU64,
+    audio_bytes_sent: AtomicU64,
+    audio_codec: Option<std::sync::Mutex<AudioTrackCodecInfo>>,
 }
 
 /// Cloneable, thread-safe handle for sending PLI keyframe requests and bitrate changes to an
@@ -139,6 +142,12 @@ impl VideoPublishControl {
             upload_ms: average_ms(&self.shared.upload_avg_us),
             encode_ms: average_ms(&self.shared.encode_avg_us),
             audio_packets_sent: self.shared.audio_packets_sent.load(Ordering::Relaxed),
+            audio_bytes_sent: self.shared.audio_bytes_sent.load(Ordering::Relaxed),
+            audio_codec: self
+                .shared
+                .audio_codec
+                .as_ref()
+                .map(|m| *m.lock().unwrap_or_else(|e| e.into_inner())),
         }
     }
 }
@@ -167,6 +176,23 @@ impl VideoPublishEngine {
         let backend_label = encoder.backend_label();
         let fps_num = params.fps_num.clamp(1, 240);
 
+        let attached_encoder = match params.attached_audio {
+            Some(attached) => {
+                let audio_enc = OpusVoiceEncoder::new(
+                    attached.audio_track_id,
+                    AudioProfile::ScreenAudio {
+                        bitrate_kbps: attached.bitrate_kbps,
+                    },
+                    FrameDurationMode::Ms10,
+                )?;
+                Some((attached, audio_enc))
+            }
+            None => None,
+        };
+        let audio_codec = attached_encoder
+            .as_ref()
+            .map(|(_, enc)| std::sync::Mutex::new(enc.codec_info()));
+
         let shared = Arc::new(SharedPublishState {
             track_id: params.video_track_id,
             codec,
@@ -188,20 +214,15 @@ impl VideoPublishEngine {
             upload_avg_us: AtomicU32::new(0),
             encode_avg_us: AtomicU32::new(0),
             audio_packets_sent: AtomicU64::new(0),
+            audio_bytes_sent: AtomicU64::new(0),
+            audio_codec,
         });
 
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<PublishCmd>();
         let (pkt_tx, pkt_rx) = tokio_mpsc::channel::<PublishedPacket>(64);
 
         // 1. Optional paired 48 kHz stereo Opus screen/game audio thread (bypasses voice DSP).
-        let audio_thread = if let Some(attached) = params.attached_audio {
-            let audio_enc = OpusVoiceEncoder::new(
-                attached.audio_track_id,
-                AudioProfile::ScreenAudio {
-                    bitrate_kbps: attached.bitrate_kbps,
-                },
-                FrameDurationMode::Ms10,
-            )?;
+        let audio_thread = if let Some((attached, audio_enc)) = attached_encoder {
             let audio_shared = Arc::clone(&shared);
             let handle = thread::Builder::new()
                 .name("entmoot-stream-audio-tx".to_string())
@@ -800,6 +821,7 @@ fn run_screen_audio_tx_loop(
 ) {
     let mut pcm = vec![0.0f32; encoder.expected_pcm_len()];
     let mut opus_buf = [0u8; MAX_OPUS_PACKET_BYTES];
+    let mut last_reported_codec = encoder.codec_info();
 
     while !shared.stop_flag.load(Ordering::Acquire) {
         if !capture.try_read_frame(&mut pcm) {
@@ -823,6 +845,16 @@ fn run_screen_audio_tx_loop(
                     .is_ok()
                 {
                     shared.audio_packets_sent.fetch_add(1, Ordering::Relaxed);
+                    shared
+                        .audio_bytes_sent
+                        .fetch_add(info.payload_len as u64, Ordering::Relaxed);
+                    let codec = encoder.codec_info();
+                    if codec != last_reported_codec {
+                        last_reported_codec = codec;
+                        if let Some(slot) = &shared.audio_codec {
+                            *slot.lock().unwrap_or_else(|e| e.into_inner()) = codec;
+                        }
+                    }
                 }
             }
             Err(e) => {
@@ -881,6 +913,8 @@ mod tests {
             upload_avg_us: AtomicU32::new(0),
             encode_avg_us: AtomicU32::new(0),
             audio_packets_sent: AtomicU64::new(0),
+            audio_bytes_sent: AtomicU64::new(0),
+            audio_codec: None,
         })
     }
 

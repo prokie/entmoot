@@ -176,6 +176,7 @@ impl EntmootApp {
                     _ if self.background.is_none() => {
                         self.telemetry = VoiceTelemetrySnapshot::default();
                         self.rates.clear();
+                        self.last_downlink_sample_seq = 0;
                     }
                     _ => {}
                 }
@@ -550,8 +551,37 @@ impl EntmootApp {
                     .sample(Counter::PathSentPackets, path.sent_packets, now);
                 self.rates
                     .sample(Counter::PathLostPackets, path.lost_packets, now);
+                if path.downlink_sample_seq != self.last_downlink_sample_seq
+                    && path.downlink_sent_packets > 0
+                {
+                    self.last_downlink_sample_seq = path.downlink_sample_seq;
+                    self.rates.sample(
+                        Counter::PathDownlinkSentPackets,
+                        path.downlink_sent_packets,
+                        now,
+                    );
+                    self.rates.sample(
+                        Counter::PathDownlinkLostPackets,
+                        path.downlink_lost_packets,
+                        now,
+                    );
+                }
                 self.rates.sample(Counter::PathTxBytes, path.tx_bytes, now);
                 self.rates.sample(Counter::PathRxBytes, path.rx_bytes, now);
+                self.rates
+                    .sample(Counter::VoiceTxBytes, snap.bytes_sent, now);
+                for &old_id in self.telemetry.remote_tracks.keys() {
+                    if !snap.remote_tracks.contains_key(&old_id) {
+                        self.rates.forget(Counter::VoiceTrackBytes(old_id));
+                    }
+                }
+                for (&track_id, track) in &snap.remote_tracks {
+                    self.rates.sample(
+                        Counter::VoiceTrackBytes(track_id),
+                        track.jitter.bytes_received,
+                        now,
+                    );
+                }
                 self.telemetry = snap;
             }
             ClientUpdate::VideoStreamsUpdated(streams) => {
@@ -573,6 +603,17 @@ impl EntmootApp {
                         .sample(Counter::PublishBytes, publishing.bytes_sent, now);
                     self.rates
                         .sample(Counter::PublishCaptured, publishing.frames_captured, now);
+                    if publishing.audio_codec.is_some() {
+                        self.rates.sample(
+                            Counter::PublishAudioBytes,
+                            publishing.audio_bytes_sent,
+                            now,
+                        );
+                    } else {
+                        self.rates.forget(Counter::PublishAudioBytes);
+                    }
+                } else {
+                    self.rates.forget(Counter::PublishAudioBytes);
                 }
                 if let Some(webcam) = &snap.webcam_publishing {
                     self.rates
@@ -650,6 +691,7 @@ impl EntmootApp {
                 }
                 self.rates.forget(Counter::PublishFrames);
                 self.rates.forget(Counter::PublishBytes);
+                self.rates.forget(Counter::PublishAudioBytes);
                 self.rates.forget(Counter::PublishCaptured);
             }
             ClientUpdate::WebcamStarted {
@@ -988,6 +1030,7 @@ impl EntmootApp {
         self.telemetry = VoiceTelemetrySnapshot::default();
         self.video_telemetry = VideoTelemetrySnapshot::default();
         self.rates.clear();
+        self.last_downlink_sample_seq = 0;
         self.video_stage.reset();
     }
 

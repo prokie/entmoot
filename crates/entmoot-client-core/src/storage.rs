@@ -93,8 +93,9 @@ pub struct ClientConfig {
     /// Show each stream's format, encoder, frame rates, bitrate and timings in the UI. Off by
     /// default for a cleaner view.
     pub show_stream_info: bool,
-    /// Show voice diagnostics (packet counts, xruns, AEC ERLE, RTT, uplink loss, throughput, and
-    /// per-track jitter) in the voice stage. Off by default for a cleaner view.
+    /// Show voice diagnostics (packet counts, xruns, AEC ERLE, RTT, uplink/downlink loss,
+    /// throughput, and per-track codec, bitrate and jitter) in the voice stage. Off by default for
+    /// a cleaner view.
     pub show_audio_info: bool,
     /// Look for a new release at startup and every 12 hours.
     pub check_for_updates: bool,

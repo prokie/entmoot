@@ -6,6 +6,7 @@
 //! our own streams a viewer count (hover it for who watches), on watched streams we muted a
 //! muted icon, and controls that show while the tile is hovered.
 
+use super::audio_hud::format_audio_codec;
 use super::icons::{self, Icon};
 use super::voice::{codec_label, kind_label};
 use crate::stats::{Counter, format_bitrate, format_bytes};
@@ -123,10 +124,13 @@ impl EntmootApp {
                 Some(t) if t.frames_decoded > 0 && !self.show_stream_info => None,
                 Some(t) if t.frames_decoded > 0 => {
                     let codec = stream_info.map(|info| codec_label(info.codec()));
+                    let audio_track_id = stream_info
+                        .filter(|info| info.audio_track_id != 0)
+                        .map(|info| info.audio_track_id);
                     Some(TileBadge {
                         label: format_badge(t.height, stream_info.map(|info| info.fps_num), codec),
                         live: true,
-                        details: self.watch_details(t, codec),
+                        details: self.watch_details(t, codec, audio_track_id),
                     })
                 }
                 _ => Some(TileBadge {
@@ -214,6 +218,7 @@ impl EntmootApp {
         &self,
         t: &VideoViewerTelemetry,
         codec: Option<&str>,
+        audio_track_id: Option<u32>,
     ) -> Vec<(&'static str, String)> {
         let [frames, shown, bytes] = Counter::watching(t.track_id);
         let rate = |counter| {
@@ -273,6 +278,9 @@ impl EntmootApp {
             ),
         ));
         details.push(("Dropped", t.frames_dropped.to_string()));
+        if let Some(audio) = audio_track_id.and_then(|id| self.remote_audio_summary(id)) {
+            details.push(("Audio", audio));
+        }
         details
     }
 
@@ -351,6 +359,23 @@ impl EntmootApp {
                     p.convert_ms, p.encode_ms
                 ),
             ));
+            if let Some(audio_codec) = p.audio_codec {
+                let audio_sent = self
+                    .rates
+                    .rate(Counter::PublishAudioBytes)
+                    .map_or_else(|| "–".to_string(), |b| format_bitrate(b * 8.0));
+                let audio_rate = match audio_codec.target_bitrate_kbps {
+                    Some(target) => format!(
+                        "{audio_sent} of {}",
+                        format_bitrate(f64::from(target) * 1_000.0)
+                    ),
+                    None => audio_sent,
+                };
+                details.push((
+                    "Audio",
+                    format!("{}  •  {audio_rate}", format_audio_codec(&audio_codec)),
+                ));
+            }
         }
         TileBadge {
             label: format_badge(info.height, Some(info.fps_num), Some(codec)),

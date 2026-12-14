@@ -326,6 +326,16 @@ mod tests {
             let shared = Arc::new(SharedVoiceState::new(
                 false,
                 false,
+                entmoot_audio::AudioTrackCodecInfo {
+                    codec: entmoot_proto::media::AudioCodecId::Opus,
+                    bandwidth: entmoot_audio::OpusBandwidth::Fullband,
+                    channels: 2,
+                    frame_duration_us: 10_000,
+                    opus_mode: None,
+                    target_bitrate_kbps: Some(192),
+                    inband_fec: Some(true),
+                    dtx: Some(true),
+                },
                 Arc::clone(&telemetry),
                 telemetry,
             ));

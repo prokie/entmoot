@@ -384,7 +384,8 @@ pub enum ClientCommand {
     },
     /// Save whether the UI shows each stream's format, encoder, frame rates, bitrate and timings.
     SetShowStreamInfo(bool),
-    /// Save whether the voice stage shows audio diagnostics (packet counts, xruns, RTT, jitter).
+    /// Save whether the voice stage shows audio diagnostics (packet counts, xruns, RTT,
+    /// uplink/downlink loss, and per-track codec, bitrate and jitter).
     SetShowAudioInfo(bool),
     /// Look for a new release now, answered with [`ClientUpdate::UpdateStatus`].
     CheckForUpdates,

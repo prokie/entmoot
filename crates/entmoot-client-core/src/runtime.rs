@@ -203,6 +203,8 @@ pub async fn run_client_actor(
 
     let mut telemetry_tick = tokio::time::interval(Duration::from_millis(50));
     telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut downlink_ping_tick = tokio::time::interval(Duration::from_millis(500));
+    downlink_ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut update_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + update::FIRST_CHECK_DELAY,
         update::CHECK_INTERVAL,
@@ -277,6 +279,9 @@ pub async fn run_client_actor(
             }
             _ = telemetry_tick.tick(), if needs_ticks => {
                 actor.handle_telemetry_tick().await;
+            }
+            _ = downlink_ping_tick.tick(), if actor.servers.voice().is_some() => {
+                actor.handle_downlink_ping_tick().await;
             }
         }
     }

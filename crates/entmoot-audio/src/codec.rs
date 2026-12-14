@@ -185,11 +185,145 @@ pub struct EncodedFrameInfo {
     pub is_dtx: bool,
 }
 
+/// Opus audio bandwidth (RFC 6716 §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpusBandwidth {
+    /// 4 kHz audio bandwidth (8 kHz effective sample rate).
+    Narrowband,
+    /// 6 kHz audio bandwidth (12 kHz effective sample rate).
+    Mediumband,
+    /// 8 kHz audio bandwidth (16 kHz effective sample rate).
+    Wideband,
+    /// 12 kHz audio bandwidth (24 kHz effective sample rate).
+    SuperWideband,
+    /// 20 kHz audio bandwidth (48 kHz effective sample rate).
+    Fullband,
+}
+
+impl OpusBandwidth {
+    /// Effective audio sample rate in Hz for this bandwidth.
+    pub const fn sample_rate_hz(self) -> u32 {
+        match self {
+            Self::Narrowband => 8_000,
+            Self::Mediumband => 12_000,
+            Self::Wideband => 16_000,
+            Self::SuperWideband => 24_000,
+            Self::Fullband => 48_000,
+        }
+    }
+}
+
+/// Opus internal coding mode parsed from a packet's TOC byte (RFC 6716 §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpusMode {
+    /// Speech-oriented linear prediction mode.
+    Silk,
+    /// Combined SILK (low band) and CELT (high band) mode.
+    Hybrid,
+    /// Full-band transform coding mode (used for music and high-bitrate stereo audio).
+    Celt,
+}
+
+/// Codec settings of an outgoing or incoming audio track, for voice diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioTrackCodecInfo {
+    /// Wire codec identifier (`Opus`).
+    pub codec: AudioCodecId,
+    /// Audio bandwidth (e.g. `Fullband` = 48 kHz).
+    pub bandwidth: OpusBandwidth,
+    /// Channel count (`1` = mono, `2` = stereo).
+    pub channels: u8,
+    /// Frame duration in microseconds (e.g. `10_000` for 10 ms, `20_000` for 20 ms).
+    pub frame_duration_us: u32,
+    /// Opus internal coding mode (`SILK`, `Hybrid`, or `CELT`), when observed from a packet.
+    pub opus_mode: Option<OpusMode>,
+    /// Configured target bitrate in kbps (`Some` for local encoders, `None` for remote tracks).
+    pub target_bitrate_kbps: Option<u32>,
+    /// Whether Opus in-band FEC is enabled (`Some` for local encoders).
+    pub inband_fec: Option<bool>,
+    /// Whether Opus DTX is enabled (`Some` for local encoders, or `Some(true)` once observed on
+    /// a remote track).
+    pub dtx: Option<bool>,
+}
+
+/// Parses an Opus packet's Table of Contents (TOC) byte (RFC 6716 §3.1, Table 2), returning
+/// `(mode, bandwidth, channels, frame_duration_us)`.
+pub(crate) const fn parse_opus_toc(toc: u8) -> (OpusMode, OpusBandwidth, u8, u32) {
+    let channels = if (toc & 0x04) != 0 { 2 } else { 1 };
+    let config = toc >> 3;
+    let (mode, bandwidth, frame_duration_us) = match config {
+        0 => (OpusMode::Silk, OpusBandwidth::Narrowband, 10_000),
+        1 => (OpusMode::Silk, OpusBandwidth::Narrowband, 20_000),
+        2 => (OpusMode::Silk, OpusBandwidth::Narrowband, 40_000),
+        3 => (OpusMode::Silk, OpusBandwidth::Narrowband, 60_000),
+        4 => (OpusMode::Silk, OpusBandwidth::Mediumband, 10_000),
+        5 => (OpusMode::Silk, OpusBandwidth::Mediumband, 20_000),
+        6 => (OpusMode::Silk, OpusBandwidth::Mediumband, 40_000),
+        7 => (OpusMode::Silk, OpusBandwidth::Mediumband, 60_000),
+        8 => (OpusMode::Silk, OpusBandwidth::Wideband, 10_000),
+        9 => (OpusMode::Silk, OpusBandwidth::Wideband, 20_000),
+        10 => (OpusMode::Silk, OpusBandwidth::Wideband, 40_000),
+        11 => (OpusMode::Silk, OpusBandwidth::Wideband, 60_000),
+        12 => (OpusMode::Hybrid, OpusBandwidth::SuperWideband, 10_000),
+        13 => (OpusMode::Hybrid, OpusBandwidth::SuperWideband, 20_000),
+        14 => (OpusMode::Hybrid, OpusBandwidth::Fullband, 10_000),
+        15 => (OpusMode::Hybrid, OpusBandwidth::Fullband, 20_000),
+        16 => (OpusMode::Celt, OpusBandwidth::Narrowband, 2_500),
+        17 => (OpusMode::Celt, OpusBandwidth::Narrowband, 5_000),
+        18 => (OpusMode::Celt, OpusBandwidth::Narrowband, 10_000),
+        19 => (OpusMode::Celt, OpusBandwidth::Narrowband, 20_000),
+        20 => (OpusMode::Celt, OpusBandwidth::Wideband, 2_500),
+        21 => (OpusMode::Celt, OpusBandwidth::Wideband, 5_000),
+        22 => (OpusMode::Celt, OpusBandwidth::Wideband, 10_000),
+        23 => (OpusMode::Celt, OpusBandwidth::Wideband, 20_000),
+        24 => (OpusMode::Celt, OpusBandwidth::SuperWideband, 2_500),
+        25 => (OpusMode::Celt, OpusBandwidth::SuperWideband, 5_000),
+        26 => (OpusMode::Celt, OpusBandwidth::SuperWideband, 10_000),
+        27 => (OpusMode::Celt, OpusBandwidth::SuperWideband, 20_000),
+        28 => (OpusMode::Celt, OpusBandwidth::Fullband, 2_500),
+        29 => (OpusMode::Celt, OpusBandwidth::Fullband, 5_000),
+        30 => (OpusMode::Celt, OpusBandwidth::Fullband, 10_000),
+        _ => (OpusMode::Celt, OpusBandwidth::Fullband, 20_000),
+    };
+    (mode, bandwidth, channels, frame_duration_us)
+}
+
+/// Inspects a non-DTX audio datagram's header and payload to extract its live codec settings.
+///
+/// Returns `None` for DTX silence markers or comfort-noise packets (`<= 2` bytes), which do not
+/// carry a full speech/music frame header.
+pub fn inspect_audio_packet(
+    header: AudioPacketHeader,
+    payload: &[u8],
+) -> Option<AudioTrackCodecInfo> {
+    if (header.flags & AudioPacketHeader::FLAG_DTX) != 0 || payload.len() <= 2 {
+        return None;
+    }
+    match header.codec {
+        AudioCodecId::Opus => {
+            let (mode, bandwidth, channels, frame_duration_us) = parse_opus_toc(payload[0]);
+            Some(AudioTrackCodecInfo {
+                codec: AudioCodecId::Opus,
+                bandwidth,
+                channels,
+                frame_duration_us,
+                opus_mode: Some(mode),
+                target_bitrate_kbps: None,
+                inband_fec: None,
+                dtx: None,
+            })
+        }
+    }
+}
+
 /// Stateful 48 kHz Opus encoder producing packet headers and raw Opus payloads.
 pub struct OpusVoiceEncoder {
     raw: NonNull<sys::OpusEncoder>,
     profile: AudioProfile,
     frame_mode: FrameDurationMode,
+    bitrate_kbps: u32,
+    last_bandwidth: Option<OpusBandwidth>,
+    last_opus_mode: Option<OpusMode>,
     track_id: u32,
     next_seq: u32,
     timestamp_us: u64,
@@ -225,10 +359,14 @@ impl OpusVoiceEncoder {
         check_opus_ok(err)?;
         let raw = NonNull::new(ptr).ok_or_else(|| opus_err(sys::OPUS_ALLOC_FAIL))?;
 
+        let bitrate_bps = profile.clamped_bitrate_bps();
         let mut enc = Self {
             raw,
             profile,
             frame_mode,
+            bitrate_kbps: (bitrate_bps / 1_000) as u32,
+            last_bandwidth: None,
+            last_opus_mode: None,
             track_id,
             next_seq: 0,
             timestamp_us: 0,
@@ -239,7 +377,7 @@ impl OpusVoiceEncoder {
             AudioProfile::ScreenAudio { .. } => (0, 2),
         };
 
-        enc.ctl_set(sys::OPUS_SET_BITRATE_REQUEST, profile.clamped_bitrate_bps())?;
+        enc.ctl_set(sys::OPUS_SET_BITRATE_REQUEST, bitrate_bps)?;
         enc.ctl_set(sys::OPUS_SET_COMPLEXITY_REQUEST, 10)?;
         enc.ctl_set(sys::OPUS_SET_VBR_REQUEST, 1)?;
         enc.ctl_set(
@@ -266,7 +404,27 @@ impl OpusVoiceEncoder {
     /// Updates the target Opus bitrate at runtime (clamped to `16..=510` kbps).
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), AudioError> {
         let clamped = clamp_u32(bitrate_kbps, 16, 510);
-        self.ctl_set(sys::OPUS_SET_BITRATE_REQUEST, (clamped * 1000) as c_int)
+        self.ctl_set(sys::OPUS_SET_BITRATE_REQUEST, (clamped * 1000) as c_int)?;
+        self.bitrate_kbps = clamped;
+        Ok(())
+    }
+
+    /// Returns the encoder's current codec settings (including live observed Opus mode and
+    /// bandwidth once a non-DTX frame has been encoded).
+    pub const fn codec_info(&self) -> AudioTrackCodecInfo {
+        AudioTrackCodecInfo {
+            codec: AudioCodecId::Opus,
+            bandwidth: match self.last_bandwidth {
+                Some(b) => b,
+                None => OpusBandwidth::Fullband,
+            },
+            channels: self.profile.channels() as u8,
+            frame_duration_us: self.frame_mode.duration_us() as u32,
+            opus_mode: self.last_opus_mode,
+            target_bitrate_kbps: Some(self.bitrate_kbps),
+            inband_fec: Some(true),
+            dtx: Some(!self.profile.is_screen_audio()),
+        }
     }
 
     /// Updates the SFU-assigned track ID stamped into outgoing packet headers.
@@ -343,6 +501,11 @@ impl OpusVoiceEncoder {
         let payload_len = encoded as usize;
 
         let is_dtx = payload_len <= 2;
+        if !is_dtx && payload_len > 0 {
+            let (mode, bandwidth, _, _) = parse_opus_toc(out_buf[0]);
+            self.last_opus_mode = Some(mode);
+            self.last_bandwidth = Some(bandwidth);
+        }
         let mut flags = 0u8;
         if self.profile.is_stereo() {
             flags |= AudioPacketHeader::FLAG_STEREO;
@@ -584,5 +747,89 @@ mod tests {
         let plc_samples = dec.conceal(&mut decoded).unwrap();
         assert_eq!(plc_samples, 960);
         assert!(rms(&decoded) > 0.05);
+    }
+
+    #[test]
+    fn parse_opus_toc_matches_rfc_6716_table() {
+        // SILK Narrowband 10 ms mono (config 0, s=0)
+        assert_eq!(
+            parse_opus_toc(0 << 3),
+            (OpusMode::Silk, OpusBandwidth::Narrowband, 1, 10_000)
+        );
+        // SILK Wideband 20 ms stereo (config 9, s=1)
+        assert_eq!(
+            parse_opus_toc((9 << 3) | 0x04),
+            (OpusMode::Silk, OpusBandwidth::Wideband, 2, 20_000)
+        );
+        // Hybrid Fullband 10 ms mono (config 14, s=0)
+        assert_eq!(
+            parse_opus_toc(14 << 3),
+            (OpusMode::Hybrid, OpusBandwidth::Fullband, 1, 10_000)
+        );
+        // CELT Fullband 2.5 ms stereo (config 28, s=1)
+        assert_eq!(
+            parse_opus_toc((28 << 3) | 0x04),
+            (OpusMode::Celt, OpusBandwidth::Fullband, 2, 2_500)
+        );
+        // CELT Fullband 10 ms stereo (config 30, s=1)
+        assert_eq!(
+            parse_opus_toc((30 << 3) | 0x04),
+            (OpusMode::Celt, OpusBandwidth::Fullband, 2, 10_000)
+        );
+        // CELT Fullband 20 ms mono (config 31, s=0)
+        assert_eq!(
+            parse_opus_toc(31 << 3),
+            (OpusMode::Celt, OpusBandwidth::Fullband, 1, 20_000)
+        );
+    }
+
+    #[test]
+    fn inspect_audio_packet_and_encoder_codec_info_match_encoded_frames() {
+        let mut buf = [0u8; MAX_OPUS_PACKET_BYTES];
+
+        for frame_mode in [FrameDurationMode::Ms10, FrameDurationMode::Ms20] {
+            let samples = frame_mode.samples_per_channel();
+            for profile in [
+                AudioProfile::DEFAULT_VOICE_MONO,
+                AudioProfile::DEFAULT_VOICE_STEREO,
+                AudioProfile::DEFAULT_SCREEN_AUDIO,
+            ] {
+                let mut enc = OpusVoiceEncoder::new(7, profile, frame_mode).unwrap();
+                let before = enc.codec_info();
+                assert_eq!(before.codec, AudioCodecId::Opus);
+                assert_eq!(before.channels, profile.channels() as u8);
+                assert_eq!(before.frame_duration_us, frame_mode.duration_us() as u32);
+                assert_eq!(before.inband_fec, Some(true));
+                assert_eq!(before.dtx, Some(!profile.is_screen_audio()));
+                assert_eq!(before.opus_mode, None);
+
+                let pcm = sine_wave(440.0, samples, profile.channels(), 0);
+                let info = enc.encode_frame(&pcm, &mut buf).unwrap();
+                let observed = inspect_audio_packet(info.header, &buf[..info.payload_len])
+                    .expect("non-DTX packet should parse codec info");
+                assert_eq!(observed.codec, AudioCodecId::Opus);
+                assert_eq!(observed.bandwidth, OpusBandwidth::Fullband);
+                assert_eq!(observed.bandwidth.sample_rate_hz(), SAMPLE_RATE);
+                assert_eq!(observed.channels, profile.channels() as u8);
+                assert_eq!(observed.frame_duration_us, frame_mode.duration_us() as u32);
+                assert!(observed.opus_mode.is_some());
+
+                let after = enc.codec_info();
+                assert_eq!(after.opus_mode, observed.opus_mode);
+                assert_eq!(after.bandwidth, observed.bandwidth);
+            }
+        }
+
+        // Runtime bitrate update is reflected in codec_info, and DTX packets return None.
+        let mut enc = OpusVoiceEncoder::new(
+            1,
+            AudioProfile::VoiceStereo { bitrate_kbps: 192 },
+            FrameDurationMode::Ms10,
+        )
+        .unwrap();
+        enc.set_bitrate_kbps(96).unwrap();
+        assert_eq!(enc.codec_info().target_bitrate_kbps, Some(96));
+        let dtx_hdr = enc.emit_dtx_marker();
+        assert_eq!(inspect_audio_packet(dtx_hdr, &[]), None);
     }
 }

@@ -11,10 +11,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use entmoot_audio::{
-    AudioBackend, AudioError, AudioIoError, AudioMixer, AudioProfile, CaptureStream,
-    DSP_SUBFRAME_SAMPLES, FrameDurationMode, InputMode, JitterBufferConfig, JitterStats,
-    MAX_OPUS_PACKET_BYTES, OpusVoiceEncoder, PlaybackStream, SPEAKING_RMS_THRESHOLD, StreamConfig,
-    StreamTelemetry, TrackActivity, VoiceActivityGate, VoiceDspChain, VoiceDspConfig,
+    AudioBackend, AudioError, AudioIoError, AudioMixer, AudioProfile, AudioTrackCodecInfo,
+    CaptureStream, DSP_SUBFRAME_SAMPLES, FrameDurationMode, InputMode, JitterBufferConfig,
+    JitterStats, MAX_OPUS_PACKET_BYTES, OpusVoiceEncoder, PlaybackStream, SPEAKING_RMS_THRESHOLD,
+    StreamConfig, StreamTelemetry, TrackActivity, VoiceActivityGate, VoiceDspChain, VoiceDspConfig,
 };
 use entmoot_proto::media::AudioPacketHeader;
 use thiserror::Error;
@@ -81,8 +81,10 @@ impl Default for VoiceEngineConfig {
 pub struct RemoteTrackTelemetry {
     /// Post-decode RMS amplitude and smoothed speaking flag.
     pub activity: TrackActivity,
-    /// Live jitter buffer depth and FEC/PLC recovery counters.
+    /// Live jitter buffer depth, received byte/packet counts, and FEC/PLC recovery counters.
     pub jitter: JitterStats,
+    /// Codec settings observed on incoming packets for this track, once audio arrives.
+    pub codec: Option<AudioTrackCodecInfo>,
 }
 
 /// Read-only snapshot of live voice engine state for UI rendering and diagnostics HUD.
@@ -96,6 +98,10 @@ pub struct VoiceTelemetrySnapshot {
     pub echo_return_loss_enhancement_db: Option<f64>,
     /// Total Opus audio datagrams transmitted to the SFU.
     pub packets_sent: u64,
+    /// Total encoded Opus audio payload bytes transmitted to the SFU.
+    pub bytes_sent: u64,
+    /// Configured codec settings of the local outgoing voice encoder.
+    pub local_codec: Option<AudioTrackCodecInfo>,
     /// Total Opus audio datagrams received from the SFU.
     pub packets_received: u64,
     /// Cumulative OS capture ring-buffer overruns.
@@ -145,6 +151,8 @@ struct SharedVoiceState {
     self_deafened: AtomicBool,
     ptt_pressed: AtomicBool,
     packets_sent: AtomicU64,
+    bytes_sent: AtomicU64,
+    local_codec: RwLock<AudioTrackCodecInfo>,
     packets_received: AtomicU64,
     /// Set by the TX thread when the microphone stream ended, cleared when it installs a new one.
     capture_lost: AtomicBool,
@@ -163,6 +171,7 @@ impl SharedVoiceState {
     fn new(
         initial_muted: bool,
         initial_deafened: bool,
+        initial_codec: AudioTrackCodecInfo,
         capture_telemetry: Arc<StreamTelemetry>,
         playback_telemetry: Arc<StreamTelemetry>,
     ) -> Self {
@@ -172,6 +181,8 @@ impl SharedVoiceState {
             self_deafened: AtomicBool::new(initial_deafened),
             ptt_pressed: AtomicBool::new(false),
             packets_sent: AtomicU64::new(0),
+            bytes_sent: AtomicU64::new(0),
+            local_codec: RwLock::new(initial_codec),
             packets_received: AtomicU64::new(0),
             capture_lost: AtomicBool::new(false),
             playback_lost: AtomicBool::new(false),
@@ -271,11 +282,15 @@ impl VoiceControlHandle {
             .map(|guard| guard.clone())
             .unwrap_or_default();
 
+        let local_codec = self.shared.local_codec.read().ok().map(|guard| *guard);
+
         VoiceTelemetrySnapshot {
             local_mic_rms,
             local_speaking,
             echo_return_loss_enhancement_db,
             packets_sent: self.shared.packets_sent.load(Ordering::Relaxed),
+            bytes_sent: self.shared.bytes_sent.load(Ordering::Relaxed),
+            local_codec,
             packets_received: self.shared.packets_received.load(Ordering::Relaxed),
             capture_xruns: self
                 .shared
@@ -340,6 +355,7 @@ impl VoiceCallEngine {
         let shared = Arc::new(SharedVoiceState::new(
             initial_muted,
             initial_deafened,
+            encoder.codec_info(),
             Arc::clone(capture.telemetry()),
             Arc::clone(playback.telemetry()),
         ));
@@ -483,6 +499,7 @@ fn run_tx_loop(mut ctx: TxLoopContext) {
     let mut opus_buf = [0u8; MAX_OPUS_PACKET_BYTES];
     // Remaining redundant end-of-speech DTX markers to send once the voice gate closes.
     let mut dtx_tail_remaining: u8 = 0;
+    let mut last_reported_codec = ctx.encoder.codec_info();
 
     while !ctx.shared.stop_flag.load(Ordering::Relaxed) {
         while let Ok(cmd) = ctx.cmd_rx.try_recv() {
@@ -490,6 +507,14 @@ fn run_tx_loop(mut ctx: TxLoopContext) {
                 TxCommand::BitrateKbps(kbps) => {
                     if let Err(e) = ctx.encoder.set_bitrate_kbps(kbps) {
                         warn!(kbps, error = %e, "failed to update Opus bitrate");
+                    } else {
+                        let codec = ctx.encoder.codec_info();
+                        if codec != last_reported_codec {
+                            last_reported_codec = codec;
+                            if let Ok(mut guard) = ctx.shared.local_codec.write() {
+                                *guard = codec;
+                            }
+                        }
                     }
                 }
                 TxCommand::InputMode(mode) => ctx.gate.set_mode(mode),
@@ -602,6 +627,16 @@ fn run_tx_loop(mut ctx: TxLoopContext) {
                 {
                     Ok(()) => {
                         ctx.shared.packets_sent.fetch_add(1, Ordering::Relaxed);
+                        ctx.shared
+                            .bytes_sent
+                            .fetch_add(info.payload_len as u64, Ordering::Relaxed);
+                        let codec = ctx.encoder.codec_info();
+                        if codec != last_reported_codec {
+                            last_reported_codec = codec;
+                            if let Ok(mut guard) = ctx.shared.local_codec.write() {
+                                *guard = codec;
+                            }
+                        }
                     }
                     Err(e) => {
                         debug!(
@@ -682,7 +717,14 @@ fn run_rx_loop(
                 if let (Some(activity), Some(jitter)) =
                     (mixer.track_activity(track_id), mixer.track_stats(track_id))
                 {
-                    guard.insert(track_id, RemoteTrackTelemetry { activity, jitter });
+                    guard.insert(
+                        track_id,
+                        RemoteTrackTelemetry {
+                            activity,
+                            jitter,
+                            codec: mixer.track_codec_info(track_id),
+                        },
+                    );
                 }
             }
         }

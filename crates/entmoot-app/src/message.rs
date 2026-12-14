@@ -399,7 +399,8 @@ pub(crate) enum Message {
     StreamBitrateReleased(VideoStreamKind),
     /// Shows or hides each stream's format, encoder, frame rates, bitrate and timings.
     ToggleStreamInfo,
-    /// Shows or hides voice diagnostics (packet counts, xruns, RTT, jitter) in the voice stage.
+    /// Shows or hides voice diagnostics (packet counts, xruns, RTT, uplink/downlink loss, and
+    /// per-track codec, bitrate and jitter) in the voice stage.
     ToggleAudioInfo,
     /// Looks for a new release now.
     CheckForUpdates,

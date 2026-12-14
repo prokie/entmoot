@@ -2,6 +2,7 @@
 //! screens it hosts.
 
 mod admin;
+mod audio_hud;
 mod avatar;
 mod channel_dialog;
 mod chat;

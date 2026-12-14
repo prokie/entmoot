@@ -21,8 +21,9 @@ pub mod vad;
 pub use backend::{NativeAudioBackend, default_backend};
 pub use clip::{ClipDecodeError, DecodedAudioClip, SUPPORTED_CLIP_EXTENSIONS, decode_audio_clip};
 pub use codec::{
-    AudioError, AudioProfile, EncodedFrameInfo, FrameDurationMode, MAX_OPUS_PACKET_BYTES,
-    OpusVoiceDecoder, OpusVoiceEncoder, SAMPLE_RATE,
+    AudioError, AudioProfile, AudioTrackCodecInfo, EncodedFrameInfo, FrameDurationMode,
+    MAX_OPUS_PACKET_BYTES, OpusBandwidth, OpusMode, OpusVoiceDecoder, OpusVoiceEncoder,
+    SAMPLE_RATE, inspect_audio_packet,
 };
 pub use dsp::{
     DSP_SUBFRAME_SAMPLES, DspFrameMetrics, NoiseSuppressionMode, VoiceDspChain, VoiceDspConfig,

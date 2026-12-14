@@ -1,7 +1,6 @@
 //! Voice stage: header bar, participant tiles, stream directory, video stage mount and the
 //! floating call controls.
 
-use crate::stats::{Counter, format_bitrate};
 use entmoot_proto::wire::{VideoCodec, VideoStreamKind, VoiceParticipant};
 use iced::widget::text::Wrapping;
 use iced::widget::{
@@ -22,8 +21,8 @@ const MAX_TILE_WIDTH: f32 = 360.0;
 const TILE_ASPECT: f32 = 0.85;
 /// A participant's avatar size for their tile's width.
 const TILE_AVATAR_RATIO: f32 = 0.45;
-/// Extra tile height for the per-track audio information line.
-const TILE_STATS_HEIGHT: f32 = 44.0;
+/// Extra tile height for the per-track audio information lines (codec/bitrate and jitter).
+const TILE_STATS_HEIGHT: f32 = 64.0;
 /// Space between participant tiles, across and down.
 const TILE_SPACING: f32 = 16.0;
 /// Padding around the stage's content.
@@ -78,6 +77,10 @@ impl EntmootApp {
             .align_y(Alignment::Center),
         );
 
+        let tiles = self.collect_video_tiles(conn);
+        let tile_count = tiles.len();
+        let focused = tile_count > 0 && self.popout_window.is_none();
+
         let device_warning = match (
             self.telemetry.capture_reconnecting,
             self.telemetry.playback_reconnecting,
@@ -87,14 +90,14 @@ impl EntmootApp {
             (false, true) => Some("Speakers disconnected, reconnecting…"),
             (false, false) => None,
         };
-        let stats_line = self.audio_stats_line();
-        let notices = (device_warning.is_some() || stats_line.is_some()).then(|| {
+        let audio_hud = self.view_audio_hud(conn, focused);
+        let notices = (device_warning.is_some() || audio_hud.is_some()).then(|| {
             column![]
                 .push(device_warning.map(|w| text(w).size(13).color(theme::WARN_AMBER)))
-                .push(stats_line.map(|line| text(line).size(12).color(theme::TEXT_MUTED)))
-                .spacing(6)
+                .push(audio_hud)
+                .spacing(8)
                 .padding(Padding {
-                    top: 12.0,
+                    top: 10.0,
                     right: STAGE_PADDING,
                     bottom: 0.0,
                     left: STAGE_PADDING,
@@ -110,9 +113,6 @@ impl EntmootApp {
                 left: STAGE_PADDING,
             })
         };
-        let tiles = self.collect_video_tiles(conn);
-        let tile_count = tiles.len();
-        let focused = tile_count > 0 && self.popout_window.is_none();
 
         let body: Element<'a, Message> = if focused {
             // Watching: the video takes the stage, the participants shrink to a strip above the
@@ -520,8 +520,8 @@ impl EntmootApp {
         .padding(Padding {
             top: 0.0,
             right: 14.0,
-            // Keeps the name above the volume slider shown on hover (and the audio line).
-            bottom: if self.show_audio_info { 42.0 } else { 26.0 },
+            // Keeps the name above the volume slider shown on hover (and the audio lines).
+            bottom: if self.show_audio_info { 58.0 } else { 26.0 },
             left: 14.0,
         });
 
@@ -550,7 +550,7 @@ impl EntmootApp {
             let muted = self.track_mutes.get(&track_id).copied().unwrap_or(false);
             let show_volume = self.hovered_participant == Some(track_id)
                 || self.dragging_volume_track == Some(track_id);
-            let jitter_line = self.remote_track_stats_line(track_id);
+            let card_stats = self.view_remote_track_card_stats(track_id);
 
             let mut footer = column![].spacing(4).align_x(Alignment::Center);
             if show_volume {
@@ -594,8 +594,8 @@ impl EntmootApp {
                     .align_y(Alignment::Center),
                 );
             }
-            if let Some(jitter_line) = jitter_line {
-                footer = footer.push(text(jitter_line).size(10).color(theme::TEXT_MUTED));
+            if let Some(stats) = card_stats {
+                footer = footer.push(stats);
             }
 
             if show_volume || muted || self.show_audio_info {
@@ -613,6 +613,20 @@ impl EntmootApp {
                         }),
                 );
             }
+        } else if let Some(local_stats) = self.view_local_track_card_stats() {
+            layers = layers.push(
+                container(local_stats)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::End)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 12.0,
+                        bottom: 10.0,
+                        left: 12.0,
+                    }),
+            );
         }
 
         let card = container(layers)
@@ -756,71 +770,6 @@ impl EntmootApp {
         .padding(10)
         .style(theme::control_bar_style)
         .into()
-    }
-
-    /// Voice diagnostics line (packet counts, xruns, AEC ERLE, RTT, uplink loss, throughput),
-    /// shown only when "Show Audio Information" is enabled in Settings.
-    fn audio_stats_line(&self) -> Option<String> {
-        if !self.show_audio_info {
-            return None;
-        }
-        let aec_stat = self
-            .telemetry
-            .echo_return_loss_enhancement_db
-            .map(|db| format!("  •  AEC ERLE: {db:.1} dB"))
-            .unwrap_or_default();
-        Some(format!(
-            "TX pkts: {}  •  RX pkts: {}  •  Capture xruns: {}  •  Playback xruns: {}{aec_stat}{}",
-            self.telemetry.packets_sent,
-            self.telemetry.packets_received,
-            self.telemetry.capture_xruns,
-            self.telemetry.playback_xruns,
-            self.path_stats(),
-        ))
-    }
-
-    /// Per-participant jitter/FEC/PLC diagnostics line, shown only when "Show Audio Information"
-    /// is enabled in Settings.
-    fn remote_track_stats_line(&self, track_id: u32) -> Option<String> {
-        if !self.show_audio_info {
-            return None;
-        }
-        let track_tel = self.telemetry.remote_tracks.get(&track_id)?;
-        Some(format!(
-            "Jitter depth: {}/{} frames  •  FEC recovered: {}  •  PLC: {}  •  Late: {}",
-            track_tel.jitter.current_depth_frames,
-            track_tel.jitter.target_depth_frames,
-            track_tel.jitter.packets_fec_recovered,
-            track_tel.jitter.packets_concealed,
-            track_tel.jitter.packets_late,
-        ))
-    }
-
-    /// RTT, uplink loss and throughput of the QUIC connection, for the voice stats line.
-    fn path_stats(&self) -> String {
-        let path = &self.telemetry.path;
-        if path.rtt.is_zero() {
-            return String::new();
-        }
-        let mut out = format!("  •  RTT: {} ms", path.rtt.as_millis());
-        if let (Some(sent), Some(lost)) = (
-            self.rates.rate(Counter::PathSentPackets),
-            self.rates.rate(Counter::PathLostPackets),
-        ) && sent > 0.0
-        {
-            out.push_str(&format!("  •  Uplink loss: {:.1}%", lost / sent * 100.0));
-        }
-        if let (Some(tx), Some(rx)) = (
-            self.rates.rate(Counter::PathTxBytes),
-            self.rates.rate(Counter::PathRxBytes),
-        ) {
-            out.push_str(&format!(
-                "  •  Up: {}  •  Down: {}",
-                format_bitrate(tx * 8.0),
-                format_bitrate(rx * 8.0)
-            ));
-        }
-        out
     }
 
     /// A chip per stream in the voice channel, to watch or stop watching it (or hide and show our
@@ -1051,7 +1000,7 @@ mod tests {
     use iced::Size;
 
     use super::{MAX_TILE_WIDTH, MIN_TILE_WIDTH, TILE_ASPECT, TILE_SPACING, fit_tile_width};
-    use crate::{EntmootApp, Message};
+    use crate::Message;
 
     #[test]
     fn participant_tiles_grow_to_fill_the_stage() {
@@ -1079,38 +1028,93 @@ mod tests {
     }
 
     #[test]
-    fn audio_details_show_only_when_turned_on() {
-        let (mut app, _) = EntmootApp::boot();
-        app.telemetry.packets_sent = 42;
+    fn audio_hud_renders_cleanly_in_stage_grid_and_focused_stream_views() {
+        use std::time::Duration;
+
+        use crate::tests::{connected_app, watching};
+        use entmoot_client_core::{AudioTrackCodecInfo, ClientUpdate, OpusBandwidth, OpusMode};
+        use entmoot_proto::media::AudioCodecId;
+        use entmoot_proto::wire::{VideoStreamInfo, VideoStreamKind, VoiceParticipant};
+
+        let mut app = connected_app();
+        let self_id = app.connected.as_ref().unwrap().self_user.id.clone();
+        let remote = VoiceParticipant {
+            user_id: "laptop".into(),
+            display_name: "Laptop".into(),
+            voice_track_id: 5,
+            ..VoiceParticipant::default()
+        };
+        let me = VoiceParticipant {
+            user_id: self_id,
+            display_name: "Me".into(),
+            voice_track_id: 1,
+            ..VoiceParticipant::default()
+        };
+        let stream = VideoStreamInfo {
+            video_track_id: 11,
+            audio_track_id: 12,
+            owner_user_id: "laptop".into(),
+            owner_display_name: "Laptop".into(),
+            kind: VideoStreamKind::VideoStreamScreen as i32,
+            ..VideoStreamInfo::default()
+        };
+        let _ = app.update(Message::CoreUpdate(Box::new(ClientUpdate::VoiceJoined {
+            channel_id: "lounge".into(),
+            assigned_track_id: 1,
+            participants: vec![me, remote],
+            active_streams: vec![stream],
+            active_speakers: Vec::new(),
+            bitrate_kbps: 192,
+        })));
+
+        app.telemetry.packets_sent = 382;
         app.telemetry.packets_received = 17;
+        app.telemetry.path.rtt = Duration::from_millis(120);
+        app.telemetry.local_codec = Some(AudioTrackCodecInfo {
+            codec: AudioCodecId::Opus,
+            bandwidth: OpusBandwidth::Fullband,
+            channels: 2,
+            frame_duration_us: 10_000,
+            opus_mode: Some(OpusMode::Celt),
+            target_bitrate_kbps: Some(192),
+            inband_fec: Some(true),
+            dtx: Some(true),
+        });
         app.telemetry.remote_tracks.insert(
             5,
             RemoteTrackTelemetry {
                 activity: TrackActivity::default(),
                 jitter: JitterStats {
-                    current_depth_frames: 2,
-                    target_depth_frames: 3,
+                    current_depth_frames: 0,
+                    target_depth_frames: 2,
+                    packets_concealed: 265,
+                    packets_late: 147,
                     ..JitterStats::default()
                 },
+                codec: Some(AudioTrackCodecInfo {
+                    codec: AudioCodecId::Opus,
+                    bandwidth: OpusBandwidth::Fullband,
+                    channels: 2,
+                    frame_duration_us: 10_000,
+                    opus_mode: Some(OpusMode::Celt),
+                    target_bitrate_kbps: None,
+                    inband_fec: None,
+                    dtx: Some(true),
+                }),
             },
         );
 
-        assert_eq!(app.audio_stats_line(), None, "audio stats start hidden");
-        assert_eq!(
-            app.remote_track_stats_line(5),
-            None,
-            "per-track jitter stats start hidden"
-        );
+        // Stage grid with HUD hidden and then shown.
+        assert_eq!(app.tile_stats_height(), 0.0);
+        let _ = app.view(app.main_window);
 
         let _ = app.update(Message::ToggleAudioInfo);
-        assert!(
-            app.audio_stats_line()
-                .is_some_and(|s| s.starts_with("TX pkts: 42  •  RX pkts: 17"))
-        );
-        assert!(
-            app.remote_track_stats_line(5)
-                .is_some_and(|s| s.starts_with("Jitter depth: 2/3 frames"))
-        );
+        assert!(app.tile_stats_height() > 0.0);
+        let _ = app.view(app.main_window);
+
+        // Focused stream view renders the two-row HUD with per-track diagnostics.
+        let _ = app.update(watching(11));
+        let _ = app.view(app.main_window);
     }
 
     #[test]

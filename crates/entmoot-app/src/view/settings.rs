@@ -831,8 +831,8 @@ impl EntmootApp {
         }
         body = body.push(divider()).push(switch_setting(
             "Show Audio Information",
-            "Packet counts, xruns, AEC ERLE, RTT, uplink loss, throughput and per-track jitter \
-             in the voice stage.",
+            "Packet counts, xruns, AEC ERLE, RTT, uplink and downlink loss, throughput, and \
+             per-track codec, bitrate and jitter in the voice stage.",
             self.show_audio_info,
             Message::ToggleAudioInfo,
         ));

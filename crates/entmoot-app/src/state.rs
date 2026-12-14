@@ -843,7 +843,8 @@ pub(crate) struct EntmootApp {
     pub(crate) webcam_quality: StreamQuality,
     /// Whether the sharing line, the stream list and video tiles show stream details.
     pub(crate) show_stream_info: bool,
-    /// Whether the voice stage shows audio diagnostics (packet counts, xruns, RTT, jitter).
+    /// Whether the voice stage shows audio diagnostics (packet counts, xruns, RTT,
+    /// uplink/downlink loss, and per-track codec, bitrate and jitter).
     pub(crate) show_audio_info: bool,
     /// What the core knows about app updates.
     pub(crate) update_status: UpdateStatus,
@@ -867,6 +868,9 @@ pub(crate) struct EntmootApp {
     pub(crate) video_telemetry: VideoTelemetrySnapshot,
     /// Per-second rates of the voice and video telemetry counters.
     pub(crate) rates: RateMeter,
+    /// Last `PathTelemetry::downlink_sample_seq` sampled into `rates`, so downlink loss rates
+    /// only advance when fresh server counters arrive.
+    pub(crate) last_downlink_sample_seq: u64,
     pub(crate) error_banner: Option<String>,
     pub(crate) status_toast: Option<StatusToast>,
     /// Multi-tile video stage layout (grid, spotlight, filmstrip).
@@ -949,6 +953,7 @@ impl EntmootApp {
                 telemetry: VoiceTelemetrySnapshot::default(),
                 video_telemetry: VideoTelemetrySnapshot::default(),
                 rates: RateMeter::default(),
+                last_downlink_sample_seq: 0,
                 error_banner: None,
                 status_toast: None,
                 video_stage: VideoStageState::default(),

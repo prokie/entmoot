@@ -161,11 +161,20 @@ pub enum ClientError {
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<ServerEnvelope>>>>;
 
+/// Server-reported primary-connection packet counters updated from `Pong` frames.
+#[derive(Default)]
+struct DownlinkCounters {
+    sent_packets: u64,
+    lost_packets: u64,
+    sample_seq: u64,
+}
+
 /// Live authenticated session with a single self-hosted Entmoot server.
 pub struct ClientSession {
     endpoint: quinn::Endpoint,
     connection: quinn::Connection,
     bulk_connection: Option<quinn::Connection>,
+    downlink: Arc<std::sync::Mutex<DownlinkCounters>>,
     send: quinn::SendStream,
     pending: PendingMap,
     event_rx: mpsc::Receiver<ServerEvent>,
@@ -293,8 +302,10 @@ impl ClientSession {
                 // Spawn background reader task to demux RPC replies (`reply_to > 0`)
                 // from server-pushed events (`reply_to == 0`).
                 let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+                let downlink = Arc::new(std::sync::Mutex::new(DownlinkCounters::default()));
                 let (event_tx, event_rx) = mpsc::channel(256);
                 let reader_pending = Arc::clone(&pending);
+                let reader_downlink = Arc::clone(&downlink);
                 let reader_conn = connection.clone();
                 let reader_bulk = bulk_connection.clone();
                 let reader_task = tokio::spawn(async move {
@@ -317,78 +328,103 @@ impl ClientSession {
                             }
                         };
                         match env_res {
-                            Ok(env) if env.reply_to > 0 => {
-                                let tx = reader_pending.lock().await.remove(&env.reply_to);
-                                if let Some(tx) = tx {
-                                    let _ = tx.send(env);
+                            Ok(env) => {
+                                if let Some(server_envelope::Payload::Pong(ref pong)) = env.payload
+                                    && pong.server_sent_packets > 0
+                                {
+                                    let mut dl =
+                                        reader_downlink.lock().unwrap_or_else(|e| e.into_inner());
+                                    dl.sent_packets = pong.server_sent_packets;
+                                    dl.lost_packets = pong.server_lost_packets;
+                                    dl.sample_seq += 1;
+                                }
+                                if env.reply_to > 0 {
+                                    let tx = reader_pending.lock().await.remove(&env.reply_to);
+                                    if let Some(tx) = tx {
+                                        let _ = tx.send(env);
+                                    }
+                                    continue;
+                                }
+                                match env.payload {
+                                    Some(server_envelope::Payload::VoiceEvent(ev)) => {
+                                        if event_tx.try_send(ServerEvent::VoiceRoom(ev)).is_err() {
+                                            warn!(
+                                                "client event queue full; dropped VoiceRoomEvent"
+                                            );
+                                        }
+                                    }
+                                    Some(server_envelope::Payload::ChatEvent(ev)) => {
+                                        if event_tx.try_send(ServerEvent::Chat(ev)).is_err() {
+                                            warn!("client event queue full; dropped ChatEvent");
+                                        }
+                                    }
+                                    Some(server_envelope::Payload::VoiceChannelParticipants(
+                                        ev,
+                                    )) => {
+                                        if event_tx
+                                            .try_send(ServerEvent::VoiceChannelParticipants(ev))
+                                            .is_err()
+                                        {
+                                            warn!(
+                                                "client event queue full; dropped VoiceChannelParticipants"
+                                            );
+                                        }
+                                    }
+                                    Some(server_envelope::Payload::UserUpdated(user)) => {
+                                        if event_tx
+                                            .try_send(ServerEvent::UserUpdated(user))
+                                            .is_err()
+                                        {
+                                            warn!("client event queue full; dropped UserUpdated");
+                                        }
+                                    }
+                                    Some(server_envelope::Payload::MemberLeft(left)) => {
+                                        if event_tx
+                                            .try_send(ServerEvent::MemberLeft {
+                                                user_id: left.user_id,
+                                                removed_by: left.removed_by_user_id,
+                                                banned: left.banned,
+                                            })
+                                            .is_err()
+                                        {
+                                            warn!("client event queue full; dropped MemberLeft");
+                                        }
+                                    }
+                                    Some(server_envelope::Payload::ChannelsUpdated(list)) => {
+                                        if event_tx
+                                            .try_send(ServerEvent::ChannelsUpdated(list.channels))
+                                            .is_err()
+                                        {
+                                            warn!(
+                                                "client event queue full; dropped ChannelsUpdated"
+                                            );
+                                        }
+                                    }
+                                    Some(server_envelope::Payload::ServerAvatarUpdated(ev)) => {
+                                        if event_tx
+                                            .try_send(ServerEvent::ServerAvatarUpdated(
+                                                ev.avatar_hash,
+                                            ))
+                                            .is_err()
+                                        {
+                                            warn!(
+                                                "client event queue full; dropped ServerAvatarUpdated"
+                                            );
+                                        }
+                                    }
+                                    Some(server_envelope::Payload::SoundboardUpdated(list)) => {
+                                        if event_tx
+                                            .try_send(ServerEvent::SoundboardUpdated(list.sounds))
+                                            .is_err()
+                                        {
+                                            warn!(
+                                                "client event queue full; dropped SoundboardUpdated"
+                                            );
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
-                            Ok(env) => match env.payload {
-                                Some(server_envelope::Payload::VoiceEvent(ev)) => {
-                                    if event_tx.try_send(ServerEvent::VoiceRoom(ev)).is_err() {
-                                        warn!("client event queue full; dropped VoiceRoomEvent");
-                                    }
-                                }
-                                Some(server_envelope::Payload::ChatEvent(ev)) => {
-                                    if event_tx.try_send(ServerEvent::Chat(ev)).is_err() {
-                                        warn!("client event queue full; dropped ChatEvent");
-                                    }
-                                }
-                                Some(server_envelope::Payload::VoiceChannelParticipants(ev)) => {
-                                    if event_tx
-                                        .try_send(ServerEvent::VoiceChannelParticipants(ev))
-                                        .is_err()
-                                    {
-                                        warn!(
-                                            "client event queue full; dropped VoiceChannelParticipants"
-                                        );
-                                    }
-                                }
-                                Some(server_envelope::Payload::UserUpdated(user)) => {
-                                    if event_tx.try_send(ServerEvent::UserUpdated(user)).is_err() {
-                                        warn!("client event queue full; dropped UserUpdated");
-                                    }
-                                }
-                                Some(server_envelope::Payload::MemberLeft(left)) => {
-                                    if event_tx
-                                        .try_send(ServerEvent::MemberLeft {
-                                            user_id: left.user_id,
-                                            removed_by: left.removed_by_user_id,
-                                            banned: left.banned,
-                                        })
-                                        .is_err()
-                                    {
-                                        warn!("client event queue full; dropped MemberLeft");
-                                    }
-                                }
-                                Some(server_envelope::Payload::ChannelsUpdated(list)) => {
-                                    if event_tx
-                                        .try_send(ServerEvent::ChannelsUpdated(list.channels))
-                                        .is_err()
-                                    {
-                                        warn!("client event queue full; dropped ChannelsUpdated");
-                                    }
-                                }
-                                Some(server_envelope::Payload::ServerAvatarUpdated(ev)) => {
-                                    if event_tx
-                                        .try_send(ServerEvent::ServerAvatarUpdated(ev.avatar_hash))
-                                        .is_err()
-                                    {
-                                        warn!(
-                                            "client event queue full; dropped ServerAvatarUpdated"
-                                        );
-                                    }
-                                }
-                                Some(server_envelope::Payload::SoundboardUpdated(list)) => {
-                                    if event_tx
-                                        .try_send(ServerEvent::SoundboardUpdated(list.sounds))
-                                        .is_err()
-                                    {
-                                        warn!("client event queue full; dropped SoundboardUpdated");
-                                    }
-                                }
-                                _ => {}
-                            },
                             Err(e) => {
                                 debug!(error = %e, "client control reader stopped");
                                 break;
@@ -403,6 +439,7 @@ impl ClientSession {
                     endpoint,
                     connection,
                     bulk_connection,
+                    downlink,
                     send,
                     pending,
                     event_rx,
@@ -508,6 +545,26 @@ impl ClientSession {
         }
     }
 
+    /// Sends a fire-and-forget `Ping` (`request_id = 0`) so the server replies with fresh
+    /// downlink packet counters without stalling the caller on a round-trip.
+    pub async fn send_ping(&mut self) -> Result<(), ClientError> {
+        let now_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or(0);
+        write_proto(
+            &mut self.send,
+            &ClientEnvelope {
+                request_id: 0,
+                payload: Some(client_envelope::Payload::Ping(Ping {
+                    client_time_us: now_us,
+                })),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Returns a cloneable [`VoiceDatagramTransport`] sharing this session's QUIC connection.
     pub fn datagram_transport(&self) -> VoiceDatagramTransport {
         VoiceDatagramTransport {
@@ -515,9 +572,17 @@ impl ClientSession {
         }
     }
 
-    /// Returns a snapshot of the primary QUIC path (voice datagrams and control RPCs).
+    /// Returns a snapshot of the primary QUIC path (voice datagrams and control RPCs), including
+    /// the latest server-reported downlink packet counters.
     pub fn path_telemetry(&self) -> PathTelemetry {
-        stats_to_path_telemetry(self.connection.stats())
+        let mut path = stats_to_path_telemetry(self.connection.stats());
+        let dl = self.downlink.lock().unwrap_or_else(|e| e.into_inner());
+        if dl.sample_seq > 0 {
+            path.downlink_sent_packets = dl.sent_packets;
+            path.downlink_lost_packets = dl.lost_packets;
+            path.downlink_sample_seq = dl.sample_seq;
+        }
+        path
     }
 
     /// Returns whether a dedicated secondary QUIC connection is attached for video and blobs.
@@ -639,8 +704,15 @@ pub struct PathTelemetry {
     pub congestion_events: u64,
     /// QUIC packets sent to the server.
     pub sent_packets: u64,
-    /// Sent packets declared lost (uplink loss; downlink loss is only visible to the server).
+    /// Sent packets declared lost (uplink loss).
     pub lost_packets: u64,
+    /// Cumulative QUIC packets the server sent to this client on the primary connection, reported
+    /// via `Pong`. Zero until reported (or on servers that predate these fields).
+    pub downlink_sent_packets: u64,
+    /// Cumulative server-sent QUIC packets declared lost (downlink loss), reported via `Pong`.
+    pub downlink_lost_packets: u64,
+    /// Monotonic counter incremented each time a fresh downlink sample arrives from the server.
+    pub downlink_sample_seq: u64,
     /// UDP bytes sent to the server.
     pub tx_bytes: u64,
     /// UDP bytes received from the server.
@@ -654,6 +726,9 @@ fn stats_to_path_telemetry(stats: quinn::ConnectionStats) -> PathTelemetry {
         congestion_events: stats.path.congestion_events,
         sent_packets: stats.path.sent_packets,
         lost_packets: stats.path.lost_packets,
+        downlink_sent_packets: 0,
+        downlink_lost_packets: 0,
+        downlink_sample_seq: 0,
         tx_bytes: stats.udp_tx.bytes,
         rx_bytes: stats.udp_rx.bytes,
     }

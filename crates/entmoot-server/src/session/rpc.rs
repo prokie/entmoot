@@ -34,6 +34,8 @@ pub(super) enum SessionEnd {
 
 /// One authenticated connection, as the requests on it see it.
 pub(super) struct RpcCtx<'a> {
+    /// Primary QUIC connection for this session (used for server-side path telemetry).
+    pub(super) conn: &'a quinn::Connection,
     /// The control stream writer.
     pub(super) outbound_tx: &'a mpsc::Sender<ServerEnvelope>,
     pub(super) voice_ev_tx: &'a mpsc::Sender<VoiceRoomEvent>,
@@ -90,10 +92,15 @@ impl RpcCtx<'_> {
             return Some(error_payload("INVALID_ARGUMENT", "empty request payload"));
         };
         let reply = match request {
-            Request::Ping(ping) => Reply::Pong(Pong {
-                client_time_us: ping.client_time_us,
-                server_time_us: unix_now_us(),
-            }),
+            Request::Ping(ping) => {
+                let path = self.conn.stats().path;
+                Reply::Pong(Pong {
+                    client_time_us: ping.client_time_us,
+                    server_time_us: unix_now_us(),
+                    server_sent_packets: path.sent_packets,
+                    server_lost_packets: path.lost_packets,
+                })
+            }
 
             Request::ListChannels(_) => self.list_channels().await,
             Request::CreateChannel(req) => self.create_channel(req).await,

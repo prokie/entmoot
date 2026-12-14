@@ -544,3 +544,133 @@ async fn unplugged_microphone_and_speakers_are_reopened_mid_call() {
     bob.close().await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn voice_diagnostics_report_downlink_counters_and_track_codec_bitrate() {
+    use entmoot_audio::OpusBandwidth;
+    use entmoot_proto::media::AudioCodecId;
+
+    let server = TestServer::start("VoiceDiagnostics").await;
+    let mut alice = server.connect_owner("Alice").await;
+    let mut bob = server.connect_member(&mut alice, "Bob").await;
+    let channels = alice.list_channels().await.unwrap();
+    let voice_channel = first_channel(&channels, ChannelKind::ChannelVoice);
+    let alice_join = alice
+        .join_voice(&voice_channel.id, false, false)
+        .await
+        .unwrap();
+    let bob_join = bob
+        .join_voice(&voice_channel.id, false, false)
+        .await
+        .unwrap();
+
+    // 1. Server reports downlink packet counters via both `ping()` and fire-and-forget `send_ping()`.
+    assert_eq!(bob.path_telemetry().downlink_sample_seq, 0);
+    let _ = bob.ping().await.unwrap();
+    let after_ping = bob.path_telemetry();
+    assert_eq!(after_ping.downlink_sample_seq, 1);
+    assert!(
+        after_ping.downlink_sent_packets > 0,
+        "server should report sent downlink packets in Pong"
+    );
+
+    bob.send_ping().await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if bob.path_telemetry().downlink_sample_seq >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for async Pong downlink sample"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 2. Live Opus voice call populates local TX and remote RX byte counts and codec settings.
+    let stereo_frame_len = FrameDurationMode::Ms10.samples_per_channel() * 2;
+    let mut alice_io = MockAudioEndpoints::new(stereo_frame_len * 32);
+    let mut bob_io = MockAudioEndpoints::new(stereo_frame_len * 32);
+    let voice_cfg = VoiceEngineConfig {
+        profile: AudioProfile::VoiceStereo { bitrate_kbps: 192 },
+        frame_mode: FrameDurationMode::Ms10,
+        dsp: VoiceDspConfig::BYPASS,
+        jitter_config: JitterBufferConfig {
+            initial_depth_frames: 2,
+            ..JitterBufferConfig::default()
+        },
+        ..VoiceEngineConfig::default()
+    };
+    let alice_engine = VoiceCallEngine::start(
+        alice_io.backend.clone(),
+        alice.datagram_transport(),
+        alice_join.assigned_voice_track_id,
+        false,
+        false,
+        voice_cfg.clone(),
+    )
+    .unwrap();
+    let bob_engine = VoiceCallEngine::start(
+        bob_io.backend.clone(),
+        bob.datagram_transport(),
+        bob_join.assigned_voice_track_id,
+        false,
+        false,
+        voice_cfg,
+    )
+    .unwrap();
+    let alice_ctl = alice_engine.control();
+    let bob_ctl = bob_engine.control();
+
+    send_tone(&mut alice_io.mic_tx, 0, 12, &bob_ctl).await;
+    // Drain Bob's speaker ring so `run_rx_loop` mixes frames and publishes `remote_tracks`.
+    for _ in 0..8 {
+        let _ = read_stereo_frame(
+            &mut bob_io.speaker_rx,
+            stereo_frame_len,
+            Duration::from_secs(2),
+        )
+        .await;
+    }
+
+    let alice_snap = alice_ctl.telemetry_snapshot();
+    assert!(alice_snap.bytes_sent > 0, "sender should count Opus bytes");
+    let local_codec = alice_snap.local_codec.expect("local codec populated");
+    assert_eq!(local_codec.codec, AudioCodecId::Opus);
+    assert_eq!(local_codec.bandwidth, OpusBandwidth::Fullband);
+    assert_eq!(local_codec.channels, 2);
+    assert_eq!(local_codec.frame_duration_us, 10_000);
+    assert_eq!(local_codec.target_bitrate_kbps, Some(192));
+    assert_eq!(local_codec.inband_fec, Some(true));
+    assert_eq!(local_codec.dtx, Some(true));
+
+    let bob_snap = bob_ctl.telemetry_snapshot();
+    let remote = bob_snap
+        .remote_tracks
+        .get(&alice_join.assigned_voice_track_id)
+        .expect("receiver should track sender's remote voice telemetry");
+    assert!(
+        remote.jitter.bytes_received > 0,
+        "receiver should count per-track Opus bytes"
+    );
+    let remote_codec = remote.codec.expect("receiver should inspect Opus TOC");
+    assert_eq!(remote_codec.codec, AudioCodecId::Opus);
+    assert_eq!(remote_codec.bandwidth, OpusBandwidth::Fullband);
+    assert_eq!(remote_codec.channels, 2);
+    assert_eq!(remote_codec.frame_duration_us, 10_000);
+    assert!(remote_codec.opus_mode.is_some());
+
+    // Downlink packet counter on the server advances after voice datagrams are forwarded to Bob.
+    let _ = bob.ping().await.unwrap();
+    let after_voice = bob.path_telemetry();
+    assert!(
+        after_voice.downlink_sent_packets > after_ping.downlink_sent_packets,
+        "server downlink sent_packets should increase after relaying voice datagrams"
+    );
+
+    alice_engine.stop();
+    bob_engine.stop();
+    alice.close().await;
+    bob.close().await;
+    server.shutdown().await;
+}

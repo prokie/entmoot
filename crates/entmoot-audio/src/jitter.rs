@@ -38,6 +38,8 @@ impl Default for JitterBufferConfig {
 pub struct JitterStats {
     /// Total packets pushed into the buffer.
     pub packets_received: u64,
+    /// Total encoded audio payload bytes pushed into the buffer.
+    pub bytes_received: u64,
     /// Packets dropped because they arrived after their playout sequence had passed.
     pub packets_late: u64,
     /// Missing packets reconstructed via Opus in-band FEC from `seq + 1`.
@@ -118,6 +120,7 @@ impl JitterBuffer {
     /// Inserts an incoming audio packet (handles out-of-order delivery and 32-bit seq wraparound).
     pub fn push(&mut self, header: AudioPacketHeader, payload: Bytes) {
         self.stats.packets_received += 1;
+        self.stats.bytes_received += payload.len() as u64;
 
         let seq = match self.highest_rx_seq.or(self.next_playout_seq) {
             Some(reference) => unwrap_seq32(header.seq, reference),

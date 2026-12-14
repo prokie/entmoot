@@ -13,14 +13,24 @@ pub enum Counter {
     PathSentPackets,
     /// Sent QUIC packets declared lost.
     PathLostPackets,
+    /// Server-reported QUIC packets sent to this client on the primary connection.
+    PathDownlinkSentPackets,
+    /// Server-reported QUIC packets declared lost on the downlink.
+    PathDownlinkLostPackets,
     /// UDP bytes sent to the server.
     PathTxBytes,
     /// UDP bytes received from the server.
     PathRxBytes,
+    /// Encoded Opus payload bytes sent for our local voice track.
+    VoiceTxBytes,
+    /// Encoded Opus payload bytes received for a remote audio track.
+    VoiceTrackBytes(u32),
     /// Video frames of our own share sent.
     PublishFrames,
     /// Video bytes of our own share sent.
     PublishBytes,
+    /// Encoded Opus payload bytes sent for our own screen share's audio track.
+    PublishAudioBytes,
     /// Frames our screen capture delivered.
     PublishCaptured,
     /// Video frames of our own webcam sent.

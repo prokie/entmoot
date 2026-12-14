@@ -575,6 +575,15 @@ impl ActorState {
         }
     }
 
+    /// Polls server-side downlink packet counters via a fire-and-forget `Ping` while in voice.
+    pub(super) async fn handle_downlink_ping_tick(&mut self) {
+        if let Some(conn) = self.servers.voice_server_mut()
+            && let Err(e) = conn.session.send_ping().await
+        {
+            debug!(error = %e, "failed to send downlink stats ping");
+        }
+    }
+
     /// Emits 20 Hz voice, video, and mic-test telemetry snapshots and checks AFK idle timeout.
     pub(super) async fn handle_telemetry_tick(&mut self) {
         self.move_to_afk_if_idle().await;

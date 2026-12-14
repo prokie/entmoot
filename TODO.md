@@ -8,7 +8,6 @@ Open roadmap items from [plan.md](plan.md), grouped by phase. Finished work is i
 
 ## Phase 2 — Studio Audio DSP & Diagnostics
 - [ ] Test audio device hot-plug recovery on Windows: reopening ended streams, falling back to the system default and back, and following default-device changes.
-- [ ] Complete the voice diagnostics overlay: downlink loss % (only the server sees it) and each track's bitrate and codec settings.
 
 ## Phase 3 — Text Chat & File Sharing
 - [ ] Drag-and-drop on Wayland: winit 0.30 has no Wayland file drops, so dropping only works on X11 (and XWayland), Windows and macOS.
@@ -17,7 +16,7 @@ Open roadmap items from [plan.md](plan.md), grouped by phase. Finished work is i
 ## Phase 4 — Screen & Game Streaming + Per-App Audio
 - [ ] Test AV1 NVENC (needs RTX 40 / Ada or newer) and AV1 QuickSync (needs Intel Arc or Meteor Lake and newer) on real hardware. The other hardware encoders and decoders are verified.
 - [ ] Linux "System Audio" without Entmoot's own playback (e.g. a virtual sink linked to every app stream except Entmoot's). It is disabled on Linux until then, because the sink monitor would echo the voice call to viewers.
-- [ ] Stream UI polish: monitor/window picker on Windows (the app always shares the first monitor, without audio), app-audio picker (sources without a window title show as `Process <pid>`), and an include-audio toggle when watching (always on today: muting a stream only silences it locally, so its audio is still downloaded).
+- [ ] muting a stream only silences it locally, so its audio is still downloaded
 - [ ] Sync stream audio to video PTS on the viewer.
 - [ ] Publisher congestion control: notice when the uplink can't keep up and lower the bitrate. The 64-frame publish queue rarely fills, because quinn accepts writes into its 32 MiB send window, so the backlog builds inside quinn until the next GOP replaces it.
 - [ ] Downscale large streams cleanly in small tiles (bilinear sampling without mipmaps aliases text when 4K is shown at a fraction of its size).

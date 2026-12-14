@@ -386,6 +386,7 @@ pub async fn handle_connection(conn: quinn::Connection, state: Arc<ServerState>)
 
     let sink: Arc<dyn DatagramSink> = Arc::new(QuinnDatagramSink { conn: conn.clone() });
     let ctx = RpcCtx {
+        conn: &conn,
         outbound_tx: &outbound_tx,
         voice_ev_tx: &voice_ev_tx,
         video_tx: &video_tx,
