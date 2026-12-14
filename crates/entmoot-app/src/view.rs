@@ -30,8 +30,8 @@ use iced::widget::{Column, Space, button, center, column, container, row, scroll
 use iced::{Alignment, Color, Element, Length, Padding, window};
 
 use self::widgets::{
-    danger_icon_button, divider, dock_button, dropdown, hairline, hangup_button, header_bar,
-    menu_divider, menu_item, modal, modal_close_button, with_tooltip,
+    BOLD, danger_icon_button, divider, dock_button, dropdown, hairline, hangup_button, header_bar,
+    live_pill, menu_divider, menu_item, modal, modal_close_button, with_tooltip,
 };
 use crate::channel_dialog::ChannelDialogMsg;
 use crate::share_dialog::ShareDialogMsg;

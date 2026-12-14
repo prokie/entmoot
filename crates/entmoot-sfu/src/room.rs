@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use entmoot_proto::wire::{
-    ActiveSpeakers, ClientCapabilities, StreamViewers, VideoStreamInfo, VoiceChannelParticipants,
-    VoiceParticipant, VoiceRoomEvent, voice_room_event,
+    ActiveSpeakers, ClientCapabilities, StreamViewers, VideoStreamInfo, VideoStreamKind,
+    VoiceChannelParticipants, VoiceParticipant, VoiceRoomEvent, voice_room_event,
 };
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -44,7 +44,7 @@ pub(crate) struct VoicePeer {
 }
 
 impl VoicePeer {
-    pub(crate) fn to_wire(&self) -> VoiceParticipant {
+    pub(crate) fn to_wire(&self, screen_sharing: bool) -> VoiceParticipant {
         VoiceParticipant {
             user_id: self.user_id.clone(),
             display_name: self.display_name.clone(),
@@ -52,6 +52,7 @@ impl VoicePeer {
             self_muted: self.self_muted,
             self_deafened: self.self_deafened,
             capabilities: self.capabilities.clone(),
+            screen_sharing,
         }
     }
 }
@@ -123,6 +124,16 @@ pub(crate) struct VoiceRoom {
     pub(crate) streams: HashMap<u32, ActiveVideoStream>,
     /// Secondary index mapping paired `audio_track_id` -> `video_track_id` for O(1) datagram routing.
     pub(crate) screen_audio_tracks: HashMap<u32, u32>,
+}
+
+impl VoiceRoom {
+    /// Whether `user_id` is currently publishing a screen-share stream in this room.
+    pub(crate) fn is_screen_sharing(&self, user_id: &str) -> bool {
+        self.streams.values().any(|s| {
+            s.info.owner_user_id == user_id
+                && s.info.kind == VideoStreamKind::VideoStreamScreen as i32
+        })
+    }
 }
 
 pub(crate) struct RegistryInner {
@@ -223,7 +234,12 @@ pub(crate) fn channel_participants(
 ) -> VoiceChannelParticipants {
     let mut participants: Vec<VoiceParticipant> = rooms
         .get(channel_id)
-        .map(|room| room.peers.values().map(VoicePeer::to_wire).collect())
+        .map(|room| {
+            room.peers
+                .values()
+                .map(|peer| peer.to_wire(room.is_screen_sharing(&peer.user_id)))
+                .collect()
+        })
         .unwrap_or_default();
     participants.sort_by(|a, b| a.display_name.cmp(&b.display_name));
     VoiceChannelParticipants {

@@ -30,6 +30,25 @@ const TILE_SPACING: f32 = 16.0;
 const STAGE_PADDING: f32 = 24.0;
 /// Room kept free under the stage's content for the floating call controls.
 const CONTROLS_CLEARANCE: f32 = 88.0;
+/// Vertical space reserved at the bottom of a stage stream tile for its action button row.
+const STREAM_CTA_HEIGHT: f32 = 32.0;
+
+/// What kind of screen share a dedicated voice-stage tile represents, determining its CTA(s).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StageStreamKind {
+    RemoteUnwatched { track_id: u32 },
+    RemotePoppedOut,
+    OwnHidden { track_id: u32 },
+    OwnPoppedOut,
+    OwnFallback,
+}
+
+/// View model for one dedicated screen-share tile rendered on the voice stage grid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StageScreenShare {
+    label: String,
+    kind: StageStreamKind,
+}
 
 impl EntmootApp {
     /// The voice channel we are in: its header bar, then `banners`, then the participants (and
@@ -94,11 +113,11 @@ impl EntmootApp {
         let tiles = self.collect_video_tiles(conn);
         let tile_count = tiles.len();
         let focused = tile_count > 0 && self.popout_window.is_none();
-        let switcher = self.view_stream_switcher(conn, if focused { tile_count } else { 0 });
 
         let body: Element<'a, Message> = if focused {
             // Watching: the video takes the stage, the participants shrink to a strip above the
             // call controls.
+            let switcher = self.view_stream_switcher(conn, tile_count);
             column![]
                 .push(notices)
                 .push(switcher.map(band))
@@ -117,22 +136,24 @@ impl EntmootApp {
                 .height(Length::Fill)
                 .into()
         } else {
-            // Only participants: as large as the stage allows, centered on it when they fit,
-            // else scrolling.
-            let participants = responsive(move |size| {
+            // Stage grid: participants alongside any active screen shares, as large as the stage
+            // allows, centered when they fit, else scrolling.
+            let stage_streams = self.stage_screen_shares(conn);
+            let grid_tiles = in_call + stage_streams.len();
+            let stage_grid = responsive(move |size| {
                 let area = Size::new(
                     size.width - 2.0 * STAGE_PADDING,
                     size.height - 2.0 * STAGE_PADDING - CONTROLS_CLEARANCE,
                 );
-                let tile_width = fit_tile_width(area, in_call, self.tile_stats_height());
+                let tile_width = fit_tile_width(area, grid_tiles, self.tile_stats_height());
                 let per_row = ((area.width + TILE_SPACING) / (tile_width + TILE_SPACING))
                     .floor()
                     .max(1.0) as usize;
-                let rows = in_call.div_ceil(per_row);
+                let rows = grid_tiles.div_ceil(per_row);
                 let grid_height = rows as f32 * self.tile_height(tile_width)
                     + rows.saturating_sub(1) as f32 * TILE_SPACING;
                 if grid_height <= area.height {
-                    container(self.view_participant_tiles(conn, tile_width))
+                    container(self.view_stage_tiles(conn, &stage_streams, tile_width))
                         .center(Length::Fill)
                         .padding(Padding {
                             top: STAGE_PADDING,
@@ -144,7 +165,7 @@ impl EntmootApp {
                 } else {
                     scrollable(
                         column![
-                            container(self.view_participant_tiles(conn, tile_width))
+                            container(self.view_stage_tiles(conn, &stage_streams, tile_width))
                                 .center_x(Length::Fill),
                             Space::new().height(CONTROLS_CLEARANCE),
                         ]
@@ -157,8 +178,7 @@ impl EntmootApp {
             column![]
                 .push(notices)
                 .push((tile_count > 0).then(|| band(self.view_popout_banner(tile_count))))
-                .push(switcher.map(band))
-                .push(participants)
+                .push(stage_grid)
                 .height(Length::Fill)
                 .into()
         };
@@ -197,23 +217,242 @@ impl EntmootApp {
         }
     }
 
-    /// A tile `tile_width` wide per participant of our voice channel, in rows centered on the
-    /// stage.
-    fn view_participant_tiles<'a>(
+    /// Collects the active screen shares to render as dedicated tiles on the voice stage grid
+    /// when not watching in focused view.
+    fn stage_screen_shares(&self, conn: &ConnectedServerState) -> Vec<StageScreenShare> {
+        let is_watched = |track_id: u32| conn.watched_streams.iter().any(|(id, _)| *id == track_id);
+        let mut out = Vec::new();
+        let mut seen_tracks = Vec::new();
+
+        for info in conn
+            .video_streams
+            .iter()
+            .filter(|s| s.kind() == VideoStreamKind::VideoStreamScreen)
+        {
+            seen_tracks.push(info.video_track_id);
+            if info.owner_user_id == conn.self_user.id {
+                let kind = if conn.local_video_hidden(info.video_track_id) == Some(true) {
+                    StageStreamKind::OwnHidden {
+                        track_id: info.video_track_id,
+                    }
+                } else if self.popout_window.is_some() {
+                    StageStreamKind::OwnPoppedOut
+                } else {
+                    StageStreamKind::OwnFallback
+                };
+                out.push(StageScreenShare {
+                    label: "Your Screen".to_string(),
+                    kind,
+                });
+            } else {
+                let kind = if is_watched(info.video_track_id) {
+                    StageStreamKind::RemotePoppedOut
+                } else {
+                    StageStreamKind::RemoteUnwatched {
+                        track_id: info.video_track_id,
+                    }
+                };
+                out.push(StageScreenShare {
+                    label: format!("{} · Screen", info.owner_display_name),
+                    kind,
+                });
+            }
+        }
+
+        // Defensively include a live local screen share even before `VideoStreamsUpdated` echoes it.
+        if let LocalVideoState::Live { info, hidden, .. } = &conn.screen_share
+            && !seen_tracks.contains(&info.video_track_id)
+        {
+            let kind = if *hidden {
+                StageStreamKind::OwnHidden {
+                    track_id: info.video_track_id,
+                }
+            } else if self.popout_window.is_some() {
+                StageStreamKind::OwnPoppedOut
+            } else {
+                StageStreamKind::OwnFallback
+            };
+            out.push(StageScreenShare {
+                label: "Your Screen".to_string(),
+                kind,
+            });
+        }
+
+        out
+    }
+
+    /// A tile `tile_width` wide per participant of our voice channel followed by dedicated tiles
+    /// for active screen shares, in rows centered on the stage.
+    fn view_stage_tiles<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
+        stage_streams: &[StageScreenShare],
         tile_width: f32,
     ) -> Element<'a, Message> {
-        Row::with_children(
-            conn.voice_participants
-                .iter()
-                .map(|p| self.view_participant_tile(conn, p, tile_width)),
+        let participants = conn
+            .voice_participants
+            .iter()
+            .map(|p| self.view_participant_tile(conn, p, tile_width));
+        let streams = stage_streams
+            .iter()
+            .map(|s| self.view_stream_tile(s, tile_width));
+        Row::with_children(participants.chain(streams))
+            .spacing(TILE_SPACING)
+            .wrap()
+            .vertical_spacing(TILE_SPACING)
+            .align_x(Alignment::Center)
+            .into()
+    }
+
+    /// Dedicated stage tile for an active screen share, matching participant tile dimensions with
+    /// a high-contrast `LIVE` pill, dark inner preview area, label, and watch/preview/stop CTA(s).
+    fn view_stream_tile<'a>(
+        &'a self,
+        stream: &StageScreenShare,
+        tile_width: f32,
+    ) -> Element<'a, Message> {
+        let icon_size = (tile_width * 0.14).clamp(32.0, 44.0).round();
+        let preview_well = stack![
+            container(icons::icon(Icon::ScreenShare, icon_size, theme::ICON))
+                .center(Length::Fill)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::stream_preview_well_style),
+            container(super::live_pill(10.0, [3, 8]))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::End)
+                .align_y(Alignment::Start)
+                .padding(8),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let label = container(
+            text(stream.label.clone())
+                .size(15)
+                .color(theme::TEXT_PRIMARY)
+                .wrapping(Wrapping::None),
         )
-        .spacing(TILE_SPACING)
-        .wrap()
-        .vertical_spacing(TILE_SPACING)
-        .align_x(Alignment::Center)
-        .into()
+        .max_width(tile_width - 24.0)
+        .clip(true);
+
+        let primary_cta = |icon: Icon, text_label: &'a str, pad: [u16; 2], msg: Message| {
+            button(
+                row![
+                    icons::icon(icon, 14.0, theme::TEXT_PRIMARY),
+                    text(text_label).size(13).color(theme::TEXT_PRIMARY),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding(pad)
+            .style(theme::primary_button(false))
+            .on_press(msg)
+        };
+
+        let (card_action, cta_row): (Option<Message>, Element<'a, Message>) = match stream.kind {
+            StageStreamKind::RemoteUnwatched { track_id } => (
+                Some(Message::WatchStream(track_id)),
+                primary_cta(
+                    Icon::Eye,
+                    "Watch Stream",
+                    [6, 14],
+                    Message::WatchStream(track_id),
+                )
+                .into(),
+            ),
+            StageStreamKind::RemotePoppedOut => (
+                Some(Message::FocusPopoutWindow),
+                primary_cta(
+                    Icon::PictureInPicture2,
+                    "Focus Popout",
+                    [6, 14],
+                    Message::FocusPopoutWindow,
+                )
+                .into(),
+            ),
+            StageStreamKind::OwnHidden { track_id } => {
+                let show_preview = Message::SetOwnStreamHidden {
+                    track_id,
+                    hidden: false,
+                };
+                let stop_btn = button(text("Stop Sharing").size(13))
+                    .padding([6, 12])
+                    .style(theme::soft_danger_button)
+                    .on_press(Message::StopScreenShare);
+                (
+                    Some(show_preview.clone()),
+                    row![
+                        primary_cta(Icon::Eye, "Preview", [6, 12], show_preview),
+                        stop_btn,
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into(),
+                )
+            }
+            StageStreamKind::OwnPoppedOut => {
+                let stop_btn = button(text("Stop Sharing").size(13))
+                    .padding([6, 12])
+                    .style(theme::soft_danger_button)
+                    .on_press(Message::StopScreenShare);
+                (
+                    Some(Message::FocusPopoutWindow),
+                    row![
+                        primary_cta(
+                            Icon::PictureInPicture2,
+                            "Focus",
+                            [6, 12],
+                            Message::FocusPopoutWindow,
+                        ),
+                        stop_btn,
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into(),
+                )
+            }
+            StageStreamKind::OwnFallback => (
+                Some(Message::StopScreenShare),
+                button(text("Stop Sharing").size(13))
+                    .padding([6, 14])
+                    .style(theme::soft_danger_button)
+                    .on_press(Message::StopScreenShare)
+                    .into(),
+            ),
+        };
+
+        let tile_button = button(
+            column![preview_well, label, Space::new().height(STREAM_CTA_HEIGHT)]
+                .spacing(10)
+                .align_x(Alignment::Center)
+                .padding(12)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .padding(0)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::stream_tile_button)
+        .on_press_maybe(card_action);
+
+        let cta_layer = container(cta_row)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .align_y(Alignment::End)
+            .padding(Padding {
+                top: 0.0,
+                right: 12.0,
+                bottom: 12.0,
+                left: 12.0,
+            });
+
+        stack![tile_button, cta_layer]
+            .width(tile_width)
+            .height(self.tile_height(tile_width))
+            .into()
     }
 
     /// `p`'s tile, `tile_width` wide: their avatar (ringed green while speaking), name and mute
@@ -290,18 +529,10 @@ impl EntmootApp {
 
         if let Some((tip, on_press)) = self.participant_live_action(conn, p, is_self) {
             let live_badge = container(super::with_tooltip(
-                button(
-                    row![
-                        container(Space::new().width(6).height(6))
-                            .style(theme::status_dot_style(theme::DANGER_RED)),
-                        text("LIVE").size(10).color(theme::TEXT_PRIMARY),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .padding([3, 7])
-                .style(theme::live_badge_button)
-                .on_press(on_press),
+                button(text("LIVE").size(10).font(super::BOLD).color(Color::WHITE))
+                    .padding([3, 8])
+                    .style(theme::live_badge_button)
+                    .on_press(on_press),
                 tip,
                 tooltip::Position::Top,
             ))
@@ -402,23 +633,24 @@ impl EntmootApp {
     }
 
     /// Tooltip and click action for a streaming participant's `LIVE` badge, or `None` if `p` is
-    /// not sharing a stream we can open or focus.
+    /// not sharing a non-screen stream (e.g. webcam) we can open or focus. Screen shares render as
+    /// dedicated stage tiles instead of duplicating a `LIVE` badge on the participant's avatar tile.
     fn participant_live_action(
         &self,
         conn: &ConnectedServerState,
         p: &VoiceParticipant,
         is_self: bool,
     ) -> Option<(&'static str, Message)> {
-        let mut owned = conn
+        let owned = conn
             .video_streams
             .iter()
-            .filter(|s| s.owner_user_id == p.user_id)
+            .filter(|s| {
+                s.owner_user_id == p.user_id && s.kind() != VideoStreamKind::VideoStreamScreen
+            })
             .collect::<Vec<_>>();
         if owned.is_empty() {
             return None;
         }
-        // Prefer screen shares over cameras when a participant shares both.
-        owned.sort_by_key(|s| usize::from(s.kind() != VideoStreamKind::VideoStreamScreen));
 
         if is_self {
             if let Some(hidden) = owned
@@ -440,11 +672,10 @@ impl EntmootApp {
 
         let is_watched = |track_id: u32| conn.watched_streams.iter().any(|(id, _)| *id == track_id);
         if let Some(unwatched) = owned.iter().find(|s| !is_watched(s.video_track_id)) {
-            let tip = match unwatched.kind() {
-                VideoStreamKind::VideoStreamScreen => "Watch Screen",
-                VideoStreamKind::VideoStreamWebcam => "Watch Camera",
-            };
-            return Some((tip, Message::WatchStream(unwatched.video_track_id)));
+            return Some((
+                "Watch Camera",
+                Message::WatchStream(unwatched.video_track_id),
+            ));
         }
         self.popout_window
             .map(|_| ("Focus Popout", Message::FocusPopoutWindow))
@@ -929,7 +1160,7 @@ mod tests {
 
     #[test]
     fn participant_live_badge_ties_streams_to_their_owner() {
-        use crate::tests::{connected_app, watching};
+        use crate::tests::connected_app;
         use entmoot_client_core::{ClientUpdate, VideoFrameSlot};
         use entmoot_proto::wire::{VideoStreamInfo, VideoStreamKind, VoiceParticipant};
 
@@ -963,37 +1194,43 @@ mod tests {
         };
         let own_screen = VideoStreamInfo {
             video_track_id: 12,
-            owner_user_id: self_id,
+            owner_user_id: self_id.clone(),
             owner_display_name: "pontus".into(),
             kind: VideoStreamKind::VideoStreamScreen as i32,
+            ..VideoStreamInfo::default()
+        };
+        let own_cam = VideoStreamInfo {
+            video_track_id: 13,
+            owner_user_id: self_id,
+            owner_display_name: "pontus".into(),
+            kind: VideoStreamKind::VideoStreamWebcam as i32,
             ..VideoStreamInfo::default()
         };
         let _ = app.update(Message::CoreUpdate(Box::new(ClientUpdate::VoiceJoined {
             channel_id: "lounge".into(),
             assigned_track_id: 1,
             participants: vec![remote.clone(), me.clone()],
-            active_streams: vec![cam, screen],
+            active_streams: vec![screen.clone()],
             active_speakers: Vec::new(),
             bitrate_kbps: 192,
         })));
 
-        // Remote card prefers screen share over camera when both are unwatched.
+        // Screen shares render as dedicated stage tiles, so the avatar tile shows no duplicate badge.
         let conn = app.connected.as_ref().unwrap();
-        assert!(matches!(
-            app.participant_live_action(conn, &remote, false),
-            Some(("Watch Screen", Message::WatchStream(11)))
-        ));
+        assert!(app.participant_live_action(conn, &remote, false).is_none());
         assert!(app.participant_live_action(conn, &me, true).is_none());
 
-        // Watching the screen falls through to the unwatched camera.
-        let _ = app.update(watching(11));
+        // An unwatched webcam still offers Watch Camera on the participant's avatar tile.
+        let _ = app.update(Message::CoreUpdate(Box::new(
+            ClientUpdate::VideoStreamsUpdated(vec![cam, screen]),
+        )));
         let conn = app.connected.as_ref().unwrap();
         assert!(matches!(
             app.participant_live_action(conn, &remote, false),
             Some(("Watch Camera", Message::WatchStream(10)))
         ));
 
-        // Own hidden stream offers Show Preview on our own card.
+        // Own hidden screen share is handled by its dedicated stage tile, not the avatar tile.
         let _ = app.update(Message::CoreUpdate(Box::new(
             ClientUpdate::ScreenShareStarted {
                 info: own_screen.clone(),
@@ -1009,16 +1246,158 @@ mod tests {
             hidden: true,
         });
         let conn = app.connected.as_ref().unwrap();
+        assert!(app.participant_live_action(conn, &me, true).is_none());
+
+        // Own hidden webcam still offers Show Preview on our own avatar tile.
+        let _ = app.update(Message::CoreUpdate(Box::new(ClientUpdate::WebcamStarted {
+            info: own_cam.clone(),
+            backend_label: "test".into(),
+            preview: VideoFrameSlot::default(),
+        })));
+        let _ = app.update(Message::CoreUpdate(Box::new(
+            ClientUpdate::VideoStreamsUpdated(vec![own_cam]),
+        )));
+        let _ = app.update(Message::SetOwnStreamHidden {
+            track_id: 13,
+            hidden: true,
+        });
+        let conn = app.connected.as_ref().unwrap();
         assert!(matches!(
             app.participant_live_action(conn, &me, true),
             Some((
                 "Show Preview",
                 Message::SetOwnStreamHidden {
-                    track_id: 12,
+                    track_id: 13,
                     hidden: false
                 }
             ))
         ));
+    }
+
+    #[test]
+    fn stage_screen_shares_create_dedicated_tiles_for_remote_and_own_streams() {
+        use super::{StageScreenShare, StageStreamKind};
+        use crate::ActiveStage;
+        use crate::tests::{connected_app, watching};
+        use entmoot_client_core::{ClientUpdate, VideoFrameSlot};
+        use entmoot_proto::wire::{VideoStreamInfo, VideoStreamKind, VoiceParticipant};
+
+        let mut app = connected_app();
+        let self_id = app.connected.as_ref().unwrap().self_user.id.clone();
+        let remote = VoiceParticipant {
+            user_id: "laptop".into(),
+            display_name: "Laptop".into(),
+            voice_track_id: 2,
+            screen_sharing: true,
+            ..VoiceParticipant::default()
+        };
+        let me = VoiceParticipant {
+            user_id: self_id.clone(),
+            display_name: "pontus".into(),
+            voice_track_id: 1,
+            ..VoiceParticipant::default()
+        };
+        let cam = VideoStreamInfo {
+            video_track_id: 10,
+            owner_user_id: "laptop".into(),
+            owner_display_name: "Laptop".into(),
+            kind: VideoStreamKind::VideoStreamWebcam as i32,
+            ..VideoStreamInfo::default()
+        };
+        let remote_screen = VideoStreamInfo {
+            video_track_id: 11,
+            owner_user_id: "laptop".into(),
+            owner_display_name: "Laptop".into(),
+            kind: VideoStreamKind::VideoStreamScreen as i32,
+            ..VideoStreamInfo::default()
+        };
+        let own_screen = VideoStreamInfo {
+            video_track_id: 12,
+            owner_user_id: self_id,
+            owner_display_name: "pontus".into(),
+            kind: VideoStreamKind::VideoStreamScreen as i32,
+            ..VideoStreamInfo::default()
+        };
+
+        let _ = app.update(Message::CoreUpdate(Box::new(ClientUpdate::VoiceJoined {
+            channel_id: "lounge".into(),
+            assigned_track_id: 1,
+            participants: vec![remote, me],
+            active_streams: vec![cam, remote_screen.clone()],
+            active_speakers: Vec::new(),
+            bitrate_kbps: 192,
+        })));
+
+        // Remote unwatched screen share gets its own tile; webcam does not.
+        let conn = app.connected.as_ref().unwrap();
+        assert_eq!(
+            app.stage_screen_shares(conn),
+            vec![StageScreenShare {
+                label: "Laptop · Screen".into(),
+                kind: StageStreamKind::RemoteUnwatched { track_id: 11 },
+            }]
+        );
+        // Render voice stage grid with 2 participants + 1 stream tile.
+        let _ = app.view(app.main_window);
+
+        // Switching to text chat still renders the sidebar with the LIVE badge cleanly.
+        app.connected.as_mut().unwrap().active_stage = ActiveStage::TextChat;
+        let _ = app.view(app.main_window);
+        app.connected.as_mut().unwrap().active_stage = ActiveStage::VoiceStage;
+
+        // Own hidden screen share appears as a "Your Screen" tile alongside the remote one.
+        let _ = app.update(Message::CoreUpdate(Box::new(
+            ClientUpdate::ScreenShareStarted {
+                info: own_screen.clone(),
+                backend_label: "test".into(),
+                preview: VideoFrameSlot::default(),
+            },
+        )));
+        let _ = app.update(Message::CoreUpdate(Box::new(
+            ClientUpdate::VideoStreamsUpdated(vec![remote_screen.clone(), own_screen]),
+        )));
+        let _ = app.update(Message::SetOwnStreamHidden {
+            track_id: 12,
+            hidden: true,
+        });
+        let conn = app.connected.as_ref().unwrap();
+        assert_eq!(
+            app.stage_screen_shares(conn),
+            vec![
+                StageScreenShare {
+                    label: "Laptop · Screen".into(),
+                    kind: StageStreamKind::RemoteUnwatched { track_id: 11 },
+                },
+                StageScreenShare {
+                    label: "Your Screen".into(),
+                    kind: StageStreamKind::OwnHidden { track_id: 12 },
+                },
+            ]
+        );
+        let _ = app.view(app.main_window);
+
+        // Watching the remote screen and popping out transitions both tiles to popout actions.
+        let _ = app.update(watching(11));
+        let _ = app.update(Message::SetOwnStreamHidden {
+            track_id: 12,
+            hidden: false,
+        });
+        let _ = app.update(Message::OpenPopoutWindow);
+        let conn = app.connected.as_ref().unwrap();
+        assert_eq!(
+            app.stage_screen_shares(conn),
+            vec![
+                StageScreenShare {
+                    label: "Laptop · Screen".into(),
+                    kind: StageStreamKind::RemotePoppedOut,
+                },
+                StageScreenShare {
+                    label: "Your Screen".into(),
+                    kind: StageStreamKind::OwnPoppedOut,
+                },
+            ]
+        );
+        let _ = app.view(app.main_window);
     }
 
     #[test]

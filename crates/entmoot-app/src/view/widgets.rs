@@ -4,7 +4,7 @@
 use iced::widget::{
     Space, button, center, column, container, hover, mouse_area, opaque, row, stack, text, tooltip,
 };
-use iced::{Alignment, Element, Length, Padding};
+use iced::{Alignment, Color, Element, Font, Length, Padding, font};
 
 use super::HEADER_BAR_HEIGHT;
 use super::icons::{self, Icon};
@@ -176,6 +176,20 @@ pub(super) fn danger_icon_button<'a>(
     // Drawn over the base's icon while hovered; it takes no input, so clicks reach the button.
     let red = container(icons::icon(icon, 16.0, theme::DANGER_RED)).center(Length::Fill);
     with_tooltip(hover(base, red), tip, position)
+}
+
+/// Bold default font, for high-contrast badges such as `LIVE`.
+pub(super) const BOLD: Font = Font {
+    weight: font::Weight::Bold,
+    ..Font::DEFAULT
+};
+
+/// High-contrast solid crimson `LIVE` pill with crisp white uppercase text.
+pub(super) fn live_pill<'a>(font_size: f32, padding: [u16; 2]) -> Element<'a, Message> {
+    container(text("LIVE").size(font_size).font(BOLD).color(Color::WHITE))
+        .padding(padding)
+        .style(theme::live_badge_style)
+        .into()
 }
 
 /// The voice dock's button leaving the call: a quiet hang-up icon that turns red on hover.

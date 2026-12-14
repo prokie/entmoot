@@ -51,7 +51,11 @@ impl SfuRegistry {
     }
 
     /// Sends `channel_id`'s current participants to [`Self::subscribe_voice_channels`] receivers.
-    fn publish_voice_channel(&self, rooms: &HashMap<String, VoiceRoom>, channel_id: &str) {
+    pub(crate) fn publish_voice_channel(
+        &self,
+        rooms: &HashMap<String, VoiceRoom>,
+        channel_id: &str,
+    ) {
         // Fails only when nobody is subscribed.
         let _ = self
             .voice_channels_tx
@@ -93,7 +97,7 @@ impl SfuRegistry {
             last_speech_ms: AtomicU64::new(0),
             speaking: AtomicBool::new(false),
         };
-        let joined_wire = voice_peer.to_wire();
+        let joined_wire = voice_peer.to_wire(false);
 
         let room = inner.rooms.entry(channel_id.clone()).or_default();
 
@@ -108,8 +112,11 @@ impl SfuRegistry {
 
         room.peers.insert(user_id.clone(), voice_peer);
 
-        let mut participants: Vec<VoiceParticipant> =
-            room.peers.values().map(VoicePeer::to_wire).collect();
+        let mut participants: Vec<VoiceParticipant> = room
+            .peers
+            .values()
+            .map(|p| p.to_wire(room.is_screen_sharing(&p.user_id)))
+            .collect();
         participants.sort_by(|a, b| a.display_name.cmp(&b.display_name));
 
         let mut active_streams: Vec<VideoStreamInfo> =
@@ -300,6 +307,7 @@ impl SfuRegistry {
         let mut inner = self.inner.write().await;
         let channel_id = inner.user_room.get(user_id)?.clone();
         let room = inner.rooms.get_mut(&channel_id)?;
+        let screen_sharing = room.is_screen_sharing(user_id);
         let peer = room.peers.get_mut(user_id)?;
         if peer.connection_id != connection_id {
             debug!(
@@ -313,7 +321,7 @@ impl SfuRegistry {
 
         peer.self_muted = self_muted;
         peer.self_deafened = self_deafened;
-        let updated = peer.to_wire();
+        let updated = peer.to_wire(screen_sharing);
 
         let event = VoiceRoomEvent {
             channel_id: channel_id.clone(),
@@ -341,6 +349,7 @@ impl SfuRegistry {
         let Some(room) = inner.rooms.get_mut(&channel_id) else {
             return;
         };
+        let screen_sharing = room.is_screen_sharing(user_id);
         let Some(peer) = room.peers.get_mut(user_id) else {
             return;
         };
@@ -348,7 +357,7 @@ impl SfuRegistry {
             return;
         }
         peer.display_name = display_name.to_string();
-        let updated = peer.to_wire();
+        let updated = peer.to_wire(screen_sharing);
         for stream in room.streams.values_mut() {
             if stream.info.owner_user_id == user_id {
                 stream.info.owner_display_name = display_name.to_string();

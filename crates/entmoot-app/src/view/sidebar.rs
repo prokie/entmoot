@@ -1,6 +1,6 @@
 //! Server rail, channel sidebar (voice & text lists, drag-and-drop), and bottom voice dock.
 
-use entmoot_proto::wire::{ChannelKind, VoiceParticipant};
+use entmoot_proto::wire::{ChannelKind, VideoStreamKind, VoiceParticipant};
 use iced::widget::button::Button;
 use iced::widget::text::Wrapping;
 use iced::widget::{
@@ -13,12 +13,13 @@ use super::icons::{self, Icon};
 use super::reorder::reorderable;
 use super::{
     CHANNEL_ACTION_SIZE, CHANNEL_LIST_SPACING, HEADER_BAR_HEIGHT, RAIL_WIDTH, SERVER_HEADER_HEIGHT,
-    SIDEBAR_PADDING, SIDEBAR_WIDTH, avatar, divider, dock_button, hangup_button, server_settings,
-    server_status, settings, video, with_tooltip,
+    SIDEBAR_PADDING, SIDEBAR_WIDTH, avatar, divider, dock_button, hangup_button, live_pill,
+    server_settings, server_status, settings, video, with_tooltip,
 };
 use crate::state::ServerStatus;
 use crate::{
-    ActiveStage, ConnectedServerState, EntmootApp, MenuPlace, Message, SettingsPage, theme,
+    ActiveStage, ConnectedServerState, EntmootApp, LocalVideoState, MenuPlace, Message,
+    SettingsPage, theme,
 };
 
 /// Width and height of a server's icon in the rail.
@@ -421,6 +422,16 @@ impl EntmootApp {
                             14.0,
                             theme::DANGER_RED,
                         ));
+                    }
+                    let sharing_screen = p.screen_sharing
+                        || (in_this_voice
+                            && (conn.video_streams.iter().any(|s| {
+                                s.owner_user_id == p.user_id
+                                    && s.kind() == VideoStreamKind::VideoStreamScreen
+                            }) || (is_self
+                                && matches!(conn.screen_share, LocalVideoState::Live { .. }))));
+                    if sharing_screen {
+                        member_row = member_row.push(live_pill(9.0, [2, 6]));
                     }
                     // The right padding centers the icons under a hovered channel's gear.
                     let member_row: Element<'_, Message> = container(member_row)

@@ -378,6 +378,8 @@ message VoiceParticipant {
   bool self_deafened = 5;
   // Media capabilities advertised by this participant's connection in `ClientHello`.
   ClientCapabilities capabilities = 6;
+  // Whether this participant is currently sharing their screen in the voice room.
+  bool screen_sharing = 7;
 }
 
 // Everyone in one voice channel, pushed to every connected client (in voice or not) whenever

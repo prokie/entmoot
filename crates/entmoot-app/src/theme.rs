@@ -16,6 +16,10 @@ pub const DIVIDER: Color = Color::from_rgba(0.24, 0.27, 0.33, 0.4);
 pub const ACCENT: Color = Color::from_rgb(0.35, 0.56, 0.96);
 pub const SPEAKING_GREEN: Color = Color::from_rgb(0.22, 0.84, 0.49);
 pub const DANGER_RED: Color = Color::from_rgb(0.88, 0.30, 0.32);
+/// Solid crimson background for high-contrast `LIVE` badges on stream tiles and the sidebar.
+pub const LIVE_RED: Color = Color::from_rgb(0.84, 0.16, 0.22);
+/// Brightened [`LIVE_RED`] while a clickable `LIVE` badge is hovered or pressed.
+const LIVE_RED_HOVER: Color = Color::from_rgb(0.91, 0.22, 0.28);
 pub const WARN_AMBER: Color = Color::from_rgb(0.95, 0.72, 0.25);
 /// A faded red for a server we could not connect to: a hint, not an alarm.
 pub const MUTED_RED: Color = Color::from_rgb(0.74, 0.38, 0.40);
@@ -804,24 +808,81 @@ pub fn chip_button(active: bool) -> impl Fn(&Theme, button::Status) -> button::S
     }
 }
 
+/// High-contrast solid crimson `LIVE` pill shown on active stream tiles and sidebar rows.
+pub fn live_badge_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(LIVE_RED)),
+        text_color: Some(Color::WHITE),
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
+        },
+        ..container::Style::default()
+    }
+}
+
 /// Interactive `LIVE` badge button shown on a streaming participant's card.
 pub fn live_badge_button(_theme: &Theme, status: button::Status) -> button::Style {
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
     button::Style {
-        background: Some(Background::Color(Color {
-            a: if hovered { 0.34 } else { 0.18 },
-            ..DANGER_RED
+        background: Some(Background::Color(if hovered {
+            LIVE_RED_HOVER
+        } else {
+            LIVE_RED
+        })),
+        text_color: Color::WHITE,
+        border: Border {
+            radius: 999.0.into(),
+            ..Border::default()
+        },
+        ..button::Style::default()
+    }
+}
+
+/// Interactive broadcast tile on the voice stage grid for an active screen share: matches the
+/// participant card's dark slate surface, with a subtle highlight border at rest and a stronger
+/// accent edge plus soft elevation on hover.
+pub fn stream_tile_button(_theme: &Theme, status: button::Status) -> button::Style {
+    let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+    button::Style {
+        background: Some(Background::Color(if hovered {
+            Color::from_rgb(0.20, 0.23, 0.29)
+        } else {
+            BG_CARD
         })),
         text_color: TEXT_PRIMARY,
         border: Border {
-            color: Color {
-                a: if hovered { 0.85 } else { 0.45 },
-                ..DANGER_RED
+            color: if hovered {
+                ACCENT
+            } else {
+                Color { a: 0.45, ..ACCENT }
             },
-            width: 1.0,
-            radius: 999.0.into(),
+            width: if hovered { 2.0 } else { 1.5 },
+            radius: 12.0.into(),
+        },
+        shadow: if hovered {
+            Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+                offset: Vector::new(0.0, 6.0),
+                blur_radius: 16.0,
+            }
+        } else {
+            Shadow::default()
         },
         ..button::Style::default()
+    }
+}
+
+/// Soft dark inner preview area inside a voice-stage screen-share tile.
+pub fn stream_preview_well_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgb(0.11, 0.13, 0.17))),
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.06),
+            width: 1.0,
+            radius: 8.0.into(),
+        },
+        ..container::Style::default()
     }
 }
 

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use entmoot_proto::media::VideoGopHeader;
-use entmoot_proto::wire::{VideoStreamInfo, VoiceRoomEvent, voice_room_event};
+use entmoot_proto::wire::{VideoStreamInfo, VideoStreamKind, VoiceRoomEvent, voice_room_event};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -116,6 +116,9 @@ impl SfuRegistry {
                 send_room_event(&other.events_tx, &other.user_id, started_event.clone());
             }
         }
+        if params.kind == VideoStreamKind::VideoStreamScreen {
+            self.publish_voice_channel(&inner.rooms, &channel_id);
+        }
 
         info!(
             %user_id,
@@ -158,15 +161,21 @@ impl SfuRegistry {
             return Err(SfuError::NotInVoice);
         }
 
-        match room.streams.get(&video_track_id) {
+        let was_screen = match room.streams.get(&video_track_id) {
             Some(stream)
                 if stream.info.owner_user_id == user_id
-                    && stream.owner_connection_id == connection_id => {}
+                    && stream.owner_connection_id == connection_id =>
+            {
+                stream.info.kind == VideoStreamKind::VideoStreamScreen as i32
+            }
             Some(_) => return Err(SfuError::NotStreamOwner),
             None => return Err(SfuError::StreamNotFound),
-        }
+        };
 
         teardown_video_stream(room, &channel_id, video_track_id);
+        if was_screen {
+            self.publish_voice_channel(&inner.rooms, &channel_id);
+        }
         info!(%user_id, %channel_id, video_track_id, "stopped published video stream");
         Ok(())
     }

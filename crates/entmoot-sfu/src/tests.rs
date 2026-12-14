@@ -391,6 +391,51 @@ async fn voice_channel_participants_are_published_to_subscribers() {
 }
 
 #[tokio::test]
+async fn voice_channel_participants_track_screen_sharing() {
+    let sfu = SfuRegistry::new();
+    let (mut rx, _) = sfu.subscribe_voice_channels().await;
+
+    let (alice_peer, _alice_ev, _alice_vrx) = join_peer("alice", 1);
+    sfu.join_voice("lounge", alice_peer).await;
+    let initial = rx.try_recv().unwrap();
+    assert!(!initial.participants[0].screen_sharing);
+
+    // Starting a webcam does not set `screen_sharing` or emit a participant broadcast.
+    let cam = StartVideoStreamParams {
+        kind: VideoStreamKind::VideoStreamWebcam,
+        ..screen_params()
+    };
+    sfu.start_video_stream("alice", 1, cam).await.unwrap();
+    assert!(rx.try_recv().is_err());
+
+    // Starting a screen share flips `screen_sharing` to true in broadcasts and snapshots.
+    let screen = sfu
+        .start_video_stream("alice", 1, screen_params())
+        .await
+        .unwrap();
+    let started = rx.try_recv().unwrap();
+    assert!(started.participants[0].screen_sharing);
+
+    let (_late_rx, snapshot) = sfu.subscribe_voice_channels().await;
+    assert!(snapshot[0].participants[0].screen_sharing);
+
+    // Stopping the screen share flips `screen_sharing` back to false.
+    sfu.stop_video_stream("alice", 1, screen.video_track_id)
+        .await
+        .unwrap();
+    let stopped = rx.try_recv().unwrap();
+    assert!(!stopped.participants[0].screen_sharing);
+
+    // Leaving voice while sharing clears the channel cleanly.
+    sfu.start_video_stream("alice", 1, screen_params())
+        .await
+        .unwrap();
+    assert!(rx.try_recv().unwrap().participants[0].screen_sharing);
+    sfu.leave_voice("alice", 1).await;
+    assert!(rx.try_recv().unwrap().participants.is_empty());
+}
+
+#[tokio::test]
 async fn renames_reach_the_room_and_later_joiners() {
     let sfu = SfuRegistry::new();
     let (alice, mut alice_ev, _alice_vrx) = join_peer("alice", 1);
