@@ -85,13 +85,13 @@ pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStr
         .map_err(|e| CaptureError::Portal(format!("CreateSession failed: {e}")))?;
 
     let cursor_mode = if cfg.include_cursor {
-        CursorMode::EMBEDDED
+        CursorMode::Embedded
     } else {
-        CursorMode::HIDDEN
+        CursorMode::Hidden
     };
 
     let mut select_opts = SelectSourcesOptions::default()
-        .set_sources(SourceType::MONITOR | SourceType::WINDOW)
+        .set_sources(SourceType::Monitor | SourceType::Window)
         .set_cursor_mode(cursor_mode)
         .set_multiple(false)
         .set_persist_mode(PersistMode::ExplicitlyRevoked);

@@ -33,7 +33,8 @@ arboard = { version = "3.7.0", default-features = false, features = [
     "image-data",
     "wayland-data-control",
 ] }
-ashpd = { version = "0.14", default-features = false, features = [
+# Held at 0.13 (zbus 5) to share zbus with `iced` (via `mundy`); 0.14 would also build zbus 6.
+ashpd = { version = "0.13", default-features = false, features = [
     "tokio",
     "camera",
     "global_shortcuts",
@@ -42,7 +43,8 @@ ashpd = { version = "0.14", default-features = false, features = [
 base64 = "0.23.1"
 # BLAKE3 content hashes of uploaded blobs.
 blake3 = "1.8.9"
-bindgen = { version = "0.73.2", default-features = false, features = [
+# Held at 0.72, the version `pipewire`'s sys crates use, so only one is built.
+bindgen = { version = "0.72", default-features = false, features = [
     "runtime",
 ] }
 bytes = "1.12.2"
@@ -153,9 +155,9 @@ wasapi = "0.28.0"
 windows-sys = { version = "0.101.0", features = [
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
-# Pure-Rust X11 client for Push-to-Talk on X11 sessions. `iced` (winit, softbuffer, clipboard)
-# still uses 0.13, so both versions are built until it moves to 0.14.
-x11rb = { version = "0.14.0", features = ["xinput"] }
+# Pure-Rust X11 client for Push-to-Talk on X11 sessions. Held at 0.13, the version `iced`
+# (winit, softbuffer) and `arboard` use, so only one is built.
+x11rb = { version = "0.13.0", features = ["xinput"] }
 # Unpacks self-update packages (deflate only, as written by `Compress-Archive`).
 zip = { version = "9.9.0", default-features = false, features = [
     "deflate-flate2-zlib-rs",
