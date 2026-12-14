@@ -4,7 +4,8 @@
 //!
 //! Each tile keeps its chrome on the video: a format badge (hover it for the stream's stats), on
 //! our own streams a viewer count (hover it for who watches), on watched streams we muted a
-//! muted icon, and controls that show while the tile is hovered.
+//! muted icon, and controls that show while the tile is hovered (on watched streams with sound,
+//! a mute button and volume slider).
 
 use super::audio_hud::format_audio_codec;
 use super::icons::{self, Icon};
@@ -21,7 +22,7 @@ use entmoot_client_core::{VideoFrameSlot, VideoViewerTelemetry};
 use entmoot_proto::wire::{VideoStreamInfo, VideoStreamKind};
 use iced::widget::{
     Column, Row, Space, button, column, container, hover, mouse_area, responsive, row, scrollable,
-    shader, stack, text, tooltip,
+    shader, slider, stack, text, tooltip,
 };
 use iced::{Alignment, Element, Length, Size, mouse, window};
 
@@ -56,12 +57,16 @@ pub(super) struct ActiveVideoTile {
     speaking: bool,
 }
 
-/// A watched stream's sound, which we can mute for ourselves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A watched stream's sound, which we can mute or make louder or quieter for ourselves.
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct StreamAudio {
     /// The audio track paired with the stream's video.
     track_id: u32,
     muted: bool,
+    /// Linear playback gain (`0.0..=2.0`).
+    volume: f32,
+    /// Whether its volume slider is being dragged, so the tile's controls stay shown.
+    adjusting: bool,
 }
 
 impl ActiveVideoTile {
@@ -195,19 +200,26 @@ impl EntmootApp {
         tiles
     }
 
-    /// The sound of someone else's stream `track_id`, if it has any, and whether we muted it.
+    /// The sound of someone else's stream `track_id`, if it has any, and how loud we hear it.
     fn stream_audio(&self, conn: &ConnectedServerState, track_id: u32) -> Option<StreamAudio> {
         let info = conn
             .video_streams
             .iter()
             .find(|s| s.video_track_id == track_id)?;
-        (info.audio_track_id != 0 && info.owner_user_id != conn.self_user.id).then(|| StreamAudio {
-            track_id: info.audio_track_id,
+        let audio_track_id = info.audio_track_id;
+        (audio_track_id != 0 && info.owner_user_id != conn.self_user.id).then(|| StreamAudio {
+            track_id: audio_track_id,
             muted: self
                 .track_mutes
-                .get(&info.audio_track_id)
+                .get(&audio_track_id)
                 .copied()
                 .unwrap_or(false),
+            volume: self
+                .track_volumes
+                .get(&audio_track_id)
+                .copied()
+                .unwrap_or(1.0),
+            adjusting: self.dragging_volume_track == Some(audio_track_id),
         })
     }
 
@@ -821,7 +833,7 @@ impl EntmootApp {
         .spacing(10)
         .align_y(Alignment::Center);
         if let Some(audio) = self.stream_audio(conn, fs.track_id) {
-            controls = controls.push(stream_mute_button(audio));
+            controls = controls.push(stream_audio_controls(audio));
         }
         controls = controls.push(
             button(text("Exit Fullscreen").size(12))
@@ -844,7 +856,7 @@ impl EntmootApp {
 /// `tile`'s video in a rounded `width` × `height` frame (outlined green while its owner
 /// speaks), with its badge in the top left corner, who watches it (our own streams) or that we
 /// muted it in the top right, its owner's name in the bottom left, and its controls in the
-/// bottom right while hovered.
+/// bottom right while hovered (or while its volume slider is dragged).
 fn view_tile_frame<'a>(
     tile: &ActiveVideoTile,
     width: f32,
@@ -909,11 +921,18 @@ fn view_tile_frame<'a>(
             Alignment::Start,
         ));
     }
-    let mut hovered = stack![corner(
+    let controls = corner(
         view_tile_controls(tile, chrome),
         Alignment::End,
-        Alignment::End
-    )];
+        Alignment::End,
+    );
+    let mut hovered = stack![];
+    // A drag that strays off the tile keeps its slider in view until released.
+    if tile.audio.is_some_and(|audio| audio.adjusting) {
+        base = base.push(controls);
+    } else {
+        hovered = hovered.push(controls);
+    }
     if name_always {
         base = base.push(corner(name(), Alignment::Start, Alignment::End));
     } else {
@@ -979,25 +998,45 @@ pub(super) fn view_viewer_count<'a>(names: &[String], on_video: bool) -> Element
     .into()
 }
 
-/// The button muting or unmuting a watched stream's sound for us, red while muted.
-fn stream_mute_button<'a>(audio: StreamAudio) -> Element<'a, Message> {
+/// Width of a watched stream's volume slider in its controls.
+const STREAM_VOLUME_SLIDER_WIDTH: f32 = 84.0;
+
+/// A watched stream's sound controls: a button muting or unmuting it for us (red while muted),
+/// then a slider setting how loud we hear it and the level it is at.
+fn stream_audio_controls<'a>(audio: StreamAudio) -> Element<'a, Message> {
+    let track_id = audio.track_id;
     let (icon, color, tip) = if audio.muted {
         (Icon::VolumeX, theme::DANGER_RED, "Unmute Stream")
     } else {
         (Icon::Volume2, theme::TEXT_PRIMARY, "Mute Stream")
     };
-    super::with_tooltip(
+    let mute = super::with_tooltip(
         button(icons::icon(icon, 16.0, color))
             .padding(6)
             .style(theme::icon_button(audio.muted))
-            .on_press(Message::ToggleTrackMute(audio.track_id)),
+            .on_press(Message::ToggleTrackMute(track_id)),
         tip,
         tooltip::Position::Bottom,
-    )
+    );
+    let volume = slider(0.0..=2.0, audio.volume, move |volume| {
+        Message::TrackVolumeChanged { track_id, volume }
+    })
+    .step(0.05_f32)
+    .width(STREAM_VOLUME_SLIDER_WIDTH)
+    .style(theme::slider_style)
+    .on_release(Message::TrackVolumeReleased(track_id));
+    let level = text(format!("{}%", (audio.volume * 100.0).round() as u32))
+        .size(11)
+        .color(theme::TEXT_PRIMARY)
+        .width(34);
+    row![mute, volume, level]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
 }
 
-/// The controls shown over a hovered tile: mute (watched streams with sound), spotlight, pop
-/// out, fullscreen, hide preview (on our own streams), and stop.
+/// The controls shown over a hovered tile: mute and volume (watched streams with sound),
+/// spotlight, pop out, fullscreen, hide preview (on our own streams), and stop.
 fn view_tile_controls<'a>(tile: &ActiveVideoTile, chrome: TileChrome) -> Element<'a, Message> {
     let track_id = tile.track_id;
     let control = |icon: Icon, tip: &'a str, on_press: Message| {
@@ -1013,7 +1052,7 @@ fn view_tile_controls<'a>(tile: &ActiveVideoTile, chrome: TileChrome) -> Element
 
     let mut bar = Row::new().spacing(2).align_y(Alignment::Center);
     if let Some(audio) = tile.audio {
-        bar = bar.push(stream_mute_button(audio));
+        bar = bar.push(stream_audio_controls(audio));
     }
     if chrome.spotlight {
         bar = bar.push(control(
@@ -1285,7 +1324,7 @@ mod tests {
     }
 
     #[test]
-    fn watched_streams_with_sound_can_be_muted_for_us() {
+    fn watched_streams_with_sound_can_be_muted_or_turned_down_for_us() {
         use entmoot_client_core::{ClientCommand, ClientUpdate};
 
         let mut app = connected_app();
@@ -1317,6 +1356,8 @@ mod tests {
         let unmuted = StreamAudio {
             track_id: 8,
             muted: false,
+            volume: 1.0,
+            adjusting: false,
         };
         assert_eq!(audio(&app), [Some(unmuted), None]);
 
@@ -1336,6 +1377,30 @@ mod tests {
             }]
         ));
         let _ = app.view(app.main_window);
+
+        // Dragging the volume slider sets the stream's level and keeps its controls shown.
+        let _ = app.update(Message::TrackVolumeChanged {
+            track_id: 8,
+            volume: 0.4,
+        });
+        let dragging = StreamAudio {
+            volume: 0.4,
+            adjusting: true,
+            ..muted
+        };
+        assert_eq!(audio(&app), [Some(dragging), None]);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ClientCommand::SetTrackVolume { track_id: 8, volume }) if volume == 0.4
+        ));
+        let _ = app.view(app.main_window);
+
+        let _ = app.update(Message::TrackVolumeReleased(8));
+        let released = StreamAudio {
+            adjusting: false,
+            ..dragging
+        };
+        assert_eq!(audio(&app), [Some(released), None]);
     }
 
     #[test]
