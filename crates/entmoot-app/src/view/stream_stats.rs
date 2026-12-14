@@ -57,15 +57,36 @@ pub(super) fn jitter_severity(jitter_ms: f32) -> MetricSeverity {
 
 /// Worst displayed frame gap severity: amber when exceeding `2×` the target frame interval or
 /// `>= 50 ms`, red on severe stalls (`>= 100 ms`).
-pub(super) fn frame_gap_severity(gap_ms: Option<f32>, target_fps: Option<u32>) -> MetricSeverity {
-    let Some(gap_ms) = gap_ms else {
+///
+/// When the sender itself paused (static/VFR screen capture where `sender_ms` already exceeds the
+/// steady cadence), only the extra stall added by the network or viewer (`shown - sender`) is
+/// flagged, so a static image does not trigger false warnings.
+pub(super) fn frame_gap_severity(
+    shown_ms: Option<f32>,
+    sender_ms: Option<f32>,
+    target_fps: Option<u32>,
+) -> MetricSeverity {
+    let Some(shown_ms) = shown_ms else {
         return MetricSeverity::Normal;
     };
-    if gap_ms >= 100.0 {
-        MetricSeverity::Danger
-    } else if gap_ms >= 50.0
-        || target_fps.is_some_and(|fps| fps > 0 && gap_ms > 2_000.0 / fps as f32)
+    let steady_warn_ms = target_fps
+        .filter(|&fps| fps > 0)
+        .map_or(50.0, |fps| (2_000.0 / fps as f32).min(50.0));
+    if let Some(sender_ms) = sender_ms
+        && sender_ms > steady_warn_ms
     {
+        let added_ms = (shown_ms - sender_ms).max(0.0);
+        return if added_ms >= 100.0 {
+            MetricSeverity::Danger
+        } else if added_ms >= 50.0 {
+            MetricSeverity::Warn
+        } else {
+            MetricSeverity::Normal
+        };
+    }
+    if shown_ms >= 100.0 {
+        MetricSeverity::Danger
+    } else if shown_ms >= 50.0 || shown_ms > steady_warn_ms {
         MetricSeverity::Warn
     } else {
         MetricSeverity::Normal
@@ -666,30 +687,49 @@ mod tests {
         assert_eq!(jitter_severity(29.9), MetricSeverity::Warn);
         assert_eq!(jitter_severity(30.0), MetricSeverity::Danger);
 
-        // 60 fps: frame interval = 16.67 ms, 2x = 33.33 ms
-        assert_eq!(frame_gap_severity(None, Some(60)), MetricSeverity::Normal);
+        // 60 fps steady sender (17 ms): frame interval = 16.67 ms, 2x = 33.33 ms
         assert_eq!(
-            frame_gap_severity(Some(33.0), Some(60)),
+            frame_gap_severity(None, Some(17.0), Some(60)),
             MetricSeverity::Normal
         );
         assert_eq!(
-            frame_gap_severity(Some(34.0), Some(60)),
+            frame_gap_severity(Some(33.0), Some(17.0), Some(60)),
+            MetricSeverity::Normal
+        );
+        assert_eq!(
+            frame_gap_severity(Some(34.0), Some(17.0), Some(60)),
             MetricSeverity::Warn
         );
         assert_eq!(
-            frame_gap_severity(Some(100.0), Some(60)),
+            frame_gap_severity(Some(100.0), Some(17.0), Some(60)),
             MetricSeverity::Danger
         );
-        // 30 fps / unknown fps: >= 50 ms warns, >= 100 ms danger
+        // 30 fps / unknown fps steady sender: >= 50 ms warns, >= 100 ms danger
         assert_eq!(
-            frame_gap_severity(Some(49.0), Some(30)),
+            frame_gap_severity(Some(49.0), Some(33.0), Some(30)),
             MetricSeverity::Normal
         );
         assert_eq!(
-            frame_gap_severity(Some(50.0), Some(30)),
+            frame_gap_severity(Some(50.0), Some(33.0), Some(30)),
             MetricSeverity::Warn
         );
-        assert_eq!(frame_gap_severity(Some(50.0), None), MetricSeverity::Warn);
+        assert_eq!(
+            frame_gap_severity(Some(50.0), None, None),
+            MetricSeverity::Warn
+        );
+        // Static / VFR sender pause: only viewer/network-added delay warns
+        assert_eq!(
+            frame_gap_severity(Some(2005.0), Some(2000.0), Some(60)),
+            MetricSeverity::Normal
+        );
+        assert_eq!(
+            frame_gap_severity(Some(2060.0), Some(2000.0), Some(60)),
+            MetricSeverity::Warn
+        );
+        assert_eq!(
+            frame_gap_severity(Some(2120.0), Some(2000.0), Some(60)),
+            MetricSeverity::Danger
+        );
 
         assert_eq!(dropped_severity(0, None), MetricSeverity::Normal);
         assert_eq!(dropped_severity(0, Some(0.0)), MetricSeverity::Normal);
@@ -760,24 +800,6 @@ mod tests {
             narrow,
             Point::new(740.0 - EDGE_MARGIN - POPOVER_WIDTH, 148.0)
         );
-        assert!(narrow.x >= stage_left);
-    }
-
-    #[test]
-    fn popover_width_is_compact_and_stays_inside_video_stage() {
-        assert!((380.0..=420.0).contains(&POPOVER_WIDTH));
-        let stage_left = 324.0;
-        let popup = Size::new(POPOVER_WIDTH, 280.0);
-        let pill = Rectangle::new(Point::new(358.0, 120.0), Size::new(112.0, 22.0));
-
-        // Standard window: left-aligned directly beneath pill inside the video frame.
-        let standard = stats_popover_origin(pill, popup, Size::new(1280.0, 800.0), stage_left);
-        assert_eq!(standard, Point::new(358.0, 148.0));
-        assert!(standard.x >= stage_left);
-
-        // Narrower window (740px wide, 416px stage): clamps right edge while staying >= stage_left.
-        let narrow = stats_popover_origin(pill, popup, Size::new(740.0, 600.0), stage_left);
-        assert_eq!(narrow, Point::new(740.0 - EDGE_MARGIN - POPOVER_WIDTH, 148.0));
         assert!(narrow.x >= stage_left);
     }
 }

@@ -37,6 +37,8 @@ impl EntmootApp {
                 conn.chat.replying_to = None;
             }
             conn.chat.reaction_picker_for = None;
+            conn.chat.message_menu = None;
+            conn.chat.selection = None;
             if conn.chat.begin_initial_load(&id) {
                 should_load = true;
             } else {
@@ -69,6 +71,7 @@ impl EntmootApp {
             && let Some(ch_id) = conn.selected_text_channel.clone()
         {
             conn.chat.set_draft(&ch_id, value);
+            conn.chat.selection = None;
             conn.mention_picker = MentionPicker::default();
         }
     }
@@ -220,6 +223,7 @@ impl EntmootApp {
         snippet: String,
     ) {
         if let Some(conn) = self.connected.as_mut() {
+            conn.chat.message_menu = None;
             conn.chat.replying_to = Some(ReplyTarget {
                 channel_id,
                 message_id,
@@ -231,6 +235,8 @@ impl EntmootApp {
 
     pub(super) fn handle_start_edit(&mut self, message_id: String, content: String) {
         if let Some(conn) = self.connected.as_mut() {
+            conn.chat.message_menu = None;
+            conn.chat.selection = None;
             let (draft, mention_picks) = mentions::to_editable(&content, &conn.users);
             conn.chat.editing = Some(EditTarget {
                 message_id,

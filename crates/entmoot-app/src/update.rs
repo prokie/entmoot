@@ -27,6 +27,7 @@ use iced::{Task, clipboard, window};
 
 use crate::channel_dialog::{ChannelDialog, ChannelDialogMsg, DialogOutcome};
 use crate::channel_drag::ChannelDrag;
+use crate::chat::ChatSelection;
 use crate::mentions;
 use crate::message::{ActiveStage, Message, ServerSettingsPage};
 use crate::state::{ConfirmRemoval, DEFAULT_INVITE_EXPIRY_SECS, EntmootApp, VoiceUserDrag};
@@ -583,10 +584,57 @@ impl EntmootApp {
                 }
             }
             Message::DeleteChat(message_id) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.chat.message_menu = None;
+                }
                 self.send_cmd(ClientCommand::DeleteMessage { message_id });
+            }
+            Message::CopyMessageText(text) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.chat.message_menu = None;
+                }
+                self.show_toast("Message copied to clipboard");
+                return clipboard::write(text);
+            }
+            Message::CopySelection(text) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.chat.message_menu = None;
+                }
+                self.show_toast("Selection copied to clipboard");
+                return clipboard::write(text);
+            }
+            Message::ChatSelectionChanged { block, text } => {
+                if let Some(conn) = self.connected.as_mut() {
+                    match text.filter(|t| !t.is_empty()) {
+                        Some(text) => {
+                            conn.chat.selection = Some(ChatSelection { block, text });
+                        }
+                        None => {
+                            if conn
+                                .chat
+                                .selection
+                                .as_ref()
+                                .is_some_and(|s| s.block == block)
+                            {
+                                conn.chat.selection = None;
+                            }
+                        }
+                    }
+                }
+            }
+            Message::OpenMessageMenu(message_id) => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.chat.message_menu = Some(message_id);
+                }
+            }
+            Message::CloseMessageMenu => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.chat.message_menu = None;
+                }
             }
             Message::ToggleReactionPicker(message_id) => {
                 if let Some(conn) = self.connected.as_mut() {
+                    conn.chat.message_menu = None;
                     if conn.chat.reaction_picker_for.as_deref() == Some(message_id.as_str()) {
                         conn.chat.reaction_picker_for = None;
                     } else {
@@ -603,11 +651,34 @@ impl EntmootApp {
                 self.send_cmd(ClientCommand::ToggleReaction { message_id, emoji });
             }
             Message::MarkdownParsed(parsed) => return self.handle_markdown_parsed(*parsed),
-            // Mentions are drawn as pills, not links, except in headings.
+            // Mentions are drawn as pills, not links.
             Message::MarkdownLinkClicked(uri) if uri.starts_with(mentions::LINK_SCHEME) => {}
             Message::MarkdownLinkClicked(uri) => {
+                if let Some(url) = crate::links::parse_browser_url(&uri) {
+                    tracing::debug!(%url, "opening chat link in browser");
+                    let target = url.clone();
+                    return Task::perform(
+                        tokio::task::spawn_blocking(move || crate::links::open_url(&target)),
+                        move |res| {
+                            let error = match res {
+                                Ok(Ok(())) => None,
+                                Ok(Err(err)) => Some(err),
+                                Err(err) => Some(err.to_string()),
+                            };
+                            Message::LinkOpenResult { url, error }
+                        },
+                    );
+                }
+                tracing::debug!(%uri, "copying non-http chat link instead of opening");
                 self.show_toast(format!("Copied link: {uri}"));
                 return clipboard::write(uri);
+            }
+            Message::LinkOpenResult { url, error } => {
+                if let Some(err) = error {
+                    tracing::warn!(%url, error = %err, "failed to open chat link in browser");
+                    self.show_toast("Could not open link; copied to clipboard");
+                    return clipboard::write(url);
+                }
             }
             Message::JoinVoiceChannel(channel_id) => self.handle_join_voice_channel(channel_id),
             Message::LeaveVoicePressed => self.send_cmd(ClientCommand::LeaveVoice),
@@ -1078,7 +1149,8 @@ impl EntmootApp {
                     if closed_share {
                         self.capture_thumbnails.clear();
                     }
-                    conn.participant_menu.take().is_some()
+                    conn.chat.message_menu.take().is_some()
+                        || conn.participant_menu.take().is_some()
                         || conn.confirm_removal.take().is_some()
                         || conn.confirm_owner.take().is_some()
                         || conn.profile.take().is_some()
@@ -1094,6 +1166,7 @@ impl EntmootApp {
                             .server_settings
                             .as_mut()
                             .is_some_and(|settings| settings.clip_rename.take().is_some())
+                        || conn.chat.selection.take().is_some()
                 }))
         {
             return Task::none();

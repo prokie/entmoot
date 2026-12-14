@@ -81,9 +81,15 @@ impl RenderedMessage {
     }
 }
 
-/// The Markdown shown for `content`: mentions become links reading `@Name`.
+/// The Markdown shown for `content`: bare URLs become links and mentions become links reading
+/// `@Name`.
 fn markdown_source<'a>(content: &'a str, names: &Names) -> Cow<'a, str> {
-    mentions::to_markdown(content, |id| names.get(id).map(String::as_str))
+    match crate::links::autolink_markdown(content) {
+        Cow::Borrowed(s) => mentions::to_markdown(s, |id| names.get(id).map(String::as_str)),
+        Cow::Owned(s) => Cow::Owned(
+            mentions::to_markdown(&s, |id| names.get(id).map(String::as_str)).into_owned(),
+        ),
+    }
 }
 
 /// A message's Markdown to parse off the UI thread, with syntax highlighting of its code blocks.
@@ -163,6 +169,25 @@ pub struct EditTarget {
     pub mention_picks: Vec<MentionPick>,
 }
 
+/// Identifies a single selectable text block inside a chat message (paragraph, heading, or code
+/// block) so only one block holds an active selection at a time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionBlock {
+    /// ID of the chat message containing this block.
+    pub message_id: String,
+    /// Zero-based index of this selectable block within the message.
+    pub block_index: usize,
+}
+
+/// Text currently selected by the user in chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatSelection {
+    /// Which block holds the selection.
+    pub block: SelectionBlock,
+    /// Selected plain text ready to copy.
+    pub text: String,
+}
+
 /// Side effects requested by [`ChatStore`] mutations (such as persisting `MarkRead` or snapping
 /// the chat timeline to the bottom).
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -198,6 +223,10 @@ pub struct ChatStore {
     pub editing: Option<EditTarget>,
     /// Message ID whose quick-reaction picker strip is currently expanded.
     pub reaction_picker_for: Option<String>,
+    /// Message ID whose right-click context menu is currently open.
+    pub message_menu: Option<String>,
+    /// Text currently highlighted inside a chat message.
+    pub selection: Option<ChatSelection>,
 }
 
 impl ChatStore {
@@ -416,6 +445,13 @@ impl ChatStore {
                 }
             }
             Some(chat_event::Event::MessageEdited(msg)) => {
+                if self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|s| s.block.message_id == msg.id)
+                {
+                    self.selection = None;
+                }
                 if let Some(state) = self.channels.get_mut(&msg.channel_id)
                     && let Some(existing) = state.messages.iter_mut().find(|r| r.msg.id == msg.id)
                 {
@@ -442,6 +478,16 @@ impl ChatStore {
                 }
                 if self.reaction_picker_for.as_deref() == Some(del.message_id.as_str()) {
                     self.reaction_picker_for = None;
+                }
+                if self.message_menu.as_deref() == Some(del.message_id.as_str()) {
+                    self.message_menu = None;
+                }
+                if self
+                    .selection
+                    .as_ref()
+                    .is_some_and(|s| s.block.message_id == del.message_id)
+                {
+                    self.selection = None;
                 }
             }
             Some(chat_event::Event::ReactionsUpdated(upd)) => {
@@ -495,6 +541,8 @@ impl ChatStore {
         self.channels.clear();
         self.editing = None;
         self.reaction_picker_for = None;
+        self.message_menu = None;
+        self.selection = None;
     }
 
     /// Drops everything kept for channels `keep` rejects (deleted channels), including a reply
@@ -507,6 +555,22 @@ impl ChatStore {
         });
         if editing_in_dropped_channel {
             self.editing = None;
+        }
+        let menu_in_dropped_channel = self.message_menu.as_ref().is_some_and(|menu_id| {
+            self.channels
+                .iter()
+                .any(|(id, ch)| !keep(id) && ch.messages.iter().any(|r| &r.msg.id == menu_id))
+        });
+        if menu_in_dropped_channel {
+            self.message_menu = None;
+        }
+        let selection_in_dropped_channel = self.selection.as_ref().is_some_and(|sel| {
+            self.channels.iter().any(|(id, ch)| {
+                !keep(id) && ch.messages.iter().any(|r| r.msg.id == sel.block.message_id)
+            })
+        });
+        if selection_in_dropped_channel {
+            self.selection = None;
         }
         if self
             .replying_to
@@ -1053,5 +1117,75 @@ mod tests {
         assert_eq!(format_day_and_time(&at, day(20)), "2023-11-14 23:13");
         assert_eq!(single_line_snippet("hello\n\n   world", 20), "hello world");
         assert_eq!(single_line_snippet("abcdefghij", 5), "abcde…");
+    }
+
+    #[test]
+    fn autolinks_bare_urls_alongside_mentions_without_linking_url_names() {
+        let mut store = ChatStore::default();
+        store.set_members(&[member("u1", "www.bob.com")]);
+        store.apply_chat_event(
+            created(sample_msg(
+                "01A",
+                "ch",
+                "alice",
+                "hey <@u1> see https://example.com/a and www.rust-lang.org",
+            )),
+            "me",
+            None,
+        );
+        let rendered = &store.channel("ch").unwrap().messages[0];
+        let style = markdown::Style::from_palette(iced::Theme::Dark.palette());
+        let markdown::Item::Paragraph(p) = &rendered.markdown.as_ref().unwrap()[0] else {
+            panic!("expected paragraph");
+        };
+        let spans = p.spans(style);
+        // `pulldown_cmark` splits text at backslash escapes (used in mention labels), so merge
+        // adjacent spans that share the same link target.
+        let mut links: Vec<(String, String)> = Vec::new();
+        for span in spans.iter() {
+            let Some(href) = span.link.as_deref() else {
+                continue;
+            };
+            if let Some((text, last_href)) = links.last_mut()
+                && last_href == href
+            {
+                text.push_str(span.text.as_ref());
+            } else {
+                links.push((span.text.to_string(), href.to_string()));
+            }
+        }
+        assert_eq!(
+            links,
+            vec![
+                ("@www.bob.com".into(), "entmoot-mention:u1".into()),
+                (
+                    "https://example.com/a".into(),
+                    "https://example.com/a".into()
+                ),
+                (
+                    "www.rust-lang.org".into(),
+                    "https://www.rust-lang.org".into()
+                ),
+            ]
+        );
+
+        // Message context menu clears on delete and when its channel is dropped.
+        store.message_menu = Some("01A".into());
+        store.apply_chat_event(
+            ChatEvent {
+                event: Some(chat_event::Event::MessageDeleted(MessageDeleted {
+                    message_id: "01A".into(),
+                    channel_id: "ch".into(),
+                })),
+            },
+            "me",
+            None,
+        );
+        assert!(store.message_menu.is_none());
+
+        store.apply_chat_event(created(sample_msg("01B", "ch", "alice", "hi")), "me", None);
+        store.message_menu = Some("01B".into());
+        store.retain_channels(|_| false);
+        assert!(store.message_menu.is_none());
     }
 }

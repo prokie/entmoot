@@ -12,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.7"
+version = "0.2.8"
 edition = "2024"
 rust-version = "1.100.1"
 license = "MIT OR Apache-2.0"
@@ -44,9 +44,7 @@ base64 = "0.23.1"
 # BLAKE3 content hashes of uploaded blobs.
 blake3 = "1.8.9"
 # Held at 0.72, the version `pipewire`'s sys crates use, so only one is built.
-bindgen = { version = "0.72", default-features = false, features = [
-    "runtime",
-] }
+bindgen = { version = "0.72", default-features = false, features = ["runtime"] }
 bytes = "1.12.2"
 # Chat timestamps in the local time zone.
 chrono = { version = "0.4.46", default-features = false, features = [

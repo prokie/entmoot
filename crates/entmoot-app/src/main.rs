@@ -16,6 +16,7 @@ mod channel_drag;
 mod chat;
 mod emoji;
 mod icon;
+mod links;
 mod logging;
 mod mentions;
 mod message;

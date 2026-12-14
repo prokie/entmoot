@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::channel_dialog::ChannelDialogMsg;
 use crate::channel_drag::DropEdge;
-use crate::chat::ParsedMarkdown;
+use crate::chat::{ParsedMarkdown, SelectionBlock};
 use crate::emoji::EmojiTab;
 use crate::share_dialog::ShareDialogMsg;
 use crate::state::EmojiTarget;
@@ -270,12 +270,30 @@ pub(crate) enum Message {
     SubmitEdit,
     CancelEdit,
     DeleteChat(String),
+    /// Copies a chat message's plain text to the clipboard.
+    CopyMessageText(String),
+    /// Copies the currently selected chat text to the clipboard.
+    CopySelection(String),
+    /// Updates or clears the active text selection inside a chat message block.
+    ChatSelectionChanged {
+        block: SelectionBlock,
+        text: Option<String>,
+    },
+    /// Opens a chat message's right-click context menu.
+    OpenMessageMenu(String),
+    /// Closes the open chat message context menu.
+    CloseMessageMenu,
     ToggleReactionPicker(String),
     ToggleReaction {
         message_id: String,
         emoji: String,
     },
     MarkdownLinkClicked(markdown::Uri),
+    /// Result of opening a clicked chat link in the system browser.
+    LinkOpenResult {
+        url: String,
+        error: Option<String>,
+    },
     /// Opens the file picker to choose our avatar.
     PickAvatar,
     /// An image was chosen as our avatar (`None` if the dialog was cancelled).

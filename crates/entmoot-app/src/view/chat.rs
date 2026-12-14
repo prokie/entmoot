@@ -1,5 +1,6 @@
 //! Text chat stage: message timeline, composer and members drawer.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use entmoot_proto::blob::BlobHash;
@@ -7,23 +8,25 @@ use entmoot_proto::wire::{AttachmentInfo, ChatMessage, Role, UserInfo};
 use iced::advanced::text::Highlight;
 use iced::widget::text::Span;
 use iced::widget::{
-    Column, Row, Space, button, column, container, hover, image, markdown, mouse_area, rich_text,
-    row, scrollable, stack, text, text_input, tooltip,
+    Column, Row, Space, button, column, container, hover, image, markdown, mouse_area, row,
+    scrollable, stack, text, text_input, tooltip,
 };
 use iced::{
     Alignment, Border, Color, ContentFit, Element, Font, Length, Padding, Theme, font, mouse,
 };
 
+use super::context_menu::context_area;
 use super::emoji_picker::{emoji_picker, emoji_popover};
 use super::icons::{self, Icon};
-use super::{avatar, with_tooltip};
+use super::selectable_text::{selectable_lines, selectable_spans};
+use super::{avatar, menu_divider, menu_item, with_tooltip};
 use crate::attachments::{
     ImageSlot, PendingUpload, SaveState, UploadState, fit_within, format_size, inline_image,
     percent,
 };
 use crate::chat::{
-    QUICK_REACTIONS, continues_group, format_full_timestamp_ms, format_time_of_day_ms,
-    format_timestamp_ms,
+    QUICK_REACTIONS, SelectionBlock, continues_group, format_full_timestamp_ms,
+    format_time_of_day_ms, format_timestamp_ms,
 };
 use crate::emoji::{self, EMOJI_FONT};
 use crate::{
@@ -69,12 +72,85 @@ const ROW_BOTTOM_PADDING: f32 = 2.0;
 /// Shortest a grouped message's content is, so its row fits the actions.
 const GROUPED_ROW_MIN_HEIGHT: f32 = ACTION_PILL_HEIGHT - GROUPED_TOP_PADDING - ROW_BOTTOM_PADDING;
 
-/// Draws message Markdown, with mentions as pills rather than links.
-struct ChatMarkdown;
+/// Width of a chat message's right-click context menu.
+const MESSAGE_MENU_WIDTH: f32 = 180.0;
 
-impl<'a> markdown::Viewer<'a, Message> for ChatMarkdown {
+/// Draws message Markdown with mentions as pills and selectable text in paragraphs, headings,
+/// and code blocks.
+struct ChatMarkdown<'a> {
+    message_id: &'a str,
+    active_selection: Option<&'a SelectionBlock>,
+    next_block: Cell<usize>,
+}
+
+impl<'a> ChatMarkdown<'a> {
+    fn new(message_id: &'a str, active_selection: Option<&'a SelectionBlock>) -> Self {
+        Self {
+            message_id,
+            active_selection,
+            next_block: Cell::new(0),
+        }
+    }
+
+    fn next_block(&self) -> (SelectionBlock, bool) {
+        let block_index = self.next_block.get();
+        self.next_block.set(block_index + 1);
+        let is_owner = self
+            .active_selection
+            .is_some_and(|s| s.message_id == self.message_id && s.block_index == block_index);
+        (
+            SelectionBlock {
+                message_id: self.message_id.to_string(),
+                block_index,
+            },
+            is_owner,
+        )
+    }
+}
+
+impl<'a> markdown::Viewer<'a, Message> for ChatMarkdown<'a> {
     fn on_link_click(url: markdown::Uri) -> Message {
         Message::MarkdownLinkClicked(url)
+    }
+
+    fn heading(
+        &self,
+        settings: markdown::Settings,
+        level: &'a markdown::HeadingLevel,
+        text: &'a markdown::Text,
+        index: usize,
+    ) -> Element<'a, Message> {
+        let size = match level {
+            markdown::HeadingLevel::H1 => settings.h1_size,
+            markdown::HeadingLevel::H2 => settings.h2_size,
+            markdown::HeadingLevel::H3 => settings.h3_size,
+            markdown::HeadingLevel::H4 => settings.h4_size,
+            markdown::HeadingLevel::H5 => settings.h5_size,
+            markdown::HeadingLevel::H6 => settings.h6_size,
+        };
+        let (block, is_owner) = self.next_block();
+        container(
+            selectable_spans(
+                mention_pills(text.spans(settings.style)),
+                is_owner,
+                Self::on_link_click,
+                move |text| Message::ChatSelectionChanged {
+                    block: block.clone(),
+                    text,
+                },
+                Message::CopySelection,
+            )
+            .size(size),
+        )
+        .padding(Padding {
+            top: if index > 0 {
+                settings.text_size.0 / 2.0
+            } else {
+                0.0
+            },
+            ..Padding::ZERO
+        })
+        .into()
     }
 
     fn paragraph(
@@ -82,10 +158,61 @@ impl<'a> markdown::Viewer<'a, Message> for ChatMarkdown {
         settings: markdown::Settings,
         text: &markdown::Text,
     ) -> Element<'a, Message> {
-        rich_text(mention_pills(text.spans(settings.style)))
-            .size(settings.text_size)
-            .on_link_click(Self::on_link_click)
-            .into()
+        let (block, is_owner) = self.next_block();
+        selectable_spans(
+            mention_pills(text.spans(settings.style)),
+            is_owner,
+            Self::on_link_click,
+            move |text| Message::ChatSelectionChanged {
+                block: block.clone(),
+                text,
+            },
+            Message::CopySelection,
+        )
+        .size(settings.text_size)
+        .into()
+    }
+
+    fn code_block(
+        &self,
+        settings: markdown::Settings,
+        _language: Option<&'a str>,
+        _code: &'a str,
+        lines: &'a [markdown::Text],
+    ) -> Element<'a, Message> {
+        let (block, is_owner) = self.next_block();
+        let line_spans: Vec<Vec<Span<'static, markdown::Uri>>> = lines
+            .iter()
+            .map(|line| line.spans(settings.style).to_vec())
+            .collect();
+        container(
+            scrollable(
+                container(
+                    selectable_lines(
+                        line_spans,
+                        is_owner,
+                        Self::on_link_click,
+                        move |text| Message::ChatSelectionChanged {
+                            block: block.clone(),
+                            text,
+                        },
+                        Message::CopySelection,
+                    )
+                    .font(settings.style.code_block_font)
+                    .size(settings.code_size),
+                )
+                .padding(settings.code_size),
+            )
+            .direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::default()
+                    .width(settings.code_size / 2)
+                    .scroller_width(settings.code_size / 2),
+            )),
+        )
+        .width(Length::Fill)
+        .padding(settings.code_size / 4)
+        .style(container::dark)
+        .into()
     }
 }
 
@@ -234,7 +361,9 @@ impl EntmootApp {
                 );
             }
 
-            let md_settings = markdown::Settings::with_text_size(14, Theme::Dark);
+            let mut md_style = markdown::Style::from(Theme::Dark);
+            md_style.link_color = theme::LINK;
+            let md_settings = markdown::Settings::with_text_size(14, md_style);
             let mut previous: Option<&ChatMessage> = None;
             for rendered in &state.messages {
                 let grouped = previous.is_some_and(|p| continues_group(p, &rendered.msg));
@@ -576,8 +705,10 @@ impl EntmootApp {
                     .size(JUMBO_EMOJI_SIZE),
             );
         } else if !msg.content.trim().is_empty() {
+            let md_viewer =
+                ChatMarkdown::new(&msg.id, conn.chat.selection.as_ref().map(|s| &s.block));
             content = content.push(match &rendered.markdown {
-                Some(items) => markdown::view_with(items, md_settings, &ChatMarkdown),
+                Some(items) => markdown::view_with(items, md_settings, &md_viewer),
                 // Shown for the moment its code blocks are highlighted off the UI thread.
                 None => text(conn.chat.display_text(&msg.content).into_owned())
                     .size(14)
@@ -741,13 +872,12 @@ impl EntmootApp {
                 }),
             );
         }
+        let can_copy = !is_editing && !msg.content.trim().is_empty();
+        let can_edit = is_author && !is_editing;
+        let can_delete = is_author || can_moderate;
         on_hover = on_hover.push(
             container(message_actions(
-                conn,
-                channel_id,
-                msg,
-                is_author && !is_editing,
-                is_author || can_moderate,
+                conn, channel_id, msg, can_copy, can_edit, can_delete,
             ))
             .padding(Padding {
                 top: if grouped { 0.0 } else { 4.0 },
@@ -756,7 +886,17 @@ impl EntmootApp {
             })
             .align_right(Length::Fill),
         );
-        hover(row_box, on_hover)
+        let row = hover(row_box, on_hover);
+        let area = context_area(row, Message::OpenMessageMenu(msg.id.clone()));
+        if conn.chat.message_menu.as_deref() == Some(msg.id.as_str()) {
+            area.menu(
+                view_message_menu(conn, channel_id, msg, can_copy, can_edit, can_delete),
+                Message::CloseMessageMenu,
+            )
+            .into()
+        } else {
+            area.into()
+        }
     }
 
     fn view_members_drawer<'a>(&'a self, conn: &'a ConnectedServerState) -> Element<'a, Message> {
@@ -858,11 +998,12 @@ fn channel_intro<'a>(name: &str, empty: bool) -> Element<'a, Message> {
     .into()
 }
 
-/// The pill of a hovered message's actions: reply, react, and edit or delete where we may.
+/// The pill of a hovered message's actions: reply, react, copy, and edit or delete where we may.
 fn message_actions<'a>(
     conn: &ConnectedServerState,
     channel_id: &str,
     msg: &ChatMessage,
+    can_copy: bool,
     can_edit: bool,
     can_delete: bool,
 ) -> Element<'a, Message> {
@@ -886,6 +1027,14 @@ fn message_actions<'a>(
         ),
     ]
     .spacing(2);
+    if can_copy {
+        actions = actions.push(message_action(
+            Icon::Copy,
+            "Copy",
+            Message::CopyMessageText(conn.chat.display_text(&msg.content).into_owned()),
+            false,
+        ));
+    }
     if can_edit {
         actions = actions.push(message_action(
             Icon::Pencil,
@@ -908,6 +1057,86 @@ fn message_actions<'a>(
     container(actions)
         .padding(2)
         .style(theme::action_pill_style)
+        .into()
+}
+
+/// The right-click context menu of a chat message.
+fn view_message_menu<'a>(
+    conn: &ConnectedServerState,
+    channel_id: &str,
+    msg: &ChatMessage,
+    can_copy: bool,
+    can_edit: bool,
+    can_delete: bool,
+) -> Element<'a, Message> {
+    let mut items = Column::new().spacing(4);
+    if let Some(sel) = conn
+        .chat
+        .selection
+        .as_ref()
+        .filter(|s| s.block.message_id == msg.id && !s.text.is_empty())
+    {
+        items = items.push(menu_item(
+            Icon::Copy,
+            "Copy Selection",
+            false,
+            Some(Message::CopySelection(sel.text.clone())),
+        ));
+    }
+    if can_copy {
+        items = items.push(menu_item(
+            Icon::Copy,
+            "Copy Message",
+            false,
+            Some(Message::CopyMessageText(
+                conn.chat.display_text(&msg.content).into_owned(),
+            )),
+        ));
+    }
+    items = items
+        .push(menu_item(
+            Icon::Reply,
+            "Reply",
+            false,
+            Some(Message::StartReply {
+                channel_id: channel_id.to_string(),
+                message_id: msg.id.clone(),
+                author_name: msg.author_name.clone(),
+                snippet: conn.chat.snippet(msg, 80),
+            }),
+        ))
+        .push(menu_item(
+            Icon::SmilePlus,
+            "Add Reaction",
+            false,
+            Some(Message::ToggleReactionPicker(msg.id.clone())),
+        ));
+    if can_edit || can_delete {
+        items = items.push(menu_divider());
+    }
+    if can_edit {
+        items = items.push(menu_item(
+            Icon::Pencil,
+            "Edit",
+            false,
+            Some(Message::StartEdit {
+                message_id: msg.id.clone(),
+                content: msg.content.clone(),
+            }),
+        ));
+    }
+    if can_delete {
+        items = items.push(menu_item(
+            Icon::Trash2,
+            "Delete",
+            true,
+            Some(Message::DeleteChat(msg.id.clone())),
+        ));
+    }
+    container(items)
+        .padding(6)
+        .width(MESSAGE_MENU_WIDTH)
+        .style(theme::menu_style)
         .into()
 }
 

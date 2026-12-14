@@ -622,3 +622,230 @@ fn the_emoji_picker_writes_emoji_and_reacts_to_messages() {
     assert!(picker(&app).is_none());
     assert!(sent_commands(&mut rx).is_empty());
 }
+
+#[test]
+fn messages_can_be_copied_via_menu_and_links_render_and_handle_clicks() {
+    use entmoot_proto::wire::{ChatEvent, ChatMessage, MessageDeleted, chat_event};
+    use iced::keyboard::{self, Key, Modifiers};
+
+    let mut app = connected_app();
+    app.connected.as_mut().unwrap().self_user.id = "me".into();
+    let general = ChannelInfo {
+        id: "general".into(),
+        name: "general".into(),
+        kind: ChannelKind::ChannelText as i32,
+        ..ChannelInfo::default()
+    };
+    let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![general])));
+    let _ = app.update(core_update(ClientUpdate::MessagesLoaded {
+        channel_id: "general".into(),
+        before_message_id: None,
+        messages: vec![ChatMessage {
+            id: "m1".into(),
+            channel_id: "general".into(),
+            author_id: "bob".into(),
+            author_name: "Bob".into(),
+            content: "Check https://example.com and [docs](https://docs.rs)".into(),
+            ..ChatMessage::default()
+        }],
+        has_more: false,
+    }));
+
+    // Rendering a message with bare and Markdown links succeeds.
+    let _ = app.view(app.main_window);
+
+    // Opening the right-click context menu on another user's message and copying closes it and
+    // shows the clipboard toast.
+    let _ = app.update(Message::OpenMessageMenu("m1".into()));
+    assert_eq!(
+        app.connected.as_ref().unwrap().chat.message_menu.as_deref(),
+        Some("m1")
+    );
+    let _ = app.view(app.main_window);
+
+    let _ = app.update(Message::CopyMessageText(
+        "Check https://example.com and [docs](https://docs.rs)".into(),
+    ));
+    assert!(app.connected.as_ref().unwrap().chat.message_menu.is_none());
+    assert_eq!(
+        app.status_toast.as_ref().map(|t| t.text.as_str()),
+        Some("Message copied to clipboard")
+    );
+
+    // Esc closes an open message context menu.
+    let _ = app.update(Message::OpenMessageMenu("m1".into()));
+    let _ = app.update(Message::KeyboardEvent(keyboard::Event::KeyPressed {
+        key: Key::Named(keyboard::key::Named::Escape),
+        modified_key: Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    }));
+    assert!(app.connected.as_ref().unwrap().chat.message_menu.is_none());
+
+    // Deleting the message also clears its open context menu.
+    let _ = app.update(Message::OpenMessageMenu("m1".into()));
+    let _ = app.update(core_update(ClientUpdate::ChatEvent(ChatEvent {
+        event: Some(chat_event::Event::MessageDeleted(MessageDeleted {
+            message_id: "m1".into(),
+            channel_id: "general".into(),
+        })),
+    })));
+    assert!(app.connected.as_ref().unwrap().chat.message_menu.is_none());
+
+    // Clicking a mention link is ignored; a non-http link is copied safely; a failed browser open
+    // falls back to copying with a toast.
+    app.status_toast = None;
+    let _ = app.update(Message::MarkdownLinkClicked("entmoot-mention:bob".into()));
+    assert!(app.status_toast.is_none());
+
+    let _ = app.update(Message::MarkdownLinkClicked(
+        "entmoot://host:4433#fp=abc".into(),
+    ));
+    assert_eq!(
+        app.status_toast.as_ref().map(|t| t.text.as_str()),
+        Some("Copied link: entmoot://host:4433#fp=abc")
+    );
+
+    let _ = app.update(Message::LinkOpenResult {
+        url: "https://example.com".into(),
+        error: Some("no browser".into()),
+    });
+    assert_eq!(
+        app.status_toast.as_ref().map(|t| t.text.as_str()),
+        Some("Could not open link; copied to clipboard")
+    );
+}
+
+#[test]
+fn chat_text_selection_tracks_owner_copies_and_clears_on_escape_edit_and_delete() {
+    use entmoot_proto::wire::{ChatEvent, ChatMessage, MessageDeleted, chat_event};
+    use iced::keyboard::{self, Key, Modifiers};
+
+    use crate::chat::{ChatSelection, SelectionBlock};
+
+    let mut app = connected_app();
+    app.connected.as_mut().unwrap().self_user.id = "me".into();
+    let general = ChannelInfo {
+        id: "general".into(),
+        name: "general".into(),
+        kind: ChannelKind::ChannelText as i32,
+        ..ChannelInfo::default()
+    };
+    let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![general])));
+    let _ = app.update(core_update(ClientUpdate::MessagesLoaded {
+        channel_id: "general".into(),
+        before_message_id: None,
+        messages: vec![
+            ChatMessage {
+                id: "m1".into(),
+                channel_id: "general".into(),
+                author_id: "bob".into(),
+                author_name: "Bob".into(),
+                content: "# Heading\n\nParagraph with https://example.com".into(),
+                ..ChatMessage::default()
+            },
+            ChatMessage {
+                id: "m2".into(),
+                channel_id: "general".into(),
+                author_id: "bob".into(),
+                author_name: "Bob".into(),
+                content: "Second message".into(),
+                ..ChatMessage::default()
+            },
+        ],
+        has_more: false,
+    }));
+
+    let block_a = SelectionBlock {
+        message_id: "m1".into(),
+        block_index: 1,
+    };
+    let block_b = SelectionBlock {
+        message_id: "m2".into(),
+        block_index: 0,
+    };
+
+    // Selecting in block_a stores selection; rendering with active selection and context menu works.
+    let _ = app.update(Message::ChatSelectionChanged {
+        block: block_a.clone(),
+        text: Some("Paragraph".into()),
+    });
+    assert_eq!(
+        app.connected.as_ref().unwrap().chat.selection,
+        Some(ChatSelection {
+            block: block_a.clone(),
+            text: "Paragraph".into(),
+        })
+    );
+    let _ = app.update(Message::OpenMessageMenu("m1".into()));
+    let _ = app.view(app.main_window);
+
+    // Copying selection closes the menu and shows the toast.
+    let _ = app.update(Message::CopySelection("Paragraph".into()));
+    assert!(app.connected.as_ref().unwrap().chat.message_menu.is_none());
+    assert_eq!(
+        app.status_toast.as_ref().map(|t| t.text.as_str()),
+        Some("Selection copied to clipboard")
+    );
+
+    // Selecting in block_b replaces block_a, and a stale clear from block_a does not wipe block_b.
+    let _ = app.update(Message::ChatSelectionChanged {
+        block: block_b.clone(),
+        text: Some("Second".into()),
+    });
+    let _ = app.update(Message::ChatSelectionChanged {
+        block: block_a.clone(),
+        text: None,
+    });
+    assert_eq!(
+        app.connected.as_ref().unwrap().chat.selection,
+        Some(ChatSelection {
+            block: block_b.clone(),
+            text: "Second".into(),
+        })
+    );
+
+    // Esc clears active selection.
+    let _ = app.update(Message::KeyboardEvent(keyboard::Event::KeyPressed {
+        key: Key::Named(keyboard::key::Named::Escape),
+        modified_key: Key::Named(keyboard::key::Named::Escape),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    }));
+    assert!(app.connected.as_ref().unwrap().chat.selection.is_none());
+
+    // Editing or deleting the selected message clears its selection.
+    let _ = app.update(Message::ChatSelectionChanged {
+        block: block_b.clone(),
+        text: Some("Second".into()),
+    });
+    let _ = app.update(core_update(ClientUpdate::ChatEvent(ChatEvent {
+        event: Some(chat_event::Event::MessageEdited(ChatMessage {
+            id: "m2".into(),
+            channel_id: "general".into(),
+            author_id: "bob".into(),
+            author_name: "Bob".into(),
+            content: "Edited message".into(),
+            ..ChatMessage::default()
+        })),
+    })));
+    assert!(app.connected.as_ref().unwrap().chat.selection.is_none());
+
+    let _ = app.update(Message::ChatSelectionChanged {
+        block: block_b,
+        text: Some("Edited".into()),
+    });
+    let _ = app.update(core_update(ClientUpdate::ChatEvent(ChatEvent {
+        event: Some(chat_event::Event::MessageDeleted(MessageDeleted {
+            message_id: "m2".into(),
+            channel_id: "general".into(),
+        })),
+    })));
+    assert!(app.connected.as_ref().unwrap().chat.selection.is_none());
+}

@@ -42,6 +42,8 @@ impl EntmootApp {
                 || c.server_menu_open
                 || c.soundboard_open
                 || c.participant_menu.is_some()
+                || c.chat.message_menu.is_some()
+                || c.chat.selection.is_some()
                 || c.profile.is_some()
                 || c.server_settings.is_some()
         });

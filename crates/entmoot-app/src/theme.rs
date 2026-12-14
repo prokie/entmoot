@@ -38,6 +38,10 @@ pub const HUD_VALUE: Color = Color::from_rgb(0.78, 0.81, 0.87);
 pub const MENTION_TEXT: Color = Color::from_rgb(0.78, 0.85, 1.0);
 /// Background of a mention pill in a message.
 pub const MENTION_PILL: Color = Color::from_rgba(0.35, 0.56, 0.96, 0.28);
+/// Clickable links in chat messages, bright enough to stand out cleanly on [`BG_STAGE`].
+pub const LINK: Color = Color::from_rgb(0.42, 0.72, 1.0);
+/// Highlight behind text selected in a chat message.
+pub const SELECTION_BG: Color = Color::from_rgba(0.35, 0.56, 0.96, 0.42);
 
 /// Fill of a control's "on" part: a slider's filled rail, a switch while on.
 const CONTROL_FILL: Color = Color::from_rgb(0.54, 0.61, 0.73);

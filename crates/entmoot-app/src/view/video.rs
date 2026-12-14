@@ -269,7 +269,27 @@ impl EntmootApp {
         ));
 
         // 2. Timing & Health
-        let gap_severity = frame_gap_severity(t.shown_worst_gap_ms, target_fps);
+        let static_idle = self.rates.rate(frames).is_some_and(|fps| fps < 0.5)
+            && self.rates.rate(shown).is_some_and(|fps| fps < 0.5);
+        let gap_severity =
+            frame_gap_severity(t.shown_worst_gap_ms, t.sender_worst_gap_ms, target_fps);
+        let frame_gaps_row = if static_idle {
+            StatsRow {
+                label: "Frame gaps",
+                spans: vec![StatsSpan::muted("idle (static)")],
+            }
+        } else {
+            StatsRow {
+                label: "Frame gaps",
+                spans: vec![
+                    StatsSpan::with_severity(
+                        format!("worst {}", ms(t.shown_worst_gap_ms)),
+                        gap_severity,
+                    ),
+                    StatsSpan::muted(format!(" (sender {})", ms(t.sender_worst_gap_ms))),
+                ],
+            }
+        };
         let requested_severity = if t.recovery_requests > 0 {
             MetricSeverity::Warn
         } else {
@@ -293,16 +313,7 @@ impl EntmootApp {
                 format!("{} fps decoded, {} shown", rate(frames), rate(shown)),
             ),
             // A stall on screen the sender's timestamps don't have came from the network or us.
-            StatsRow {
-                label: "Frame gaps",
-                spans: vec![
-                    StatsSpan::with_severity(
-                        format!("worst {}", ms(t.shown_worst_gap_ms)),
-                        gap_severity,
-                    ),
-                    StatsSpan::muted(format!(" (sender {})", ms(t.sender_worst_gap_ms))),
-                ],
-            },
+            frame_gaps_row,
             StatsRow {
                 label: "Keyframes",
                 spans: vec![
@@ -1223,6 +1234,54 @@ mod tests {
         assert_eq!(app.video_stage.pinned_stats_track, Some(7));
         let _ = app.update(Message::ToggleStreamInfo);
         assert_eq!(app.video_stage.pinned_stats_track, None);
+    }
+
+    #[test]
+    fn static_screen_vfr_pause_and_zero_fps_do_not_warn_as_frame_gaps() {
+        use std::time::{Duration, Instant};
+
+        let mut app = connected_app();
+        let _ = app.update(watching(7));
+        let _ = app.update(Message::ToggleStreamInfo);
+        app.video_telemetry.watching.insert(
+            7,
+            VideoViewerTelemetry {
+                track_id: 7,
+                backend_label: "av1 (D3D11VA)".into(),
+                width: 1920,
+                height: 1080,
+                frames_decoded: 10,
+                shown_worst_gap_ms: Some(2005.0),
+                sender_worst_gap_ms: Some(2000.0),
+                ..VideoViewerTelemetry::default()
+            },
+        );
+
+        let gap_row = |app: &EntmootApp| {
+            tile_badge(app)
+                .unwrap()
+                .sections
+                .into_iter()
+                .flat_map(|s| s.rows)
+                .find(|r| r.label == "Frame gaps")
+                .unwrap()
+        };
+
+        // Active VFR pause matching sender stays neutral (HUD_VALUE), not amber/red.
+        let vfr = gap_row(&app);
+        assert_eq!(vfr.plain_value(), "worst 2005 ms (sender 2000 ms)");
+        assert_eq!(vfr.spans[0].color, theme::HUD_VALUE);
+
+        // When decoded & shown rates drop to 0 fps (completely static screen), show idle (static).
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        app.rates.sample(Counter::WatchFrames(7), 10, t0);
+        app.rates.sample(Counter::WatchFrames(7), 10, t1);
+        app.rates.sample(Counter::WatchShown(7), 10, t0);
+        app.rates.sample(Counter::WatchShown(7), 10, t1);
+        let idle = gap_row(&app);
+        assert_eq!(idle.plain_value(), "idle (static)");
+        assert_eq!(idle.spans[0].color, theme::TEXT_MUTED);
     }
 
     #[test]
