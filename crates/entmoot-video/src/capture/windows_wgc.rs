@@ -1,11 +1,12 @@
-//! Windows screen & window capture via Windows Graphics Capture (WGC) and D3D11 staging copy.
+//! Windows screen & window capture via Windows Graphics Capture (WGC). Frames stay in GPU memory
+//! (see `d3d11.rs`), so hardware encoders can read them without a trip through the CPU.
 //!
 //! Note: Windows-only code is not compiled on Linux hosts; changes here should be verified on a
 //! Windows toolchain before release.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Once, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -16,13 +17,8 @@ use windows::Graphics::Capture::{
 };
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
@@ -32,6 +28,7 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -48,7 +45,8 @@ use super::{
     CaptureTargetInfo, CaptureThumbnail, LatestCaptureSlot, ScreenCaptureStream,
     fit_thumbnail_size, normalize_even_dimensions,
 };
-use crate::{PixelFormat, VideoFrame};
+use crate::GpuDevice;
+use crate::d3d11::{TexturePool, texture_desc};
 
 struct WgcStopHandle {
     stop_flag: Arc<AtomicBool>,
@@ -197,6 +195,21 @@ unsafe fn is_shareable_window(hwnd: HWND) -> bool {
     String::from_utf16_lossy(&class[..class_len]) != "Progman"
 }
 
+/// Keeps COM's multithreaded apartment alive for the rest of the process.
+///
+/// Otherwise it ends together with the last thread using it, often the capture thread, and
+/// Windows then unloads `GraphicsCapture.dll` while a thread of that library is still finishing
+/// the closed session, which crashes the app.
+fn keep_com_apartment_alive() {
+    static KEPT: Once = Once::new();
+    KEPT.call_once(|| {
+        // SAFETY: Has no preconditions. The returned cookie is only for undoing the call.
+        if let Err(e) = unsafe { CoIncrementMTAUsage() } {
+            warn!(error = %e, "failed to keep the COM apartment alive");
+        }
+    });
+}
+
 /// Starts a Windows Graphics Capture (WGC) session for the selected monitor or window target.
 pub fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStream, CaptureError> {
     let target = match cfg.source_id.as_deref() {
@@ -210,6 +223,9 @@ pub fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStream, C
             .ok_or_else(|| CaptureError::Backend("no Windows display monitors found".into()))?,
     };
 
+    keep_com_apartment_alive();
+    let gpu = GpuDevice::create().map_err(|e| CaptureError::Backend(e.to_string()))?;
+    let thread_gpu = gpu.clone();
     let slot = LatestCaptureSlot::new();
     let thread_slot = slot.clone();
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -227,6 +243,7 @@ pub fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStream, C
                 target_clone,
                 include_cursor,
                 target_fps,
+                thread_gpu,
                 thread_slot,
                 thread_stop,
                 ready_tx,
@@ -263,7 +280,8 @@ pub fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStream, C
             slot,
             thread: Some(thread),
         }),
-    ))
+    )
+    .with_gpu_device(gpu))
 }
 
 /// Shortest gap WGC leaves between frames for a `target_fps` share, in 100 ns ticks.
@@ -283,6 +301,7 @@ fn run_wgc_loop(
     target: CaptureTargetInfo,
     include_cursor: bool,
     target_fps: u32,
+    gpu: GpuDevice,
     slot: LatestCaptureSlot,
     stop_flag: Arc<AtomicBool>,
     ready_tx: mpsc::SyncSender<Result<(u32, u32), String>>,
@@ -292,26 +311,8 @@ fn run_wgc_loop(
             let _ = RoInitialize(RO_INIT_MULTITHREADED);
         }
 
-        let mut d3d_device: Option<ID3D11Device> = None;
-        let mut d3d_ctx: Option<ID3D11DeviceContext> = None;
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d_device),
-                None,
-                Some(&mut d3d_ctx),
-            )
-            .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
-        }
-        let d3d_device = d3d_device.ok_or("D3D11 device missing")?;
-        let d3d_ctx = d3d_ctx.ok_or("D3D11 context missing")?;
-
-        let dxgi_device: IDXGIDevice = d3d_device
+        let dxgi_device: IDXGIDevice = gpu
+            .d3d_device()
             .cast()
             .map_err(|e| format!("IDXGIDevice cast failed: {e}"))?;
         let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device) }
@@ -360,12 +361,13 @@ fn run_wgc_loop(
             debug!(target_fps, error = %e, "WGC frame rate limit cannot be raised on this Windows");
         }
 
-        let started_at = Instant::now();
-        let cb_slot = slot.clone();
         let cb_stop = Arc::clone(&stop_flag);
-        let cb_device = d3d_device.clone();
-        let cb_ctx = d3d_ctx.clone();
-        let staging_cache = Mutex::new(Option::<(u32, u32, ID3D11Texture2D)>::None);
+        let publisher = Mutex::new(FramePublisher {
+            textures: TexturePool::new(gpu),
+            slot: slot.clone(),
+            started_at: Instant::now(),
+            copy_failed: false,
+        });
         // Size the frame pool's surfaces are (or are about to be) allocated at.
         let pool_size = Mutex::new(size);
         // New target size for the capture thread to reallocate the frame pool at. The callback
@@ -402,15 +404,9 @@ fn run_wgc_loop(
                     if resized && let Ok(mut pending) = cb_pending_resize.lock() {
                         *pending = Some(content);
                     }
-                    copy_frame_to_slot(
-                        &frame,
-                        content,
-                        &cb_device,
-                        &cb_ctx,
-                        &staging_cache,
-                        &cb_slot,
-                        started_at,
-                    );
+                    if let Ok(mut publisher) = publisher.lock() {
+                        publisher.publish(&frame, content);
+                    }
                     Ok(())
                 },
             ))
@@ -467,90 +463,49 @@ fn run_wgc_loop(
     slot.close();
 }
 
-/// Copies a captured WGC frame through a CPU-readable staging texture into `slot`, cropped to
-/// the target's `content` size (the surface can be larger while the frame pool catches up with
-/// a resize).
-fn copy_frame_to_slot(
-    frame: &Direct3D11CaptureFrame,
-    content: SizeInt32,
-    device: &ID3D11Device,
-    ctx: &ID3D11DeviceContext,
-    staging_cache: &Mutex<Option<(u32, u32, ID3D11Texture2D)>>,
-    slot: &LatestCaptureSlot,
+/// Copies captured frames out of the session's surfaces and into the capture slot.
+struct FramePublisher {
+    textures: TexturePool,
+    slot: LatestCaptureSlot,
     started_at: Instant,
-) {
-    let Ok(surface) = frame.Surface() else {
-        return;
-    };
-    let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else {
-        return;
-    };
-    let Ok(src_tex) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else {
-        return;
-    };
+    /// Whether a failed copy has been logged; a lost GPU fails every one after it.
+    copy_failed: bool,
+}
 
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe { src_tex.GetDesc(&mut desc) };
-    let visible_w = desc.Width.min(content.Width.max(0) as u32);
-    let visible_h = desc.Height.min(content.Height.max(0) as u32);
-    let Some((w, h)) = normalize_even_dimensions(visible_w, visible_h) else {
-        return;
-    };
-
-    let Ok(mut cache) = staging_cache.lock() else {
-        return;
-    };
-    let needs_new = cache
-        .as_ref()
-        .is_none_or(|(cw, ch, _)| *cw != desc.Width || *ch != desc.Height);
-    if needs_new {
-        let mut staging_desc = desc;
-        staging_desc.Usage = D3D11_USAGE_STAGING;
-        staging_desc.BindFlags = 0;
-        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
-        staging_desc.MiscFlags = 0;
-        let mut tex: Option<ID3D11Texture2D> = None;
-        if unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut tex)) }.is_err() {
+impl FramePublisher {
+    /// Publishes `frame` cropped to the target's `content` size (the surface can be larger while
+    /// the frame pool catches up with a resize).
+    fn publish(&mut self, frame: &Direct3D11CaptureFrame, content: SizeInt32) {
+        let Ok(surface) = frame.Surface() else {
             return;
-        }
-        if let Some(tex) = tex {
-            *cache = Some((desc.Width, desc.Height, tex));
-        }
-    }
+        };
+        let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() else {
+            return;
+        };
+        let Ok(texture) = (unsafe { access.GetInterface::<ID3D11Texture2D>() }) else {
+            return;
+        };
+        let desc = texture_desc(&texture);
+        let Some((width, height)) = normalize_even_dimensions(
+            desc.Width.min(content.Width.max(0) as u32),
+            desc.Height.min(content.Height.max(0) as u32),
+        ) else {
+            return;
+        };
 
-    let Some((_, _, ref staging)) = *cache else {
-        return;
-    };
-    unsafe { ctx.CopyResource(staging, &src_tex) };
-
-    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-    if unsafe { ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.is_err() {
-        return;
-    }
-    let row_bytes = w as usize * 4;
-    let src_pitch = mapped.RowPitch as usize;
-    if src_pitch >= row_bytes && !mapped.pData.is_null() {
-        // Filled row by row rather than zeroed first: a 1440p frame is 14.7 MB, and this runs
-        // for every captured frame.
-        let mut bgra = Vec::with_capacity(row_bytes * h as usize);
-        for y in 0..h as usize {
-            // SAFETY: The mapped staging texture holds `desc.Height >= h` rows of `src_pitch`
-            // bytes, and `row_bytes <= src_pitch`.
-            let src_row = unsafe {
-                std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * src_pitch), row_bytes)
-            };
-            bgra.extend_from_slice(src_row);
+        let pts_us = self.started_at.elapsed().as_micros() as u64;
+        match self.textures.copy_frame(&texture, width, height, pts_us) {
+            Ok(Some(frame)) => self.slot.push(frame),
+            Ok(None) => self.slot.record_dropped_frame(),
+            Err(e) => {
+                self.slot.record_dropped_frame();
+                if !self.copy_failed {
+                    self.copy_failed = true;
+                    warn!(error = %e, "failed to copy a captured frame on the GPU");
+                }
+            }
         }
-        slot.push(VideoFrame {
-            width: w,
-            height: h,
-            format: PixelFormat::Bgra,
-            pts_us: started_at.elapsed().as_micros() as u64,
-            planes: vec![bgra],
-            strides: vec![row_bytes],
-        });
     }
-    unsafe { ctx.Unmap(staging, 0) };
 }
 
 /// `PW_RENDERFULLCONTENT`: asks DWM to compose hardware-accelerated windows (browsers, Electron,

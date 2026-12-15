@@ -29,7 +29,8 @@ Open roadmap items from [plan.md](plan.md), grouped by phase. Finished work is i
 - [ ] Signed updates: sign release packages with a key kept offline and embedded in the app, so a compromised GitHub account or release can't push an update. Today an update is trusted like a manual download (HTTPS and the release's checksums).
 - [ ] Packaging: Linux app (AppImage or Flatpak, which must bundle or match FFmpeg 6.1+), Windows installer and code signing (SmartScreen warns today), a published Docker image.
 - [ ] Docs: protocol spec and ADRs (`docs/`).
-- [ ] Optional Stage 2: Vulkan Video (`gpu-video`) + D3D11/DMA-BUF zero-copy GPU pipeline. Linux VA-API first: PipeWire DMA-BUF with DRM modifiers, imported as VA surfaces and converted to NV12 by VA-API video processing, falling back to CPU buffers if the import fails. Removes the compositor's GPU readback, the capture copy, the CPU conversion and the upload.
+- [ ] Test GPU input (frames that stay in GPU memory from capture to encoder, Windows) with NVENC; it has only run on AMF. Stream Stats shows "GPU input" while it is in use, and `ENTMOOT_VIDEO_ZERO_COPY=0` turns it off.
+- [ ] Optional Stage 2: Vulkan Video (`gpu-video`) + DMA-BUF zero-copy GPU pipeline, and GPU decode straight to `wgpu`. Screen shares on Windows already stay on the GPU from capture to encoder (D3D11 to AMF/NVENC; QuickSync gets a copy through the CPU). Next is Linux VA-API: PipeWire DMA-BUF with DRM modifiers, imported as VA surfaces and converted to NV12 by VA-API video processing, falling back to CPU buffers if the import fails. Removes the compositor's GPU readback, the capture copy, the CPU conversion and the upload.
 
 ## Identity, TLS & Server
 - [ ] Store the Ed25519 identity in the OS keyring or an encrypted keyfile (it is a plain 0600 PEM today).

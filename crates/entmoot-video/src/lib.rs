@@ -7,9 +7,13 @@
 //! frames ready for GPU `wgpu` NV12→sRGB rendering.
 
 pub mod capture;
+#[cfg(target_os = "windows")]
+mod d3d11;
 pub mod decoder;
 pub mod encoder;
 mod ffi;
+#[cfg(not(target_os = "windows"))]
+mod gpu_stub;
 pub mod probe;
 mod swscale;
 
@@ -19,14 +23,28 @@ use bytes::Bytes;
 use entmoot_proto::media::VideoCodecId;
 use thiserror::Error;
 
+#[cfg(target_os = "windows")]
+use d3d11 as gpu;
+#[cfg(not(target_os = "windows"))]
+use gpu_stub as gpu;
+
+/// Whether captured frames may be converted and encoded on the GPU. `ENTMOOT_VIDEO_ZERO_COPY=0`
+/// has them copied out and converted on the CPU instead, to compare the two or to work around a
+/// driver.
+pub(crate) fn gpu_input_enabled() -> bool {
+    std::env::var_os("ENTMOOT_VIDEO_ZERO_COPY").is_none_or(|value| value != "0")
+}
+
 pub use capture::{
     CaptureConfig, CaptureError, CaptureRecv, CaptureSessionInfo, CaptureSourceKind,
-    CaptureStopHandle, CaptureTargetInfo, CaptureThumbnail, LatestCaptureSlot, ScreenCaptureStream,
-    VideoCaptureStream, WebcamConfig, WebcamDeviceInfo, capture_target_thumbnails,
-    list_capture_targets, list_webcam_devices, start_screen_capture, start_webcam_capture,
+    CaptureStopHandle, CaptureTargetInfo, CaptureThumbnail, CapturedFrame, LatestCaptureSlot,
+    ScreenCaptureStream, VideoCaptureStream, WebcamConfig, WebcamDeviceInfo,
+    capture_target_thumbnails, list_capture_targets, list_webcam_devices, start_screen_capture,
+    start_webcam_capture,
 };
 pub use decoder::{FfmpegVideoDecoder, VideoDecoder};
 pub use encoder::{EncodeStageTimes, FfmpegVideoEncoder, VideoEncoder, VideoEncoderConfig};
+pub use gpu::{GpuDevice, GpuFrame};
 pub use probe::{
     DecoderBackendKind, EncoderBackendKind, ProbedDecoder, ProbedEncoder, VideoCapabilities,
     probe_capabilities,
@@ -98,6 +116,14 @@ pub enum VideoError {
         /// Negative FFmpeg error code.
         code: c_int,
         /// Human-readable error string from `av_strerror`.
+        message: String,
+    },
+    /// A call into the GPU API (Direct3D 11 on Windows) failed.
+    #[error("GPU error in {context}: {message}")]
+    Gpu {
+        /// GPU API call where the error occurred.
+        context: &'static str,
+        /// Human-readable error string from the driver or OS.
         message: String,
     },
 }
@@ -243,7 +269,7 @@ mod tests {
     /// Serializes tests that exercise the host's hardware VA-API / GPU video engine.
     /// Running multiple VA-API encode/decode sessions concurrently on AMD VCN 4.0 (Navi 32)
     /// across parallel test threads can trip Mesa/amdgpu VCN ring resets during encoder reopens.
-    static HW_VIDEO_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static HW_VIDEO_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn synthetic_bgra_frame(width: u32, height: u32, frame_idx: u32) -> VideoFrame {
         let mut frame = VideoFrame::new_bgra(width, height, u64::from(frame_idx) * 16_666);

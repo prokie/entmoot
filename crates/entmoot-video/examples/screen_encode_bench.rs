@@ -8,13 +8,19 @@
 //! `cargo run --release -p entmoot-video --example screen_encode_bench [WIDTHxHEIGHT] [CAPTURExSIZE]`
 //! (default `1920x1080`). With a capture size, frames of that size are scaled to the encode size,
 //! as when a 1440p screen is shared at 1080p.
+//!
+//! To measure a real share of the first monitor at 60 fps, CPU use included, run
+//! `... --example screen_encode_bench -- --live [SECONDS] [MAX_HEIGHT] [h264|hevc|av1]`
+//! with something moving on the screen (`MAX_HEIGHT` 0 keeps the monitor's size). On Windows,
+//! compare with `ENTMOOT_VIDEO_ZERO_COPY=0`, which takes the frames through the CPU.
 
 use std::time::{Duration, Instant};
 
 use entmoot_proto::media::VideoCodecId;
 use entmoot_video::{
-    EncodeStageTimes, FfmpegVideoDecoder, FfmpegVideoEncoder, VideoDecoder, VideoEncoder,
-    VideoEncoderConfig, VideoFrame, probe_capabilities,
+    CaptureConfig, CaptureRecv, EncodeStageTimes, FfmpegVideoDecoder, FfmpegVideoEncoder,
+    VideoDecoder, VideoEncoder, VideoEncoderConfig, VideoFrame, probe_capabilities,
+    start_screen_capture,
 };
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -36,12 +42,133 @@ fn build_test_frame(width: u32, height: u32, idx: u32) -> VideoFrame {
     frame
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// CPU time this process has used so far on all threads.
+#[cfg(target_os = "windows")]
+fn process_cpu_time() -> Option<Duration> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: The pseudo handle of this process is always valid, as are the out-pointers.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .ok()?;
+    let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Some(Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+}
+
+/// CPU time this process has used so far on all threads.
+#[cfg(not(target_os = "windows"))]
+fn process_cpu_time() -> Option<Duration> {
+    None
+}
+
+/// Captures the first monitor and encodes it at 60 fps, paced like a share in the client.
+async fn run_live(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let seconds: u64 = args.first().map_or(Ok(8), |s| s.parse())?;
+    let max_height: u32 = args.get(1).map_or(Ok(0), |s| s.parse())?;
+    let codec = match args.get(2).map(String::as_str) {
+        None | Some("av1") => VideoCodecId::Av1,
+        Some("hevc") => VideoCodecId::Hevc,
+        Some("h264") => VideoCodecId::H264,
+        Some(other) => return Err(format!("unknown codec {other}").into()),
+    };
+
+    let stream = start_screen_capture(CaptureConfig::default()).await?;
+    let (capture_w, capture_h) = (stream.info().width, stream.info().height);
+    let mut cfg = VideoEncoderConfig::preset_1440p60(codec);
+    (cfg.width, cfg.height) = if max_height == 0 || max_height >= capture_h {
+        (capture_w, capture_h)
+    } else {
+        ((capture_w * max_height / capture_h) & !1, max_height & !1)
+    };
+    let mut enc = FfmpegVideoEncoder::open_with_device(cfg, stream.gpu_device().cloned())?;
+
+    let interval = Duration::from_secs(1) / cfg.fps_num;
+    let early = interval / 4;
+    let mut due = Instant::now();
+    let mut pending = None;
+    let mut packets = Vec::new();
+    let mut stage_sum = EncodeStageTimes::default();
+    let (mut received, mut encoded, mut bytes) = (0u64, 0u32, 0usize);
+    let started = Instant::now();
+    let cpu_before = process_cpu_time();
+    while started.elapsed() < Duration::from_secs(seconds) {
+        let wait = match pending {
+            Some(_) => due.saturating_duration_since(Instant::now() + early),
+            None => interval,
+        };
+        match stream.recv_frame_timeout(wait.min(interval)) {
+            CaptureRecv::Frame(frame) => {
+                received += 1;
+                pending = Some(frame);
+            }
+            CaptureRecv::Timeout => {}
+            CaptureRecv::Closed => break,
+        }
+        let now = Instant::now();
+        if now + early < due {
+            continue;
+        }
+        let Some(frame) = pending.take() else {
+            continue;
+        };
+        enc.encode_captured(&frame, &mut packets)?;
+        bytes += packets.drain(..).map(|p| p.data.len()).sum::<usize>();
+        let t = enc.last_stage_times();
+        stage_sum.convert += t.convert;
+        stage_sum.upload += t.upload;
+        stage_sum.encode += t.encode;
+        encoded += 1;
+        due = (due + interval).max(now + interval - early);
+    }
+    let secs = started.elapsed().as_secs_f64();
+    let cpu = process_cpu_time()
+        .zip(cpu_before)
+        .map(|(after, before)| after - before);
+
+    let per_frame = |d: Duration| d.as_secs_f64() * 1000.0 / f64::from(encoded.max(1));
+    info!(
+        encoder = %enc.backend_label(),
+        capture = %format_args!("{capture_w}x{capture_h}"),
+        encode = %format_args!("{}x{}", cfg.width, cfg.height),
+        captured = received + stream.dropped_frames(),
+        encoded,
+        fps = %format_args!("{:.1}", f64::from(encoded) / secs),
+        mbps = %format_args!("{:.1}", bytes as f64 * 8e-6 / secs),
+        "live share finished"
+    );
+    info!(
+        convert_ms = %format_args!("{:.2}", per_frame(stage_sum.convert)),
+        upload_ms = %format_args!("{:.2}", per_frame(stage_sum.upload)),
+        encode_ms = %format_args!("{:.2}", per_frame(stage_sum.encode)),
+        cpu_ms = cpu.map(|cpu| format!("{:.2}", per_frame(cpu))),
+        cpu_core_percent = cpu.map(|cpu| format!("{:.1}", cpu.as_secs_f64() / secs * 100.0)),
+        "average per encoded frame"
+    );
+    stream.stop();
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--live") {
+        return run_live(&args[1..]).await;
+    }
 
     let caps = probe_capabilities();
     info!(
@@ -68,16 +195,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok((w.parse()?, h.parse()?))
     };
     let mut cfg = VideoEncoderConfig::preset_1080p60(codec);
-    if let Some(size) = std::env::args().nth(1) {
-        let (w, h) = parse_size(&size)?;
+    if let Some(size) = args.first() {
+        let (w, h) = parse_size(size)?;
         // Same bits per pixel as the 1080p preset.
         let pixels_ratio = f64::from(w * h) / f64::from(cfg.width * cfg.height);
         cfg.bitrate_kbps = (f64::from(cfg.bitrate_kbps) * pixels_ratio) as u32;
         (cfg.width, cfg.height) = (w, h);
     }
 
-    let (capture_w, capture_h) = match std::env::args().nth(2) {
-        Some(size) => parse_size(&size)?,
+    let (capture_w, capture_h) = match args.get(1) {
+        Some(size) => parse_size(size)?,
         None => (cfg.width, cfg.height),
     };
 

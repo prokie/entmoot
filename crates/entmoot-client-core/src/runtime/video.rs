@@ -560,8 +560,11 @@ impl ActorState {
             prefer_hardware: settings.prefer_hardware,
         };
 
-        let encoder = match tokio::task::spawn_blocking(move || FfmpegVideoEncoder::open(enc_cfg))
-            .await
+        let gpu = capture.gpu_device().cloned();
+        let encoder = match tokio::task::spawn_blocking(move || {
+            FfmpegVideoEncoder::open_with_device(enc_cfg, gpu)
+        })
+        .await
         {
             Ok(Ok(enc)) => enc,
             Ok(Err(e)) => {

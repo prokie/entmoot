@@ -21,13 +21,14 @@ pub mod windows_mf;
 #[cfg(target_os = "windows")]
 pub mod windows_wgc;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use thiserror::Error;
 
-use crate::VideoFrame;
+use crate::{GpuDevice, GpuFrame, VideoError, VideoFrame};
 
 /// Category of an OS screen-capture target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -180,11 +181,78 @@ pub enum CaptureError {
     UnsupportedPlatform,
 }
 
+/// A captured frame, in CPU memory or still on the GPU that captured it.
+#[derive(Debug, Clone)]
+pub enum CapturedFrame {
+    /// Frame in CPU memory (webcams, and screen capture outside Windows).
+    Cpu(VideoFrame),
+    /// Frame in GPU memory (Windows screen capture).
+    Gpu(GpuFrame),
+}
+
+impl CapturedFrame {
+    /// Frame width in pixels.
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Cpu(frame) => frame.width,
+            Self::Gpu(frame) => frame.width(),
+        }
+    }
+
+    /// Frame height in pixels.
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Cpu(frame) => frame.height,
+            Self::Gpu(frame) => frame.height(),
+        }
+    }
+
+    /// Presentation timestamp in microseconds.
+    pub fn pts_us(&self) -> u64 {
+        match self {
+            Self::Cpu(frame) => frame.pts_us,
+            Self::Gpu(frame) => frame.pts_us(),
+        }
+    }
+
+    /// The same frame with another presentation timestamp, e.g. to encode it once more.
+    pub fn with_pts_us(mut self, pts_us: u64) -> Self {
+        match &mut self {
+            Self::Cpu(frame) => frame.pts_us = pts_us,
+            Self::Gpu(frame) => frame.set_pts_us(pts_us),
+        }
+        self
+    }
+
+    /// The frame in CPU memory, copied there first if it is on the GPU.
+    ///
+    /// # Errors
+    /// [`VideoError::Gpu`] if that copy fails.
+    pub fn to_cpu(&self) -> Result<Cow<'_, VideoFrame>, VideoError> {
+        match self {
+            Self::Cpu(frame) => Ok(Cow::Borrowed(frame)),
+            Self::Gpu(frame) => frame.download_bgra().map(Cow::Owned),
+        }
+    }
+}
+
+impl From<VideoFrame> for CapturedFrame {
+    fn from(frame: VideoFrame) -> Self {
+        Self::Cpu(frame)
+    }
+}
+
+impl From<GpuFrame> for CapturedFrame {
+    fn from(frame: GpuFrame) -> Self {
+        Self::Gpu(frame)
+    }
+}
+
 /// Outcome of waiting for the newest captured frame on [`ScreenCaptureStream::recv_frame_timeout`].
 #[derive(Debug)]
 pub enum CaptureRecv {
     /// Fresh frame delivered by the OS capture backend.
-    Frame(VideoFrame),
+    Frame(CapturedFrame),
     /// No new frame arrived before the timeout (normal on damage-driven compositors when static).
     Timeout,
     /// Underlying capture stream stopped (window closed, portal revoked, or backend error).
@@ -195,7 +263,7 @@ pub enum CaptureRecv {
 pub trait CaptureStopHandle: Send {}
 
 struct LatestSlotState {
-    latest: Option<VideoFrame>,
+    latest: Option<CapturedFrame>,
     closed: bool,
     dropped_frames: u64,
 }
@@ -232,7 +300,8 @@ impl LatestCaptureSlot {
 
     /// Publishes the newest captured frame, displacing any older unread frame without holding the
     /// lock during deallocation.
-    pub fn push(&self, frame: VideoFrame) {
+    pub fn push(&self, frame: impl Into<CapturedFrame>) {
+        let frame = frame.into();
         let displaced = {
             let Ok(mut guard) = self.inner.0.lock() else {
                 return;
@@ -248,6 +317,14 @@ impl LatestCaptureSlot {
             prev
         };
         drop(displaced);
+    }
+
+    /// Counts a captured frame that had to be thrown away before it could be published.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn record_dropped_frame(&self) {
+        if let Ok(mut guard) = self.inner.0.lock() {
+            guard.dropped_frames = guard.dropped_frames.saturating_add(1);
+        }
     }
 
     /// Marks the capture stream closed and wakes any waiting encoder thread.
@@ -281,7 +358,8 @@ impl LatestCaptureSlot {
         }
     }
 
-    /// Number of captured frames overwritten before the encoder could consume them.
+    /// Number of captured frames thrown away, mostly overwritten before the encoder could
+    /// consume them.
     pub fn dropped_frames(&self) -> u64 {
         self.inner
             .0
@@ -291,13 +369,14 @@ impl LatestCaptureSlot {
     }
 }
 
-/// Active screen, window, or webcam capture session delivering [`VideoFrame`]s.
+/// Active screen, window, or webcam capture session delivering [`CapturedFrame`]s.
 ///
 /// Dropping [`VideoCaptureStream`] cleanly stops the OS capture worker and releases any active
 /// portal or camera session.
 pub struct VideoCaptureStream {
     info: CaptureSessionInfo,
     slot: LatestCaptureSlot,
+    gpu_device: Option<GpuDevice>,
     _stop: Box<dyn CaptureStopHandle>,
 }
 
@@ -316,8 +395,23 @@ impl VideoCaptureStream {
         Self {
             info,
             slot,
+            gpu_device: None,
             _stop: stop,
         }
+    }
+
+    /// Records the GPU that the stream's [`CapturedFrame::Gpu`] frames live on.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn with_gpu_device(mut self, device: GpuDevice) -> Self {
+        self.gpu_device = Some(device);
+        self
+    }
+
+    /// The GPU that captured frames stay on, for opening an encoder that reads them there
+    /// ([`FfmpegVideoEncoder::open_with_device`](crate::FfmpegVideoEncoder::open_with_device)).
+    /// `None` if this stream delivers its frames in CPU memory.
+    pub fn gpu_device(&self) -> Option<&GpuDevice> {
+        self.gpu_device.as_ref()
     }
 
     /// Returns metadata about the active capture source (dimensions, label, optional PID).
@@ -464,7 +558,7 @@ mod tests {
         assert_eq!(slot.dropped_frames(), 1);
 
         match slot.recv_timeout(Duration::from_millis(50)) {
-            CaptureRecv::Frame(frame) => assert_eq!(frame.pts_us, 200),
+            CaptureRecv::Frame(frame) => assert_eq!(frame.pts_us(), 200),
             other => panic!("expected newest frame, got {other:?}"),
         }
 

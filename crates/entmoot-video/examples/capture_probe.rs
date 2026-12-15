@@ -14,7 +14,8 @@
 use std::time::{Duration, Instant};
 
 use entmoot_video::{
-    CaptureConfig, CaptureRecv, PixelFormat, VideoFrame, list_capture_targets, start_screen_capture,
+    CaptureConfig, CaptureRecv, CapturedFrame, PixelFormat, VideoFrame, list_capture_targets,
+    start_screen_capture,
 };
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -68,21 +69,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let deadline = started + Duration::from_secs(seconds);
     let mut frames = 0u64;
     let mut size = None;
-    let mut last: Option<VideoFrame> = None;
+    let mut last: Option<CapturedFrame> = None;
     while Instant::now() < deadline {
         match stream.recv_frame_timeout(Duration::from_millis(100)) {
             CaptureRecv::Frame(frame) => {
                 frames += 1;
-                if size != Some((frame.width, frame.height)) {
+                if size != Some((frame.width(), frame.height())) {
+                    let cpu_frame = frame.to_cpu()?;
                     info!(
-                        width = frame.width,
-                        height = frame.height,
-                        format = ?frame.format,
-                        mean_luma = mean_luma(&frame),
+                        width = frame.width(),
+                        height = frame.height(),
+                        format = ?cpu_frame.format,
+                        on_gpu = matches!(frame, CapturedFrame::Gpu(_)),
+                        mean_luma = mean_luma(&cpu_frame),
                         at_ms = started.elapsed().as_millis() as u64,
                         "frame size"
                     );
-                    size = Some((frame.width, frame.height));
+                    size = Some((frame.width(), frame.height()));
                 }
                 last = Some(frame);
             }
@@ -102,7 +105,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "capture finished"
     );
     if let (Some(path), Some(frame)) = (bmp_path, last.as_ref()) {
-        write_bmp(&path, frame)?;
+        write_bmp(&path, &*frame.to_cpu()?)?;
         info!(%path, "saved last frame");
     }
     stream.stop();
