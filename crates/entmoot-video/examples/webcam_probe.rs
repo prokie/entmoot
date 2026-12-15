@@ -61,6 +61,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         match stream.recv_frame_timeout(Duration::from_millis(100)) {
             CaptureRecv::Frame(frame) => {
                 frames += 1;
+                let frame = frame.to_cpu()?;
                 let geom = (frame.width, frame.height, frame.format);
                 if last_geom != Some(geom) {
                     info!(

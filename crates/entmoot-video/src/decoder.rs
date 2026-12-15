@@ -76,7 +76,10 @@ impl FfmpegVideoDecoder {
     pub fn open(codec: VideoCodecId, prefer_hardware: bool) -> Result<Self, VideoError> {
         init_ffmpeg_logging();
 
-        if prefer_hardware && let Ok(dec) = Self::try_open_hw(codec) {
+        if prefer_hardware
+            && crate::hardware_enabled()
+            && let Ok(dec) = Self::try_open_hw(codec)
+        {
             info!(
                 ?codec,
                 backend = %dec.backend,

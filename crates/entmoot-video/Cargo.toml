@@ -40,6 +40,10 @@ windows = { version = "0.101.0", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+# `screen_encode_bench --live` reports CPU time (`GetProcessTimes`).
+windows = { version = "0.101.0", features = ["Win32_System_Threading"] }
+
 [build-dependencies]
 bindgen.workspace = true
 pkg-config.workspace = true

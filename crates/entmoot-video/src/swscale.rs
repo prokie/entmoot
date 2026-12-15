@@ -3,9 +3,11 @@
 use std::ffi::{CStr, c_int, c_void};
 use std::ptr::{self, NonNull};
 
-use tracing::debug;
+use tracing::{debug, warn};
 
+use crate::capture::CapturedFrame;
 use crate::ffi::{AvFrame, check_av, pixel_format_to_av, raw};
+use crate::gpu::Nv12Downloader;
 use crate::{VideoError, VideoFrame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,6 +295,10 @@ impl Drop for SwsConverter {
 /// The `SwsContext` is cached and rebuilt only when the sizes or formats change.
 pub struct Nv12Scaler {
     sws: SwsConverter,
+    /// Scales frames that are in GPU memory; created on the first one.
+    gpu: Option<Nv12Downloader>,
+    /// Set once scaling on the GPU has failed: GPU frames are then read back and scaled here.
+    gpu_failed: bool,
 }
 
 impl Default for Nv12Scaler {
@@ -306,7 +312,41 @@ impl Nv12Scaler {
     pub fn new() -> Self {
         Self {
             sws: SwsConverter::new(),
+            gpu: None,
+            gpu_failed: false,
         }
+    }
+
+    /// Like [`Self::to_nv12`], for a frame that may still be on the GPU that captured it. Such a
+    /// frame is scaled there, so that only the result is copied into CPU memory.
+    ///
+    /// # Errors
+    /// As [`Self::to_nv12`], or [`VideoError::Gpu`] if a GPU frame can't be read at all.
+    pub fn captured_to_nv12(
+        &mut self,
+        src: &CapturedFrame,
+        width: u32,
+        height: u32,
+    ) -> Result<VideoFrame, VideoError> {
+        if let CapturedFrame::Gpu(frame) = src
+            && !self.gpu_failed
+            && crate::gpu_input_enabled()
+        {
+            check_nv12_size(width, height)?;
+            let scaled = self
+                .gpu
+                .get_or_insert_with(|| Nv12Downloader::new(frame.device().clone()))
+                .download(frame, width, height);
+            match scaled {
+                Ok(out) => return Ok(out),
+                Err(e) => {
+                    warn!(error = %e, "scaling a captured frame on the GPU failed; using the CPU");
+                    self.gpu_failed = true;
+                    self.gpu = None;
+                }
+            }
+        }
+        self.to_nv12(&*src.to_cpu()?, width, height)
     }
 
     /// Returns `src` converted to a new `width` × `height` NV12 frame with the same timestamp.
@@ -322,11 +362,9 @@ impl Nv12Scaler {
         height: u32,
     ) -> Result<VideoFrame, VideoError> {
         src.validate()?;
-        let invalid_size = || VideoError::InvalidDimensions { width, height };
-        if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-            return Err(invalid_size());
-        }
-        let dst_stride = c_int::try_from(width).map_err(|_| invalid_size())?;
+        check_nv12_size(width, height)?;
+        let dst_stride =
+            c_int::try_from(width).map_err(|_| VideoError::InvalidDimensions { width, height })?;
 
         let mut src_data = [ptr::null::<u8>(); 4];
         let mut src_strides = [0 as c_int; 4];
@@ -366,6 +404,14 @@ impl Nv12Scaler {
         )?;
         Ok(out)
     }
+}
+
+/// Refuses output sizes that 4:2:0 chroma can't have.
+fn check_nv12_size(width: u32, height: u32) -> Result<(), VideoError> {
+    if width < 2 || height < 2 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(VideoError::InvalidDimensions { width, height });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -421,5 +467,24 @@ mod tests {
                 Err(VideoError::InvalidDimensions { .. })
             ));
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn captured_frames_the_gpu_cannot_scale_are_scaled_on_the_cpu() {
+        use crate::d3d11::tests::{test_device, upload};
+        let (Some(device), Some(other)) = (test_device(), test_device()) else {
+            return;
+        };
+        let mut scaler = Nv12Scaler::new();
+        let red = solid_bgra(640, 360, [0, 0, 255]);
+        // The scaler is set up on the first frame's device, which can't read the other's.
+        for device in [&device, &other, &device] {
+            let frame = CapturedFrame::from(upload(device, &red));
+            let out = scaler.captured_to_nv12(&frame, 320, 180).expect("convert");
+            assert_eq!((out.width, out.height, out.pts_us), (320, 180, 42));
+            assert!(out.planes[0][180 * 320 / 2].abs_diff(63) <= 2);
+        }
+        assert!(scaler.gpu_failed);
     }
 }

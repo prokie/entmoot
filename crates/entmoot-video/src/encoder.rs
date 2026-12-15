@@ -11,12 +11,14 @@ use bytes::Bytes;
 use entmoot_proto::media::VideoCodecId;
 use tracing::{debug, info, warn};
 
+use crate::capture::CapturedFrame;
 use crate::ffi::{
     AVERROR_EAGAIN, AVERROR_EOF, AvBufferRef, AvCodecContext, AvDictionary, AvFrame, AvPacket,
     check_av, init_ffmpeg_logging, pixel_format_to_av, raw,
 };
+use crate::gpu::{GpuDevice, GpuFrame, Nv12Converter};
 use crate::probe::EncoderBackendKind;
-use crate::swscale::{SwsConverter, SwsPlanes, SwsPlanesMut};
+use crate::swscale::{Nv12Scaler, SwsConverter, SwsPlanes, SwsPlanesMut};
 use crate::{EncodedVideoPacket, PixelFormat, VideoError, VideoFrame};
 
 /// Configuration for opening a [`VideoEncoder`] session.
@@ -120,12 +122,16 @@ impl VideoEncoderConfig {
     }
 }
 
-/// Time one [`VideoEncoder::encode`] call spent in each stage, for telemetry.
+/// Time one [`VideoEncoder::encode`] or [`VideoEncoder::encode_captured`] call spent in each
+/// stage, for telemetry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EncodeStageTimes {
-    /// Converting (or copying) the frame into the encoder's input pixel format on the CPU.
+    /// Converting (or copying) the frame into the encoder's input pixel format on the CPU,
+    /// including the copy out of GPU memory if it was captured there. For a frame converted on
+    /// the GPU only the time to issue the work, which the GPU then does as part of `encode`.
     pub convert: Duration,
-    /// Uploading the converted frame into GPU memory (zero for encoders that read CPU memory).
+    /// Uploading the converted frame into GPU memory (zero if it is there already, and for
+    /// encoders that read CPU memory).
     pub upload: Duration,
     /// Submitting the frame to the codec and collecting the packets it emits.
     pub encode: Duration,
@@ -136,7 +142,9 @@ pub trait VideoEncoder: Send {
     /// Bitstream codec produced by this encoder.
     fn codec(&self) -> VideoCodecId;
 
-    /// Human-readable backend identifier (e.g. `"hevc_vaapi (VA-API)"`).
+    /// Human-readable backend identifier (e.g. `"hevc_vaapi (VA-API)"`, or
+    /// `"h264_amf (AMF, GPU input)"` while captured frames go to the encoder without leaving the
+    /// GPU).
     fn backend_label(&self) -> String;
 
     /// True if running on dedicated GPU hardware.
@@ -166,6 +174,16 @@ pub trait VideoEncoder: Send {
         out: &mut Vec<EncodedVideoPacket>,
     ) -> Result<(), VideoError>;
 
+    /// Like [`Self::encode`], for a frame that may still be on the GPU that captured it. An
+    /// encoder that can read it there does; by default it is copied into CPU memory first.
+    fn encode_captured(
+        &mut self,
+        frame: &CapturedFrame,
+        out: &mut Vec<EncodedVideoPacket>,
+    ) -> Result<(), VideoError> {
+        self.encode(&*frame.to_cpu()?, out)
+    }
+
     /// Flushes any delayed packets out of the encoder pipeline at stream shutdown.
     fn flush(&mut self, out: &mut Vec<EncodedVideoPacket>) -> Result<(), VideoError>;
 
@@ -179,8 +197,8 @@ pub trait VideoEncoder: Send {
         Ok(())
     }
 
-    /// Stage times of the last successful [`Self::encode`] call (zero if the backend doesn't
-    /// measure them).
+    /// Stage times of the last successful [`Self::encode`] or [`Self::encode_captured`] call
+    /// (zero if the backend doesn't measure them).
     fn last_stage_times(&self) -> EncodeStageTimes {
         EncodeStageTimes::default()
     }
@@ -192,6 +210,37 @@ struct EncoderCandidate {
     backend: EncoderBackendKind,
     sw_pix_fmt: raw::AVPixelFormat,
     uses_vaapi_frames: bool,
+}
+
+impl EncoderCandidate {
+    /// Whether FFmpeg can hand this encoder Direct3D 11 textures. QuickSync only takes its own
+    /// surfaces, and the GPU conversion only makes 4:2:0.
+    fn reads_d3d11_frames(&self) -> bool {
+        matches!(
+            self.backend,
+            EncoderBackendKind::Nvenc | EncoderBackendKind::Amf
+        ) && self.sw_pix_fmt == raw::AVPixelFormat_AV_PIX_FMT_NV12
+    }
+}
+
+/// GPU memory that an encoder reads its frames from.
+struct HwInput {
+    /// Pool of surfaces the encoder was opened with.
+    frames_ctx: AvBufferRef,
+    /// Surface holding the frame to encode next.
+    frame: AvFrame,
+}
+
+impl HwInput {
+    /// Replaces `self.frame` with an unused surface from the pool.
+    fn take_surface(&mut self) -> Result<(), VideoError> {
+        self.frame.unref();
+        // SAFETY: `frames_ctx` is an initialized frame pool and `frame` an empty frame.
+        let rc =
+            unsafe { raw::av_hwframe_get_buffer(self.frames_ctx.as_ptr(), self.frame.as_ptr(), 0) };
+        check_av(rc, "av_hwframe_get_buffer")?;
+        Ok(())
+    }
 }
 
 fn encoder_candidates(
@@ -337,11 +386,17 @@ pub struct FfmpegVideoEncoder {
     backend: EncoderBackendKind,
     ffmpeg_name: &'static str,
     ctx: AvCodecContext,
-    _hw_device_ctx: Option<AvBufferRef>,
-    hw_frames_ctx: Option<AvBufferRef>,
+    /// Set for encoders that read GPU memory; frames in CPU memory are uploaded into it.
+    hw_input: Option<HwInput>,
+    /// Fills `hw_input` with captured frames that are on the GPU already. `None` if the encoder
+    /// can't read that GPU's frames, which are then copied into CPU memory.
+    gpu: Option<Nv12Converter>,
+    /// Shrinks GPU frames to NV12 before they are copied into CPU memory, when `gpu` is `None`:
+    /// less to copy, and nothing left to convert. `None` for 4:4:4, which needs every pixel's
+    /// colour.
+    nv12_scaler: Option<Nv12Scaler>,
     sw_pix_fmt: raw::AVPixelFormat,
     sw_frame: AvFrame,
-    hw_frame: Option<AvFrame>,
     packet: AvPacket,
     sws: SwsConverter,
     next_frame_idx: i64,
@@ -356,14 +411,26 @@ impl FfmpegVideoEncoder {
     /// Opens the best available encoder matching `cfg`, probing hardware backends first when
     /// `cfg.prefer_hardware` is true and falling back cleanly to CPU software encoding.
     pub fn open(cfg: VideoEncoderConfig) -> Result<Self, VideoError> {
+        Self::open_with_device(cfg, None)
+    }
+
+    /// Like [`Self::open`], for encoding frames captured on `device` (see
+    /// [`VideoCaptureStream::gpu_device`](crate::VideoCaptureStream::gpu_device)). If the encoder
+    /// can read them there, [`VideoEncoder::encode_captured`] leaves them in GPU memory.
+    pub fn open_with_device(
+        cfg: VideoEncoderConfig,
+        device: Option<GpuDevice>,
+    ) -> Result<Self, VideoError> {
         init_ffmpeg_logging();
         cfg.validate()?;
+        let device = device.filter(|_| crate::gpu_input_enabled());
 
-        let candidates = encoder_candidates(cfg.codec, cfg.chroma_444, cfg.prefer_hardware);
+        let prefer_hardware = cfg.prefer_hardware && crate::hardware_enabled();
+        let candidates = encoder_candidates(cfg.codec, cfg.chroma_444, prefer_hardware);
         let mut last_err = None;
 
         for candidate in candidates {
-            match Self::try_open_candidate(cfg, &candidate) {
+            match Self::try_open_candidate(cfg, &candidate, device.as_ref()) {
                 Ok(enc) => {
                     info!(
                         codec = ?cfg.codec,
@@ -374,6 +441,7 @@ impl FfmpegVideoEncoder {
                         fps = cfg.fps_num,
                         bitrate_kbps = cfg.bitrate_kbps,
                         chroma_444 = cfg.chroma_444,
+                        gpu_input = enc.gpu.is_some(),
                         "opened video encoder"
                     );
                     return Ok(enc);
@@ -408,19 +476,35 @@ impl FfmpegVideoEncoder {
         &self.unrecognized_options
     }
 
+    /// Opens `cand`, reading frames of `device` if it can, or else frames in CPU memory.
     fn try_open_candidate(
         cfg: VideoEncoderConfig,
         cand: &EncoderCandidate,
+        device: Option<&GpuDevice>,
     ) -> Result<Self, VideoError> {
         if cand.ffmpeg_name == "libsvtav1" && !svt_av1_streams_in_real_time() {
             return Err(VideoError::NoEncoderAvailable(cfg.codec));
         }
-        Self::open_candidate(cfg, cand)
+        let Some(device) = device.filter(|d| cand.reads_d3d11_frames() && d.has_video_processor())
+        else {
+            return Self::open_candidate(cfg, cand, None);
+        };
+        Self::open_candidate(cfg, cand, Some(device)).or_else(|gpu_error| {
+            // Says nothing if the encoder itself is missing.
+            let enc = Self::open_candidate(cfg, cand, None)?;
+            warn!(
+                ffmpeg_name = cand.ffmpeg_name,
+                error = %gpu_error,
+                "encoder can't read captured frames on the GPU; they go through the CPU"
+            );
+            Ok(enc)
+        })
     }
 
     fn open_candidate(
         cfg: VideoEncoderConfig,
         cand: &EncoderCandidate,
+        device: Option<&GpuDevice>,
     ) -> Result<Self, VideoError> {
         let c_name =
             CString::new(cand.ffmpeg_name).map_err(|_| VideoError::InvalidConfig("codec name"))?;
@@ -455,15 +539,14 @@ impl FfmpegVideoEncoder {
             raw_ctx.color_range = raw::AVColorRange_AVCOL_RANGE_MPEG;
             raw_ctx.pix_fmt = if cand.uses_vaapi_frames {
                 raw::AVPixelFormat_AV_PIX_FMT_VAAPI
+            } else if device.is_some() {
+                raw::AVPixelFormat_AV_PIX_FMT_D3D11
             } else {
                 cand.sw_pix_fmt
             };
         }
 
-        let mut hw_device_ctx = None;
-        let mut hw_frames_ctx = None;
-
-        if cand.uses_vaapi_frames {
+        let frames_ctx = if cand.uses_vaapi_frames {
             let dev = AvBufferRef::create_hw_device(
                 raw::AVHWDeviceType_AV_HWDEVICE_TYPE_VAAPI,
                 Some("/dev/dri/renderD128"),
@@ -486,10 +569,22 @@ impl FfmpegVideoEncoder {
                 let rc = raw::av_hwframe_ctx_init(frames_ref.as_ptr());
                 check_av(rc, "av_hwframe_ctx_init")?;
             }
-            ctx.as_mut().hw_frames_ctx = frames_ref.clone_raw_ref()?;
-            hw_device_ctx = Some(dev);
-            hw_frames_ctx = Some(frames_ref);
-        }
+            Some(frames_ref)
+        } else if let Some(device) = device {
+            Some(device.create_nv12_frames(cfg.width, cfg.height)?)
+        } else {
+            None
+        };
+        let hw_input = match frames_ctx {
+            Some(frames_ctx) => {
+                ctx.as_mut().hw_frames_ctx = frames_ctx.clone_raw_ref()?;
+                Some(HwInput {
+                    frames_ctx,
+                    frame: AvFrame::alloc()?,
+                })
+            }
+            None => None,
+        };
 
         let mut opts = AvDictionary::new();
         configure_backend_options(
@@ -522,11 +617,6 @@ impl FfmpegVideoEncoder {
         }
         sw_frame.alloc_buffer(32)?;
 
-        let hw_frame = if cand.uses_vaapi_frames {
-            Some(AvFrame::alloc()?)
-        } else {
-            None
-        };
         let packet = AvPacket::alloc()?;
 
         Ok(Self {
@@ -535,11 +625,13 @@ impl FfmpegVideoEncoder {
             backend: cand.backend,
             ffmpeg_name: cand.ffmpeg_name,
             ctx,
-            _hw_device_ctx: hw_device_ctx,
-            hw_frames_ctx,
+            hw_input,
+            gpu: device.cloned().map(Nv12Converter::new),
+            nv12_scaler: (cand.sw_pix_fmt != raw::AVPixelFormat_AV_PIX_FMT_YUV444P
+                && crate::gpu_input_enabled())
+            .then(Nv12Scaler::new),
             sw_pix_fmt: cand.sw_pix_fmt,
             sw_frame,
-            hw_frame,
             packet,
             sws: SwsConverter::new(),
             next_frame_idx: 0,
@@ -548,6 +640,84 @@ impl FfmpegVideoEncoder {
             unrecognized_options,
             last_stage_times: EncodeStageTimes::default(),
         })
+    }
+
+    /// Replaces the encoder with a new one for `cfg` that continues the stream with a keyframe.
+    fn reopen(&mut self, cfg: VideoEncoderConfig) -> Result<(), VideoError> {
+        let device = self.gpu.as_ref().map(Nv12Converter::device);
+        let mut reopened = Self::try_open_candidate(cfg, &self.candidate, device)?;
+        reopened.next_frame_idx = self.next_frame_idx;
+        reopened.force_keyframe = true;
+        *self = reopened;
+        Ok(())
+    }
+
+    /// Encodes a captured frame without it leaving the GPU.
+    fn encode_gpu_frame(
+        &mut self,
+        frame: &GpuFrame,
+        out: &mut Vec<EncodedVideoPacket>,
+    ) -> Result<(), VideoError> {
+        let (Some(converter), Some(hw)) = (self.gpu.as_mut(), self.hw_input.as_mut()) else {
+            return Err(VideoError::InvalidConfig("encoder has no GPU input"));
+        };
+        let started = Instant::now();
+        hw.take_surface()?;
+        converter.convert_into_hw_frame(frame, &hw.frame, self.cfg.width, self.cfg.height)?;
+        let converted = Instant::now();
+        self.submit(frame.pts_us(), out)?;
+        self.last_stage_times = EncodeStageTimes {
+            convert: converted - started,
+            upload: Duration::ZERO,
+            encode: converted.elapsed(),
+        };
+        Ok(())
+    }
+
+    /// Switches to encoding from CPU memory for the rest of the stream, after `error`.
+    fn stop_gpu_input(&mut self, error: &VideoError) {
+        warn!(
+            error = %error,
+            ffmpeg_name = self.ffmpeg_name,
+            "encoding captured frames on the GPU failed; they go through the CPU from now on"
+        );
+        self.gpu = None;
+        if let Err(e) = self.reopen(self.cfg) {
+            // The open encoder can still be given CPU frames, by uploading them.
+            warn!(error = %e, "failed to reopen video encoder without GPU input");
+        }
+    }
+
+    /// Sends the prepared input frame (`hw_input`'s, or else `sw_frame`), captured at `pts_us`,
+    /// to the encoder and collects finished packets into `out`.
+    fn submit(&mut self, pts_us: u64, out: &mut Vec<EncodedVideoPacket>) -> Result<(), VideoError> {
+        // Nothing is committed until the encoder takes the frame, so a failed send keeps a
+        // pending keyframe request for the next frame.
+        let frame_pts = self.next_frame_idx;
+        let input = match self.hw_input.as_mut() {
+            Some(hw) => &mut hw.frame,
+            None => &mut self.sw_frame,
+        };
+        set_frame_type(input.as_mut(), frame_pts, self.force_keyframe);
+        let input = input.as_ptr();
+
+        // SAFETY: `input` is a frame owned by `self` in the context's `pix_fmt`; FFmpeg takes
+        // its own reference to it.
+        let mut send_rc = unsafe { raw::avcodec_send_frame(self.ctx.as_ptr(), input) };
+        if send_rc == AVERROR_EAGAIN {
+            // The encoder wants its finished packets read before it takes another frame.
+            self.drain_packets(out)?;
+            // SAFETY: As above; the rejected send took no reference.
+            send_rc = unsafe { raw::avcodec_send_frame(self.ctx.as_ptr(), input) };
+        }
+        if let Err(e) = check_av(send_rc, "avcodec_send_frame") {
+            warn!(error = %e, backend = %self.backend, "video encoder rejected frame");
+            return Err(e);
+        }
+        self.next_frame_idx += 1;
+        self.force_keyframe = false;
+        self.pending_pts_us.push_back((frame_pts, pts_us));
+        self.drain_packets(out)
     }
 
     fn copy_or_convert_into_sw_frame(&mut self, frame: &VideoFrame) -> Result<(), VideoError> {
@@ -635,7 +805,12 @@ impl VideoEncoder for FfmpegVideoEncoder {
     }
 
     fn backend_label(&self) -> String {
-        format!("{} ({})", self.ffmpeg_name, self.backend)
+        let input = if self.gpu.is_some() {
+            ", GPU input"
+        } else {
+            ""
+        };
+        format!("{} ({}{input})", self.ffmpeg_name, self.backend)
     }
 
     fn is_hardware(&self) -> bool {
@@ -668,10 +843,7 @@ impl VideoEncoder for FfmpegVideoEncoder {
 
         // Backends such as VA-API, libx265, libsvtav1, AMF, and QSV ignore post-open `bit_rate`
         // changes; reopen the active candidate at the new bitrate and start a fresh IDR GOP.
-        let mut reopened = Self::try_open_candidate(new_cfg, &self.candidate)?;
-        reopened.next_frame_idx = self.next_frame_idx;
-        reopened.force_keyframe = true;
-        *self = reopened;
+        self.reopen(new_cfg)?;
         info!(
             codec = ?self.cfg.codec,
             ffmpeg_name = self.ffmpeg_name,
@@ -693,10 +865,7 @@ impl VideoEncoder for FfmpegVideoEncoder {
         new_cfg.validate()?;
 
         // No backend changes frame size in place: start a fresh encoder and IDR GOP.
-        let mut reopened = Self::try_open_candidate(new_cfg, &self.candidate)?;
-        reopened.next_frame_idx = self.next_frame_idx;
-        reopened.force_keyframe = true;
-        *self = reopened;
+        self.reopen(new_cfg)?;
         info!(
             codec = ?self.cfg.codec,
             ffmpeg_name = self.ffmpeg_name,
@@ -717,55 +886,49 @@ impl VideoEncoder for FfmpegVideoEncoder {
         self.copy_or_convert_into_sw_frame(frame)?;
         let converted = Instant::now();
         let mut uploaded = converted;
-
-        // Nothing is committed until the encoder takes the frame, so a failed upload or send
-        // keeps a pending keyframe request for the next frame.
-        let frame_pts = self.next_frame_idx;
-        let force_idr = self.force_keyframe;
-        set_frame_type(self.sw_frame.as_mut(), frame_pts, force_idr);
-
-        let input = if let (Some(hw_frames), Some(hw_frame)) =
-            (self.hw_frames_ctx.as_ref(), self.hw_frame.as_mut())
-        {
-            hw_frame.unref();
-            // SAFETY: Allocates a GPU surface from `hw_frames` and uploads `sw_frame` into VRAM.
-            let get_rc =
-                unsafe { raw::av_hwframe_get_buffer(hw_frames.as_ptr(), hw_frame.as_ptr(), 0) };
-            check_av(get_rc, "av_hwframe_get_buffer")?;
-            let xfer_rc = unsafe {
-                raw::av_hwframe_transfer_data(hw_frame.as_ptr(), self.sw_frame.as_ptr(), 0)
+        if let Some(hw) = self.hw_input.as_mut() {
+            hw.take_surface()?;
+            // SAFETY: Uploads the software frame into the surface, which has the same size and
+            // the pool's software format.
+            let rc = unsafe {
+                raw::av_hwframe_transfer_data(hw.frame.as_ptr(), self.sw_frame.as_ptr(), 0)
             };
-            check_av(xfer_rc, "av_hwframe_transfer_data")?;
+            check_av(rc, "av_hwframe_transfer_data")?;
             uploaded = Instant::now();
-            set_frame_type(hw_frame.as_mut(), frame_pts, force_idr);
-            hw_frame.as_ptr()
-        } else {
-            self.sw_frame.as_ptr()
-        };
-
-        // SAFETY: `input` is the VA-API surface uploaded above or the software frame, matching
-        // `self.ctx.pix_fmt`; FFmpeg takes its own reference to it.
-        let mut send_rc = unsafe { raw::avcodec_send_frame(self.ctx.as_ptr(), input) };
-        if send_rc == AVERROR_EAGAIN {
-            // The encoder wants its finished packets read before it takes another frame.
-            self.drain_packets(out)?;
-            // SAFETY: As above; the rejected send took no reference.
-            send_rc = unsafe { raw::avcodec_send_frame(self.ctx.as_ptr(), input) };
         }
-        if let Err(e) = check_av(send_rc, "avcodec_send_frame") {
-            warn!(error = %e, backend = %self.backend, "video encoder rejected frame");
-            return Err(e);
-        }
-        self.next_frame_idx += 1;
-        self.force_keyframe = false;
-        self.pending_pts_us.push_back((frame_pts, frame.pts_us));
 
-        self.drain_packets(out)?;
+        self.submit(frame.pts_us, out)?;
         self.last_stage_times = EncodeStageTimes {
             convert: converted - started,
             upload: uploaded - converted,
             encode: uploaded.elapsed(),
         };
+        Ok(())
+    }
+
+    fn encode_captured(
+        &mut self,
+        frame: &CapturedFrame,
+        out: &mut Vec<EncodedVideoPacket>,
+    ) -> Result<(), VideoError> {
+        let gpu_frame = match frame {
+            CapturedFrame::Cpu(frame) => return self.encode(frame, out),
+            CapturedFrame::Gpu(frame) => frame,
+        };
+        if self.gpu.is_some() {
+            match self.encode_gpu_frame(gpu_frame, out) {
+                Ok(()) => return Ok(()),
+                Err(e) => self.stop_gpu_input(&e),
+            }
+        }
+        let started = Instant::now();
+        let downloaded = match self.nv12_scaler.as_mut() {
+            Some(scaler) => scaler.captured_to_nv12(frame, self.cfg.width, self.cfg.height)?,
+            None => gpu_frame.download_bgra()?,
+        };
+        let read_back = started.elapsed();
+        self.encode(&downloaded, out)?;
+        self.last_stage_times.convert += read_back;
         Ok(())
     }
 
@@ -869,7 +1032,7 @@ fn check_svt_av1_real_time() -> Result<bool, VideoError> {
         sw_pix_fmt: raw::AVPixelFormat_AV_PIX_FMT_YUV420P,
         uses_vaapi_frames: false,
     };
-    let mut enc = FfmpegVideoEncoder::open_candidate(cfg, &cand)?;
+    let mut enc = FfmpegVideoEncoder::open_candidate(cfg, &cand, None)?;
     let mut out = Vec::new();
     for idx in 0..2 {
         if idx == 1 {
@@ -1102,5 +1265,175 @@ mod tests {
         assert!(pending.is_empty());
         // Unknown frame: derived from the codec pts (frame 60 at 60 fps is 1 s).
         assert_eq!(packet_capture_pts_us(&mut pending, 60, 60), 1_000_000);
+    }
+}
+
+/// Encoding frames that are in GPU memory. Each test does nothing on machines without a GPU, or
+/// whose hardware encoders can't read its frames.
+#[cfg(all(test, target_os = "windows"))]
+mod gpu_input_tests {
+    use super::*;
+    use crate::d3d11::tests::{solid_bgra, test_device, upload};
+    use crate::tests::HW_VIDEO_TEST_LOCK;
+    use crate::{FfmpegVideoDecoder, VideoDecoder};
+
+    const WHITE: ([u8; 4], [u8; 3]) = ([255, 255, 255, 255], [235, 128, 128]);
+    const RED: ([u8; 4], [u8; 3]) = ([0, 0, 255, 255], [63, 102, 240]);
+    const BLUE: ([u8; 4], [u8; 3]) = ([255, 0, 0, 255], [32, 240, 118]);
+
+    /// An encoder together with a decoder that checks what it produces.
+    struct Stream {
+        enc: FfmpegVideoEncoder,
+        dec: FfmpegVideoDecoder,
+        next_pts_us: u64,
+    }
+
+    impl Stream {
+        fn config(codec: VideoCodecId) -> VideoEncoderConfig {
+            VideoEncoderConfig {
+                width: 640,
+                height: 360,
+                bitrate_kbps: 4_000,
+                ..VideoEncoderConfig::preset_1080p60(codec)
+            }
+        }
+
+        /// `None` if this machine can't encode or decode `cfg`.
+        fn open(device: &GpuDevice, cfg: VideoEncoderConfig) -> Option<Self> {
+            Some(Self {
+                enc: FfmpegVideoEncoder::open_with_device(cfg, Some(device.clone())).ok()?,
+                dec: FfmpegVideoDecoder::open(cfg.codec, false).ok()?,
+                next_pts_us: 1_000,
+            })
+        }
+
+        /// Opens a stream for every codec that has a hardware encoder able to read `device`'s
+        /// frames, which it must then do.
+        fn open_all(device: &GpuDevice) -> Vec<Self> {
+            let streams: Vec<_> = [VideoCodecId::H264, VideoCodecId::Hevc, VideoCodecId::Av1]
+                .into_iter()
+                .filter_map(|codec| Self::open(device, Self::config(codec)))
+                .filter(|s| s.enc.candidate.reads_d3d11_frames() && crate::gpu_input_enabled())
+                .collect();
+            for stream in &streams {
+                let label = stream.enc.backend_label();
+                assert!(stream.reads_gpu_frames(), "{label} has no GPU input");
+            }
+            streams
+        }
+
+        fn reads_gpu_frames(&self) -> bool {
+            self.enc.backend_label().contains("GPU input")
+        }
+
+        /// Encodes `frame`, checks that its packet comes out at once and decodes to a `want`
+        /// (Y, Cb, Cr) picture of the encoder's size, and returns whether it is a keyframe.
+        fn send(&mut self, frame: impl Into<CapturedFrame>, want: [u8; 3]) -> bool {
+            let name = self.enc.ffmpeg_name();
+            let pts_us = self.next_pts_us;
+            self.next_pts_us += 16_667;
+
+            let mut packets = Vec::new();
+            self.enc
+                .encode_captured(&frame.into().with_pts_us(pts_us), &mut packets)
+                .expect("encode");
+            assert_eq!(
+                packets.len(),
+                1,
+                "{name}: one packet per frame, without delay"
+            );
+            assert_eq!(packets[0].pts_us, pts_us, "{name}");
+
+            let (width, height) = (self.enc.cfg.width, self.enc.cfg.height);
+            let mut pictures = Vec::new();
+            self.dec.set_display_dimensions(width, height);
+            self.dec
+                .decode(&packets[0].data, pts_us, &mut pictures)
+                .expect("decode");
+            let picture = pictures.pop().expect("a decoded picture");
+            assert_eq!((picture.width, picture.height), (width, height), "{name}");
+            let (w, h) = (picture.strides[0], picture.height as usize);
+            let uv = picture.strides[1] * (h / 4) + w / 2;
+            let got = [
+                picture.planes[0][w * (h / 2) + w / 2],
+                picture.planes[1][uv],
+                picture.planes[1][uv + 1],
+            ];
+            assert!(
+                got.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 4),
+                "{name}: decoded {got:?}, want {want:?}"
+            );
+            packets[0].is_keyframe
+        }
+    }
+
+    #[test]
+    fn gpu_frames_are_encoded_without_delay_and_keep_their_colours() {
+        let _hw_guard = HW_VIDEO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(device) = test_device() else { return };
+        for mut stream in Stream::open_all(&device) {
+            // Larger than the encoded size, so the GPU scales as well.
+            let gpu = |bgra| upload(&device, &solid_bgra(1280, 720, bgra));
+            let red = gpu(RED.0);
+            assert!(stream.send(gpu(WHITE.0), WHITE.1), "starts with a keyframe");
+            assert!(!stream.send(red.clone(), RED.1));
+            // A viewer joining a static screen: the same frame again, as a keyframe.
+            stream.enc.request_keyframe();
+            assert!(stream.send(red, RED.1));
+            assert!(!stream.send(gpu(BLUE.0), BLUE.1));
+            // Frames in CPU memory are uploaded.
+            assert!(!stream.send(solid_bgra(640, 360, WHITE.0), WHITE.1));
+            assert!(stream.reads_gpu_frames());
+        }
+    }
+
+    #[test]
+    fn encoders_that_read_cpu_memory_get_the_same_picture() {
+        let Some(device) = test_device() else { return };
+        for chroma_444 in [false, true] {
+            let cfg = VideoEncoderConfig {
+                chroma_444,
+                prefer_hardware: false,
+                ..Stream::config(VideoCodecId::H264)
+            };
+            let Some(mut stream) = Stream::open(&device, cfg) else {
+                continue;
+            };
+            assert!(!stream.reads_gpu_frames());
+            assert!(stream.send(upload(&device, &solid_bgra(1280, 720, RED.0)), RED.1));
+            assert!(!stream.send(upload(&device, &solid_bgra(1280, 720, BLUE.0)), BLUE.1));
+        }
+    }
+
+    #[test]
+    fn changing_bitrate_or_size_keeps_gpu_input() {
+        let _hw_guard = HW_VIDEO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(device) = test_device() else { return };
+        for mut stream in Stream::open_all(&device) {
+            let red = upload(&device, &solid_bgra(800, 600, RED.0));
+            assert!(stream.send(red.clone(), RED.1));
+            stream.enc.set_bitrate_kbps(6_000).expect("set bitrate");
+            stream.send(red.clone(), RED.1);
+            assert!(stream.reads_gpu_frames());
+            stream.enc.set_dimensions(800, 600).expect("set dimensions");
+            assert!(stream.send(red, RED.1), "a new size starts with a keyframe");
+            assert!(stream.reads_gpu_frames());
+        }
+    }
+
+    #[test]
+    fn a_frame_the_gpu_cannot_convert_moves_the_stream_to_the_cpu() {
+        let _hw_guard = HW_VIDEO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (Some(device), Some(other)) = (test_device(), test_device()) else {
+            return;
+        };
+        for mut stream in Stream::open_all(&device) {
+            assert!(stream.send(upload(&device, &solid_bgra(640, 360, WHITE.0)), WHITE.1));
+            // The encoder's device can't read another device's texture.
+            let foreign = upload(&other, &solid_bgra(640, 360, RED.0));
+            assert!(stream.send(foreign, RED.1), "continues with a keyframe");
+            assert!(!stream.reads_gpu_frames());
+            assert!(!stream.send(upload(&device, &solid_bgra(640, 360, BLUE.0)), BLUE.1));
+        }
     }
 }

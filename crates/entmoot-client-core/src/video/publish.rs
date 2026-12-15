@@ -13,7 +13,7 @@ use entmoot_audio::{
 use entmoot_proto::media::{VideoCodecId, VideoFrameHeader, VideoGopHeader};
 use entmoot_proto::wire::VideoStreamKind;
 use entmoot_video::{
-    CaptureRecv, EncodedVideoPacket, Nv12Scaler, VideoCaptureStream, VideoEncoder, VideoFrame,
+    CaptureRecv, CapturedFrame, EncodedVideoPacket, Nv12Scaler, VideoCaptureStream, VideoEncoder,
 };
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::task::JoinHandle as TokioJoinHandle;
@@ -77,7 +77,8 @@ enum PublishCmd {
 struct SharedPublishState {
     track_id: u32,
     codec: VideoCodecId,
-    backend_label: String,
+    /// Changes if the encoder has to switch how it takes frames.
+    backend_label: std::sync::Mutex<String>,
     /// Current encoded size; changes when the captured window is resized.
     width: AtomicU32,
     height: AtomicU32,
@@ -128,7 +129,12 @@ impl VideoPublishControl {
         VideoPublishTelemetry {
             track_id: self.shared.track_id,
             codec: self.shared.codec,
-            backend_label: self.shared.backend_label.clone(),
+            backend_label: self
+                .shared
+                .backend_label
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
             width: self.shared.width.load(Ordering::Relaxed),
             height: self.shared.height.load(Ordering::Relaxed),
             target_fps: self.shared.target_fps,
@@ -196,7 +202,7 @@ impl VideoPublishEngine {
         let shared = Arc::new(SharedPublishState {
             track_id: params.video_track_id,
             codec,
-            backend_label: backend_label.clone(),
+            backend_label: std::sync::Mutex::new(backend_label.clone()),
             width: AtomicU32::new(params.width),
             height: AtomicU32::new(params.height),
             max_width: params.max_width,
@@ -251,7 +257,7 @@ impl VideoPublishEngine {
 
         // 3. Local preview worker: downscales captured frames to NV12 off the encode thread.
         let preview_slot = VideoFrameSlot::new();
-        let (preview_tx, preview_rx) = std_mpsc::sync_channel::<Arc<VideoFrame>>(1);
+        let (preview_tx, preview_rx) = std_mpsc::sync_channel::<Arc<CapturedFrame>>(1);
         let worker_slot = preview_slot.clone();
         let track_id = params.video_track_id;
         let preview_thread = thread::Builder::new()
@@ -440,12 +446,12 @@ impl ResizeDebouncer {
 /// Hands captured frames to the preview worker, at most once per [`PREVIEW_MIN_INTERVAL`] and
 /// never blocking: a frame is skipped while the worker is still busy with the previous one.
 struct PreviewFeed {
-    tx: std_mpsc::SyncSender<Arc<VideoFrame>>,
+    tx: std_mpsc::SyncSender<Arc<CapturedFrame>>,
     last_sent: Option<Instant>,
 }
 
 impl PreviewFeed {
-    fn new(tx: std_mpsc::SyncSender<Arc<VideoFrame>>) -> Self {
+    fn new(tx: std_mpsc::SyncSender<Arc<CapturedFrame>>) -> Self {
         Self {
             tx,
             last_sent: None,
@@ -453,7 +459,7 @@ impl PreviewFeed {
     }
 
     /// Returns whether `frame` was handed over.
-    fn offer(&mut self, frame: &Arc<VideoFrame>) -> bool {
+    fn offer(&mut self, frame: &Arc<CapturedFrame>) -> bool {
         if self
             .last_sent
             .is_some_and(|at| at.elapsed() < PREVIEW_MIN_INTERVAL)
@@ -473,7 +479,11 @@ impl PreviewFeed {
 ///
 /// Conversion is skipped while nothing reads `slot` (e.g. the voice stage isn't shown), and the
 /// worker stops for good on the first conversion error. It exits when the encode thread ends.
-fn run_preview_loop(rx: std_mpsc::Receiver<Arc<VideoFrame>>, slot: VideoFrameSlot, track_id: u32) {
+fn run_preview_loop(
+    rx: std_mpsc::Receiver<Arc<CapturedFrame>>,
+    slot: VideoFrameSlot,
+    track_id: u32,
+) {
     let mut scaler = Nv12Scaler::new();
     let mut seen_reads = None;
     while let Ok(frame) = rx.recv() {
@@ -484,12 +494,12 @@ fn run_preview_loop(rx: std_mpsc::Receiver<Arc<VideoFrame>>, slot: VideoFrameSlo
         seen_reads = Some(reads);
 
         let (width, height) = compute_encode_dimensions(
-            frame.width,
-            frame.height,
+            frame.width(),
+            frame.height(),
             PREVIEW_MAX_WIDTH,
             PREVIEW_MAX_HEIGHT,
         );
-        match scaler.to_nv12(&frame, width, height) {
+        match scaler.captured_to_nv12(&frame, width, height) {
             Ok(nv12) => {
                 slot.publish(nv12);
             }
@@ -517,10 +527,10 @@ fn run_video_encode_loop(
     let mut frames_received: u64 = 0;
     // Newest captured frame not encoded yet (held back by `pacer`), with the instant
     // it arrived. A newer capture replaces it.
-    let mut pending: Option<(VideoFrame, Instant)> = None;
+    let mut pending: Option<(CapturedFrame, Instant)> = None;
     // Last encoded frame, kept (not cloned) so a static screen can be re-encoded as an IDR.
     // Shared with the preview worker, which may still hold it briefly.
-    let mut last_encoded: Option<(Arc<VideoFrame>, Instant)> = None;
+    let mut last_encoded: Option<(Arc<CapturedFrame>, Instant)> = None;
     let mut encoded_out: Vec<EncodedVideoPacket> = Vec::with_capacity(4);
     let mut resize = ResizeDebouncer::new((
         shared.width.load(Ordering::Relaxed),
@@ -557,8 +567,8 @@ fn run_video_encode_loop(
                     .store(frames_received + dropped, Ordering::Relaxed);
                 resize.observe(
                     compute_encode_dimensions(
-                        frame.width,
-                        frame.height,
+                        frame.width(),
+                        frame.height(),
                         shared.max_width,
                         shared.max_height,
                     ),
@@ -613,10 +623,10 @@ fn run_video_encode_loop(
             // re-encode the last frame so a newly joined viewer gets an IDR. Its timestamp
             // advances from the capture clock by the time since that frame arrived.
             last_encoded.take().map(|(frame, arrived_at)| {
-                // Copies the frame only if the preview worker still holds it.
-                let mut frame = Arc::unwrap_or_clone(frame);
                 let elapsed_us = u64::try_from(arrived_at.elapsed().as_micros()).unwrap_or(0);
-                frame.pts_us = frame.pts_us.saturating_add(elapsed_us);
+                let pts_us = frame.pts_us().saturating_add(elapsed_us);
+                // Copies a frame in CPU memory only if the preview worker still holds it.
+                let frame = Arc::unwrap_or_clone(frame).with_pts_us(pts_us);
                 (frame, Instant::now())
             })
         } else {
@@ -643,7 +653,7 @@ fn run_video_encode_loop(
 
         encoded_out.clear();
         let encode_started = Instant::now();
-        let encode_result = encoder.encode(&frame, &mut encoded_out);
+        let encode_result = encoder.encode_captured(&frame, &mut encoded_out);
         let frame = Arc::new(frame);
         if let Some(feed) = preview.as_mut() {
             let _ = feed.offer(&frame);
@@ -656,6 +666,13 @@ fn run_video_encode_loop(
                 update_average_us(&shared.convert_avg_us, times.convert);
                 update_average_us(&shared.upload_avg_us, times.upload);
                 update_average_us(&shared.encode_avg_us, times.encode);
+                // An encoder that was reopened, perhaps without GPU input, starts over with one.
+                if encoded_out.iter().any(|packet| packet.is_keyframe) {
+                    *shared
+                        .backend_label
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = encoder.backend_label();
+                }
                 if !forward_packets(&mut encoded_out, resize.current, &pkt_tx, &shared) {
                     return;
                 }
@@ -873,7 +890,9 @@ mod tests {
     use std::sync::Mutex;
 
     use bytes::Bytes;
-    use entmoot_video::{CaptureSessionInfo, CaptureStopHandle, LatestCaptureSlot, VideoError};
+    use entmoot_video::{
+        CaptureSessionInfo, CaptureStopHandle, LatestCaptureSlot, VideoError, VideoFrame,
+    };
 
     use super::*;
 
@@ -895,7 +914,7 @@ mod tests {
         Arc::new(SharedPublishState {
             track_id: 7,
             codec: VideoCodecId::H264,
-            backend_label: "recording".into(),
+            backend_label: Mutex::new("recording".into()),
             width: AtomicU32::new(width),
             height: AtomicU32::new(height),
             max_width: max.0,
@@ -1282,7 +1301,7 @@ mod tests {
             }
             slot.generation()
         };
-        let capture = |pts| Arc::new(VideoFrame::new_bgra(2560, 1440, pts));
+        let capture = |pts| Arc::new(CapturedFrame::from(VideoFrame::new_bgra(2560, 1440, pts)));
 
         let first_frame = capture(1);
         let throttled_frame = capture(2);
