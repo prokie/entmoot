@@ -15,6 +15,7 @@ Open roadmap items from [plan.md](plan.md), grouped by phase. Finished work is i
 
 ## Phase 4 — Screen & Game Streaming + Per-App Audio
 - [ ] Test AV1 NVENC (needs RTX 40 / Ada or newer) and AV1 QuickSync (needs Intel Arc or Meteor Lake and newer) on real hardware. The other hardware encoders and decoders are verified.
+- [ ] VA-API video can hang the GPU and take the app down on a Radeon RX 7800 XT (Mesa 26.2.4 to 26.3.2). On Linux 6.18 only AV1 encoding and decoding in the same process has hung so far; on 7.3.8 and 7.3.9 hangs are far more common, and plain `ffmpeg` hangs too. A Radeon 780M (Linux 7.0, Mesa 25.2.8) is fine. Find the trigger and work around it, and report it upstream. `ENTMOOT_VIDEO_HARDWARE=0` uses software encoding and decoding instead.
 - [ ] Linux "System Audio" without Entmoot's own playback (e.g. a virtual sink linked to every app stream except Entmoot's). It is disabled on Linux until then, because the sink monitor would echo the voice call to viewers.
 - [ ] muting a stream only silences it locally, so its audio is still downloaded
 - [ ] Sync stream audio to video PTS on the viewer.

@@ -35,6 +35,13 @@ pub(crate) fn gpu_input_enabled() -> bool {
     std::env::var_os("ENTMOOT_VIDEO_ZERO_COPY").is_none_or(|value| value != "0")
 }
 
+/// Whether hardware encoders and decoders may be used at all. `ENTMOOT_VIDEO_HARDWARE=0` uses
+/// software for everything, for a GPU whose driver hangs: Mesa ends the whole process when that
+/// happens to a VA-API stream, so falling back afterwards is impossible.
+pub(crate) fn hardware_enabled() -> bool {
+    std::env::var_os("ENTMOOT_VIDEO_HARDWARE").is_none_or(|value| value != "0")
+}
+
 pub use capture::{
     CaptureConfig, CaptureError, CaptureRecv, CaptureSessionInfo, CaptureSourceKind,
     CaptureStopHandle, CaptureTargetInfo, CaptureThumbnail, CapturedFrame, LatestCaptureSlot,

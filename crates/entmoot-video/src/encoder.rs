@@ -425,7 +425,8 @@ impl FfmpegVideoEncoder {
         cfg.validate()?;
         let device = device.filter(|_| crate::gpu_input_enabled());
 
-        let candidates = encoder_candidates(cfg.codec, cfg.chroma_444, cfg.prefer_hardware);
+        let prefer_hardware = cfg.prefer_hardware && crate::hardware_enabled();
+        let candidates = encoder_candidates(cfg.codec, cfg.chroma_444, prefer_hardware);
         let mut last_err = None;
 
         for candidate in candidates {
