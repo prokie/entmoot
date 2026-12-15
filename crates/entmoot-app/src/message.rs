@@ -153,6 +153,10 @@ pub(crate) enum Message {
     /// the tray while there is one; otherwise the window closes.
     WindowCloseRequested(window::Id),
     /// The tray icon asked to show the main window or to quit.
+    #[cfg_attr(
+        not(target_os = "windows"),
+        allow(dead_code, reason = "only Windows has a tray icon so far")
+    )]
     Tray(TrayEvent),
     ShowJoinView,
     /// Opens the settings at a page, or closes them if that page is open.
