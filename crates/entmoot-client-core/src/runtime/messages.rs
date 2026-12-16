@@ -174,9 +174,10 @@ pub enum ClientCommand {
         /// Linear gain (`0.0..=2.0`, i.e. `0%..=200%`).
         volume: f32,
     },
-    /// Locally mute or unmute a specific remote participant.
+    /// Locally mute or unmute a specific remote participant, or a watched stream's audio. The
+    /// server stops sending a stream's audio while it is muted.
     SetTrackMuted {
-        /// SFU-assigned track ID of the remote speaker.
+        /// SFU-assigned track ID of the remote speaker or the stream's audio.
         track_id: u32,
         /// Local mute state.
         muted: bool,

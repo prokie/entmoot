@@ -182,6 +182,9 @@ impl SfuRegistry {
 
     /// Subscribes a voice room member to an active video stream (opt-in viewing) and immediately
     /// triggers an IDR keyframe request (PLI) to the stream publisher.
+    ///
+    /// Subscribing again with a different `include_audio` only starts or stops the stream's
+    /// audio. The video goes on as it was, without a new keyframe.
     pub async fn subscribe_video(
         &self,
         viewer_user_id: &str,
@@ -218,6 +221,20 @@ impl SfuRegistry {
                 .streams
                 .get_mut(&video_track_id)
                 .ok_or(SfuError::StreamNotFound)?;
+            if let Some(sub) = stream.subscribers.get_mut(viewer_user_id)
+                && sub.connection_id == viewer_connection_id
+                && sub.include_audio != include_audio
+            {
+                sub.include_audio = include_audio;
+                info!(
+                    %viewer_user_id,
+                    %channel_id,
+                    video_track_id,
+                    include_audio,
+                    "viewer switched a video stream's audio"
+                );
+                return Ok(stream.info.clone());
+            }
             if let (Some(limit), Some(egress_now)) = (self.egress.limit_bytes_per_sec(), egress_now)
                 && !stream.subscribers.contains_key(viewer_user_id)
             {

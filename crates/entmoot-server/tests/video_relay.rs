@@ -237,6 +237,25 @@ async fn zero_decode_quic_gop_video_opt_in_pli_screen_audio_and_stale_gop_reset(
         "unsubscribed Carol must not receive paired screen audio"
     );
 
+    // Bob mutes the stream: its audio stops at the server. Unmuting brings it back. Neither
+    // costs Alice a keyframe.
+    for include_audio in [false, true] {
+        bob.subscribe_video(stream.video_track_id, include_audio)
+            .await
+            .unwrap();
+        alice
+            .send_audio_datagram(game_hdr, b"stereo-game-opus-256k")
+            .unwrap();
+        let received = timeout(Duration::from_millis(200), bob.recv_audio_datagram()).await;
+        assert_eq!(received.is_ok(), include_audio);
+    }
+    assert!(
+        timeout(Duration::from_millis(60), recv_voice_event(&mut alice))
+            .await
+            .is_err(),
+        "switching the audio must not ask for a keyframe"
+    );
+
     // 6. Stale GOP cancellation: opening GOP 3 while GOP 2 is still unfinished resets GOP 2.
     let gop2_hdr = VideoGopHeader {
         gop_id: 2,

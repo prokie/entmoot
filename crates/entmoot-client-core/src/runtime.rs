@@ -415,7 +415,7 @@ impl ActorState {
                 self.set_track_volume(track_id, volume);
             }
             ClientCommand::SetTrackMuted { track_id, muted } => {
-                self.set_track_muted(track_id, muted);
+                self.set_track_muted(track_id, muted).await;
             }
             ClientCommand::SetStreamDucking { enabled, gain } => {
                 self.set_stream_ducking(enabled, gain);

@@ -1107,6 +1107,52 @@ async fn owners_learn_who_watches_their_streams() {
 }
 
 #[tokio::test]
+async fn switching_a_streams_audio_leaves_its_video_alone() {
+    let sfu = SfuRegistry::new();
+    let (alice, mut alice_ev, _alice_vrx) = join_peer("alice", 1);
+    let (mut bob, _bob_ev, _) = join_peer("bob", 2);
+    let (video_tx, mut bob_vrx) = mpsc::channel(2);
+    bob.video_tx = video_tx;
+    sfu.join_voice("lounge", alice).await;
+    sfu.join_voice("lounge", bob).await;
+    let params = StartVideoStreamParams {
+        with_audio: true,
+        ..screen_params()
+    };
+    let stream = sfu.start_video_stream("alice", 1, params).await.unwrap();
+    let track = stream.video_track_id;
+    sfu.subscribe_video("bob", 2, track, true).await.unwrap();
+
+    // Bob's queue has no room for the second frame, so he skips the rest of the GOP.
+    start_gop(&sfu, track, 1).await;
+    assert_eq!(forward_frame(&sfu, track, 1).await.delivered, 1);
+    assert_eq!(forward_frame(&sfu, track, 1).await.dropped, 1);
+    while bob_vrx.try_recv().is_ok() {}
+    while alice_ev.try_recv().is_ok() {}
+    // A keyframe request would no longer be held back.
+    tokio::time::sleep(PLI_MIN_INTERVAL + Duration::from_millis(50)).await;
+
+    let flags = AudioPacketHeader::FLAG_STEREO | AudioPacketHeader::FLAG_SCREEN_AUDIO;
+    let audio = build_audio_packet(stream.audio_track_id, flags, 1, b"game");
+    for include_audio in [false, true] {
+        let info = sfu.subscribe_video("bob", 2, track, include_audio).await;
+        assert_eq!(info, Ok(stream.clone()));
+        let stats = sfu.forward_audio_datagram("alice", 1, audio.clone()).await;
+        assert_eq!(stats.delivered, usize::from(include_audio));
+        assert!(!stats.rejected);
+        assert!(
+            alice_ev.try_recv().is_err(),
+            "the streamer needs no keyframe request or viewer list"
+        );
+        assert_eq!(
+            forward_frame(&sfu, track, 1).await.dropped,
+            1,
+            "frames that build on a skipped one stay skipped"
+        );
+    }
+}
+
+#[tokio::test]
 async fn track_ended_waits_for_room_in_a_full_viewer_queue() {
     let sfu = SfuRegistry::new();
     let (alice, _alice_ev, _alice_vrx) = join_peer("alice", 1);

@@ -265,6 +265,16 @@ impl JitterBuffer {
         PopResult::Conceal
     }
 
+    /// Drops the queued packets and buffers anew from the next one that arrives, however much
+    /// later that is. Nothing counts as lost or late.
+    pub fn flush(&mut self) {
+        self.packets.clear();
+        self.primed = false;
+        self.next_playout_seq = None;
+        self.consecutive_misses = 0;
+        self.sync_depth_stats();
+    }
+
     /// Returns a snapshot of live jitter and recovery statistics.
     pub const fn stats(&self) -> JitterStats {
         self.stats
@@ -387,6 +397,32 @@ mod tests {
         assert_eq!(jb.stats().packets_concealed, 2);
         // A single dropout burst should grow target depth by at most 1 frame, not once per PLC tick.
         assert_eq!(jb.stats().target_depth_frames, 2);
+    }
+
+    #[test]
+    fn a_flushed_buffer_resumes_after_a_gap_without_counting_loss() {
+        let mut jb = JitterBuffer::new(JitterBufferConfig {
+            initial_depth_frames: 1,
+            ..JitterBufferConfig::default()
+        });
+        jb.push(hdr(0, 0), Bytes::from_static(b"pkt-0"));
+        jb.push(hdr(1, 0), Bytes::from_static(b"pkt-1"));
+        assert_eq!(
+            jb.pop_next(),
+            PopResult::Packet(Bytes::from_static(b"pkt-0"))
+        );
+
+        jb.flush();
+        assert_eq!(jb.stats().current_depth_frames, 0);
+        assert_eq!(jb.pop_next(), PopResult::Buffering);
+
+        jb.push(hdr(90_000, 0), Bytes::from_static(b"resumed"));
+        assert_eq!(
+            jb.pop_next(),
+            PopResult::Packet(Bytes::from_static(b"resumed"))
+        );
+        let stats = jb.stats();
+        assert_eq!((stats.packets_concealed, stats.packets_late), (0, 0));
     }
 
     #[test]

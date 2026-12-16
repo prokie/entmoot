@@ -143,6 +143,7 @@ impl ClientSession {
     }
 
     /// Opts in to watching an active video stream (and optionally its paired screen/game audio).
+    /// Calling it again with another `include_audio` only starts or stops that audio.
     pub async fn subscribe_video(
         &mut self,
         video_track_id: u32,

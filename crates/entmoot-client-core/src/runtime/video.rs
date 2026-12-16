@@ -279,7 +279,19 @@ impl ActorState {
             }
         };
 
-        match conn.session.subscribe_video(track_id, include_audio).await {
+        // Audio muted before we stopped watching stays muted, so don't download it.
+        let audio_muted = voice
+            .active_streams
+            .iter()
+            .find(|s| s.video_track_id == track_id)
+            .and_then(|s| voice.track_mutes.get(&s.audio_track_id))
+            .copied()
+            .unwrap_or(false);
+        match conn
+            .session
+            .subscribe_video(track_id, include_audio && !audio_muted)
+            .await
+        {
             Ok(info) => {
                 if include_audio && info.audio_track_id > 0 {
                     let audio_track_id = info.audio_track_id;

@@ -266,6 +266,15 @@ impl AudioMixer {
         let mut any_voice_speaking = false;
 
         for track in self.tracks.values_mut() {
+            // The server stops sending a muted stream's audio, which must not count as loss.
+            // Muted voices are still decoded, to show who speaks.
+            if track.control.muted && track.control.is_screen_audio {
+                track.jitter.flush();
+                track.activity = TrackActivity::default();
+                track.hold_countdown = 0;
+                continue;
+            }
+
             let pop = track.jitter.pop_next();
             let decoded_audio =
                 decode_track_frame(&mut track.decoder, pop, &mut self.decode_scratch);
@@ -644,6 +653,58 @@ mod tests {
             (0.05..0.18).contains(&rms),
             "pre-configured 25% volume must attenuate track 42 (got rms={rms})"
         );
+    }
+
+    #[test]
+    fn a_muted_streams_missing_audio_is_not_loss_and_unmuting_brings_it_back() {
+        let mut enc = OpusVoiceEncoder::new(
+            5,
+            AudioProfile::DEFAULT_SCREEN_AUDIO,
+            FrameDurationMode::Ms10,
+        )
+        .unwrap();
+        let mut mixer = AudioMixer::new(FrameDurationMode::Ms10, JitterBufferConfig::default());
+        let mut pkt_buf = [0u8; MAX_OPUS_PACKET_BYTES];
+        let mut out = vec![0.0f32; mixer.expected_stereo_pcm_len()];
+        let mut offset = 0;
+        // Encodes the stream's next 10 ms, whether or not the server sends it to us.
+        let mut next_packet = || {
+            let pcm = tone(440.0, 0.5, 480, 2, offset);
+            offset += 480;
+            let info = enc.encode_frame(&pcm, &mut pkt_buf).unwrap();
+            let payload = Bytes::copy_from_slice(&pkt_buf[..info.payload_len]);
+            (info.header, payload)
+        };
+
+        for _ in 0..10 {
+            let (header, payload) = next_packet();
+            mixer.push_packet(header, payload).unwrap();
+            mixer.mix_frame(&mut out).unwrap();
+        }
+        assert!(compute_rms(&out) > 0.2);
+        let concealed = mixer.track_stats(5).unwrap().packets_concealed;
+
+        // A few packets still arrive after muting, then none.
+        mixer.set_track_muted(5, true);
+        for frame in 0..100 {
+            let (header, payload) = next_packet();
+            if frame < 3 {
+                mixer.push_packet(header, payload).unwrap();
+            }
+            mixer.mix_frame(&mut out).unwrap();
+            assert!(out.iter().all(|&s| s == 0.0));
+        }
+
+        mixer.set_track_muted(5, false);
+        for _ in 0..10 {
+            let (header, payload) = next_packet();
+            mixer.push_packet(header, payload).unwrap();
+            mixer.mix_frame(&mut out).unwrap();
+        }
+        assert!(compute_rms(&out) > 0.2);
+        let stats = mixer.track_stats(5).unwrap();
+        assert_eq!(stats.packets_concealed, concealed);
+        assert_eq!(stats.packets_late, 0);
     }
 
     #[test]

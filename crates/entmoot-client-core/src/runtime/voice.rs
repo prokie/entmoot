@@ -31,7 +31,8 @@ pub(super) struct ActiveVoice {
     pub(super) active_streams: Vec<VideoStreamInfo>,
     pub(super) track_volumes: HashMap<u32, f32>,
     pub(super) track_mutes: HashMap<u32, bool>,
-    /// Maps watched `video_track_id` -> optional paired `audio_track_id` for cleanup on unwatch.
+    /// Maps watched `video_track_id` -> paired `audio_track_id`, for streams with audio. Muted
+    /// ones stay in here while the server doesn't send their audio.
     pub(super) watched_audio_tracks: HashMap<u32, u32>,
     pub(super) engine: VoiceCallEngine,
     pub(super) screen_publisher: Option<(VideoStreamInfo, VideoPublishEngine)>,
@@ -557,10 +558,39 @@ impl ActorState {
         }
     }
 
-    pub(super) fn set_track_muted(&mut self, track_id: u32, muted: bool) {
-        if let Some(voice) = self.servers.voice_mut() {
-            voice.track_mutes.insert(track_id, muted);
-            voice.engine.control().set_track_muted(track_id, muted);
+    /// Mutes or unmutes a participant or a watched stream for us. A stream's audio isn't
+    /// downloaded while it is muted.
+    pub(super) async fn set_track_muted(&mut self, track_id: u32, muted: bool) {
+        let Some(conn) = self.servers.voice_server_mut() else {
+            return;
+        };
+        let Some(voice) = conn.voice.as_mut() else {
+            return;
+        };
+        let was_muted = voice.track_mutes.insert(track_id, muted).unwrap_or(false);
+        voice.engine.control().set_track_muted(track_id, muted);
+
+        let Some(video_track_id) = voice
+            .watched_audio_tracks
+            .iter()
+            .find_map(|(&video, &audio)| (audio == track_id).then_some(video))
+        else {
+            return;
+        };
+        if muted == was_muted {
+            return;
+        }
+        match conn.session.subscribe_video(video_track_id, !muted).await {
+            Ok(_) => debug!(video_track_id, muted, "switched a watched stream's audio"),
+            Err(e) => {
+                warn!(video_track_id, muted, error = %e, "failed to switch a watched stream's audio");
+                // A failed mute is still silent; a failed unmute would leave us without sound.
+                if !muted {
+                    self.update_tx
+                        .emit(ClientUpdate::Error(format!("Unmute stream failed: {e}")))
+                        .await;
+                }
+            }
         }
     }
 

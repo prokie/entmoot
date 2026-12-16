@@ -488,6 +488,8 @@ message StopVideoStreamRequest {
 
 message StopVideoStreamResponse {}
 
+// Starts watching a stream. Sent again with another `include_audio` while watching, it only
+// starts or stops the stream's audio.
 message SubscribeVideoRequest {
   uint32 video_track_id = 1;
   bool include_audio = 2;
