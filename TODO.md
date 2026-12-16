@@ -10,7 +10,6 @@ Open roadmap items from [plan.md](plan.md), grouped by topic. Finished work is i
 ## Streaming
 - [ ] Lower a stream's bitrate automatically when the streamer's upload can't keep up.
 - [ ] Share system audio on Linux without Entmoot's own sound, so viewers don't hear the voice call echoed (e.g. a virtual sink linked to every app except Entmoot).
-- [ ] Shrink large streams cleanly in small tiles; text looks jagged today (needs mipmaps).
 - [ ] Keep Linux screen shares on the GPU from capture to encoder (VA-API), as on Windows.
 - [ ] Test on NVIDIA and Intel hardware: AV1 NVENC (RTX 40 or newer), AV1 QuickSync (Arc, Meteor Lake or newer), and GPU input with NVENC on Windows (Stream Stats shows "GPU input").
 

@@ -2,7 +2,8 @@
 //
 // Iced sets the render pass viewport to the widget bounds, so clip space [-1, 1] covers the
 // tile. `params.scale` shrinks the quad to letterbox the frame at its own aspect ratio, and the
-// fragment shaders round its corners, writing premultiplied alpha.
+// fragment shaders round its corners, writing premultiplied alpha. Frames larger than the quad are
+// shrunk with an area filter (`sample_area`), which keeps small text sharper than mipmaps would.
 
 struct Params {
     // Clip-space half-extents of the frame quad.
@@ -17,6 +18,10 @@ struct Params {
 @group(0) @binding(1) var y_tex: texture_2d<f32>;
 @group(0) @binding(2) var uv_tex: texture_2d<f32>;
 @group(0) @binding(3) var samp: sampler;
+
+// The most texels `sample_area` averages along one axis. Frames shrunk further (tiles a few pixels
+// wide) skip some, so that no pixel ever costs an unbounded number of samples.
+const MAX_FOOTPRINT: f32 = 64.0;
 
 struct VsOut {
     @builtin(position) position: vec4<f32>,
@@ -39,10 +44,37 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VsOut {
     return out;
 }
 
+// `tex` averaged over the area that the output pixel at `uv` covers, each texel weighted by how
+// much of it lies inside. A plain bilinear sample reads only 2x2 texels, so a shrunk frame would
+// lose thin lines and letter strokes. At 1:1 or enlarged, this is that one bilinear sample.
+fn sample_area(tex: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(tex));
+    let footprint = clamp(dims / params.size, vec2<f32>(1.0), vec2<f32>(MAX_FOOTPRINT));
+    let lo = uv * dims - footprint * 0.5;
+    let hi = lo + footprint;
+    let first = floor(lo);
+    let blocks = vec2<i32>(ceil((hi - first) * 0.5));
+
+    var sum = vec4<f32>(0.0);
+    for (var j = 0; j < blocks.y; j++) {
+        for (var i = 0; i < blocks.x; i++) {
+            // Covered width and height of the near and far texels of this 2x2 block.
+            let texel = first + 2.0 * vec2<f32>(f32(i), f32(j));
+            let near = max(min(texel + 1.0, hi) - max(texel, lo), vec2<f32>(0.0));
+            let far = max(min(texel + 2.0, hi) - max(texel + 1.0, lo), vec2<f32>(0.0));
+            let weight = near + far;
+            // One bilinear sample, placed so that the GPU blends the four texels by those weights.
+            let at = texel + 0.5 + far / max(weight, vec2<f32>(1e-6));
+            sum += textureSampleLevel(tex, samp, at / dims, 0.0) * weight.x * weight.y;
+        }
+    }
+    return sum / (footprint.x * footprint.y);
+}
+
 // BT.709 limited range (Y 16..235, Cb/Cr 16..240) to gamma-encoded RGB.
 fn nv12_to_rgb(uv: vec2<f32>) -> vec3<f32> {
-    let y = (textureSample(y_tex, samp, uv).r - 16.0 / 255.0) * (255.0 / 219.0);
-    let c = (textureSample(uv_tex, samp, uv).rg - vec2<f32>(128.0 / 255.0)) * (255.0 / 224.0);
+    let y = (sample_area(y_tex, uv).r - 16.0 / 255.0) * (255.0 / 219.0);
+    let c = (sample_area(uv_tex, uv).rg - vec2<f32>(128.0 / 255.0)) * (255.0 / 224.0);
     let rgb = vec3<f32>(
         y + 1.5748 * c.y,
         y - 0.1873 * c.x - 0.4681 * c.y,

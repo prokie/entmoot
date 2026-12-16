@@ -3,7 +3,8 @@
 //! The viewer decode thread publishes frames into a [`VideoFrameSlot`]. This widget reads the
 //! slot on every redraw, so pixels never travel through Elm messages. While it is on screen it
 //! requests a redraw every frame (paced by vsync); the Y and UV textures are re-uploaded only
-//! when the slot's generation changes, and recreated only when the frame size changes.
+//! when the slot's generation changes, and recreated only when the frame size changes. The shader
+//! averages every source pixel when it shrinks a frame, so text stays readable in small tiles.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -660,9 +661,11 @@ mod tests {
             .ok()
     }
 
-    /// Renders a uniform NV12 frame of `(y, cb, cr)` through the real pipeline into a 16×8
-    /// `format` target, its corners rounded by `corner_radius` pixels, and returns the RGBA bytes
-    /// of the top row's pixels.
+    /// Size of the target that [`render`] draws into.
+    const W: u32 = 16;
+    const H: u32 = 8;
+
+    /// Renders a uniform NV12 frame of `(y, cb, cr)` and returns the top row's pixels.
     fn render_uniform(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -670,16 +673,28 @@ mod tests {
         (y, cb, cr): (u8, u8, u8),
         corner_radius: f32,
     ) -> Vec<[u8; 4]> {
-        const W: u32 = 16;
-        const H: u32 = 8;
-        const ROW: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-
-        let mut pipeline = <VideoPipeline as shader::Pipeline>::new(device, queue, format);
         let mut frame = nv12(W, H);
         frame.frame.planes[0].fill(y);
         for (i, byte) in frame.frame.planes[1].iter_mut().enumerate() {
             *byte = if i % 2 == 0 { cb } else { cr };
         }
+        let mut pixels = render(device, queue, format, frame, corner_radius);
+        pixels.truncate(W as usize);
+        pixels
+    }
+
+    /// Renders `frame` through the real pipeline into a [`W`]×[`H`] `format` target, its corners
+    /// rounded by `corner_radius` pixels, and returns the RGBA bytes of every pixel.
+    fn render(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        frame: DecodedVideoFrame,
+        corner_radius: f32,
+    ) -> Vec<[u8; 4]> {
+        const ROW: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+
+        let mut pipeline = <VideoPipeline as shader::Pipeline>::new(device, queue, format);
         let primitive = VideoPrimitive {
             track_id: 7,
             frame: Some(Arc::new(frame)),
@@ -749,7 +764,87 @@ mod tests {
             .poll(wgpu::PollType::wait_indefinitely())
             .expect("GPU poll");
         let data = readback.get_mapped_range(..);
-        data[..(W * 4) as usize].as_chunks::<4>().0.to_vec()
+        data.chunks(ROW as usize)
+            .flat_map(|row| row[..(W * 4) as usize].as_chunks::<4>().0)
+            .copied()
+            .collect()
+    }
+
+    /// Mean of `texel` over the part of a `width` × `height` plane that target pixel `(x, y)`
+    /// covers, at least one texel wide; positions outside the plane repeat its edge.
+    fn area_mean(
+        (width, height): (u32, u32),
+        (x, y): (u32, u32),
+        texel: impl Fn(u32, u32) -> u8,
+    ) -> f32 {
+        // The covered texels along one axis, with how much of each is covered.
+        let axis = |texels: u32, pixels: u32, pixel: u32| {
+            let scale = texels as f32 / pixels as f32;
+            let half = scale.max(1.0) / 2.0;
+            let center = (pixel as f32 + 0.5) * scale;
+            let (lo, hi) = (center - half, center + half);
+            (lo.floor() as i32..hi.ceil() as i32)
+                .map(|t| {
+                    let covered = hi.min(t as f32 + 1.0) - lo.max(t as f32);
+                    let texel = t.clamp(0, texels as i32 - 1) as u32;
+                    (texel, covered / (2.0 * half))
+                })
+                .collect::<Vec<_>>()
+        };
+        let columns = axis(width, W, x);
+        axis(height, H, y)
+            .into_iter()
+            .flat_map(|(ty, wy)| columns.iter().map(move |&(tx, wx)| (tx, ty, wx * wy)))
+            .map(|(tx, ty, weight)| f32::from(texel(tx, ty)) * weight)
+            .sum()
+    }
+
+    #[tokio::test]
+    async fn resizing_averages_every_covered_pixel_on_gpu() {
+        let Some((device, queue)) = test_gpu().await else {
+            return;
+        };
+        // Enlarged 2x, 1:1, then shrunk 1.25x, 2.5x, 6x and 20x.
+        for (width, height) in [(8, 4), (16, 8), (20, 10), (40, 20), (96, 48), (320, 160)] {
+            // Noise: any texel that is skipped or weighted wrongly changes the result.
+            let mut frame = nv12(width, height);
+            let mut seed = 1u32;
+            for byte in frame.frame.planes.iter_mut().flatten() {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *byte = 16 + ((seed >> 16) % 220) as u8;
+            }
+            let [luma, chroma] = [0, 1].map(|plane| frame.frame.planes[plane].clone());
+            let pixels = render(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, frame, 0.0);
+
+            for (i, px) in pixels.iter().enumerate() {
+                let at = (i as u32 % W, i as u32 / W);
+                let y = area_mean((width, height), at, |x, y| luma[(y * width + x) as usize]);
+                let [cb, cr] = [0, 1].map(|channel| {
+                    area_mean((width / 2, height / 2), at, |x, y| {
+                        chroma[(y * width + x * 2 + channel) as usize]
+                    })
+                });
+                let (y, cb, cr) = (
+                    (y - 16.0) / 219.0,
+                    (cb - 128.0) / 224.0,
+                    (cr - 128.0) / 224.0,
+                );
+                let expected = [
+                    y + 1.5748 * cr,
+                    y - 0.1873 * cb - 0.4681 * cr,
+                    y + 1.8556 * cb,
+                ]
+                .map(|c| c.clamp(0.0, 1.0) * 255.0);
+                let close = px[..3]
+                    .iter()
+                    .zip(expected)
+                    .all(|(&got, want)| (f32::from(got) - want).abs() <= 4.0);
+                assert!(
+                    close,
+                    "{width}x{height} at {at:?}: got {px:?}, want {expected:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
