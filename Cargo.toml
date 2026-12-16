@@ -150,7 +150,7 @@ ureq = { version = "3.6.0", default-features = false, features = [
 ] }
 url = "2.5.9"
 wasapi = "0.28.0"
-windows-sys = { version = "0.101.0", features = [
+windows-sys = { version = "0.61.2", features = [
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
 # Pure-Rust X11 client for Push-to-Talk on X11 sessions. Held at 0.13, the version `iced`
