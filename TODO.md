@@ -25,4 +25,3 @@ Open roadmap items from [plan.md](plan.md), grouped by topic. Finished work is i
 ## Server & identity
 - [ ] Private channels, visible only to chosen members. Their files need the same check: today any member can download a file whose hash they know.
 - [ ] 24-word recovery backup for the identity key.
-- [ ] `sfu_loadtest` example in `entmoot-sfu`.

@@ -1531,10 +1531,12 @@ name = "entmoot-sfu"
 version = "0.2.9"
 dependencies = [
  "bytes",
+ "clap",
  "entmoot-proto",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
