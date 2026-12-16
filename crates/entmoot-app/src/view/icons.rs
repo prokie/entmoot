@@ -41,6 +41,7 @@ pub(super) enum Icon {
     RefreshCw,
     Reply,
     ScreenShare,
+    Search,
     Server,
     Settings,
     Shield,
@@ -62,7 +63,7 @@ pub(super) enum Icon {
 impl Icon {
     /// Every icon.
     #[cfg(test)]
-    const ALL: [Self; 50] = [
+    const ALL: [Self; 51] = [
         Self::Apple,
         Self::AudioLines,
         Self::Bell,
@@ -97,6 +98,7 @@ impl Icon {
         Self::RefreshCw,
         Self::Reply,
         Self::ScreenShare,
+        Self::Search,
         Self::Server,
         Self::Settings,
         Self::Shield,
@@ -153,6 +155,7 @@ impl Icon {
             Self::RefreshCw => include_bytes!("../../assets/icons/refresh-cw.svg"),
             Self::Reply => include_bytes!("../../assets/icons/reply.svg"),
             Self::ScreenShare => include_bytes!("../../assets/icons/screen-share.svg"),
+            Self::Search => include_bytes!("../../assets/icons/search.svg"),
             Self::Server => include_bytes!("../../assets/icons/server.svg"),
             Self::Settings => include_bytes!("../../assets/icons/settings.svg"),
             Self::Shield => include_bytes!("../../assets/icons/shield.svg"),

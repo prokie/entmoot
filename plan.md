@@ -190,7 +190,7 @@ To avoid pushing 60fps raw buffers through Elm messages:
 
 Designed from day 1 for **zero-friction open-source self-hosting**:
 - **Single Static Binary** + single config file (`entmoot.toml`) + optional `Dockerfile` and `systemd` unit.
-- **Database**: Embedded **SQLite** (WAL mode, `sqlx` with compile-time checked queries + migrations, FTS5 ready for future search). Zero external DB required!
+- **Database**: Embedded **SQLite** (WAL mode, `sqlx` with compile-time checked queries + migrations, FTS5 message search). Zero external DB required!
 - **Blob Store**: Content-addressed local storage (`./data/blobs/<xx>/<blake3>`) with configurable max file size, total disk quota, and automatic WebP thumbnail generation for fast chat image previews.
 
 ### Identity & Permissions (Decentralized, No Central Auth Server)

@@ -5,8 +5,11 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 
-use entmoot_client_core::{ClientCommand, ClientProfileStore, ClientUpdate, run_client_actor};
+use entmoot_client_core::{
+    ClientCommand, ClientProfileStore, ClientUpdate, MessagePage, run_client_actor,
+};
 use entmoot_proto::invite::InviteUri;
+use entmoot_proto::wire::{ChatMessage, chat_event};
 use entmoot_server::RunningServer;
 use entmoot_server::config::ServerConfig;
 use tempfile::tempdir;
@@ -87,6 +90,27 @@ async fn connect(
     .await
 }
 
+/// Searches for `query` and returns the messages found, or why that failed.
+async fn search(
+    query: &str,
+    commands: &mpsc::UnboundedSender<ClientCommand>,
+    updates: &mut mpsc::Receiver<ClientUpdate>,
+) -> Result<Vec<ChatMessage>, String> {
+    commands
+        .send(ClientCommand::SearchMessages {
+            query: query.into(),
+            before_message_id: None,
+            limit: 10,
+        })
+        .unwrap();
+    wait_for(updates, |u| match u {
+        ClientUpdate::MessageSearchFinished { result, .. } => Some(result),
+        _ => None,
+    })
+    .await
+    .map(|found| found.messages)
+}
+
 #[tokio::test]
 async fn the_client_reconnects_when_its_server_restarts() {
     let server_dir = tempdir().unwrap();
@@ -95,6 +119,23 @@ async fn the_client_reconnects_when_its_server_restarts() {
     let port = server.local_addr().port();
     let (commands, mut updates) = start_client(client_dir.path());
     let user_id = connect(&server, &commands, &mut updates).await;
+    let general = server.db().list_channels().await.unwrap().remove(0).id;
+    commands
+        .send(ClientCommand::SendMessage {
+            channel_id: general.clone(),
+            content: "sent before the restart".into(),
+            reply_to_id: None,
+            attachments: Vec::new(),
+        })
+        .unwrap();
+    let sent = wait_for(&mut updates, |u| match u {
+        ClientUpdate::ChatEvent(event) => match event.event {
+            Some(chat_event::Event::MessageCreated(message)) => Some(message),
+            _ => None,
+        },
+        _ => None,
+    })
+    .await;
 
     server.shutdown().await;
     let lost_port = wait_for(&mut updates, |u| match u {
@@ -109,7 +150,12 @@ async fn the_client_reconnects_when_its_server_restarts() {
     })
     .await;
 
-    // Back on the same port, with the same certificate and members.
+    // Nothing can be searched meanwhile, and the search says so.
+    search("restart", &commands, &mut updates)
+        .await
+        .expect_err("the server is away");
+
+    // Back on the same port, with the same certificate, members and messages.
     let _server = start_server(server_dir.path(), port).await;
     let reconnected_id = wait_for(&mut updates, |u| match u {
         ClientUpdate::Connected { self_user, .. } => Some(self_user.id),
@@ -118,6 +164,23 @@ async fn the_client_reconnects_when_its_server_restarts() {
     })
     .await;
     assert_eq!(reconnected_id, user_id);
+    let found = search("restart", &commands, &mut updates).await.unwrap();
+    assert_eq!(found, std::slice::from_ref(&sent));
+    let page = MessagePage::Around(sent.id.clone());
+    commands
+        .send(ClientCommand::LoadMessages {
+            channel_id: general,
+            page: page.clone(),
+            limit: 10,
+        })
+        .unwrap();
+    let (loaded_page, history) = wait_for(&mut updates, |u| match u {
+        ClientUpdate::MessagesLoaded { page, result, .. } => Some((page, result.unwrap())),
+        _ => None,
+    })
+    .await;
+    assert_eq!(loaded_page, page);
+    assert_eq!(history.messages, [sent]);
 }
 
 #[tokio::test]

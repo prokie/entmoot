@@ -122,6 +122,7 @@ impl RpcCtx<'_> {
 
             Request::SendMessage(req) => self.send_message(req).await,
             Request::ListMessages(req) => self.list_messages(req).await,
+            Request::SearchMessages(req) => self.search_messages(req).await,
             Request::EditMessage(req) => self.edit_message(req).await,
             Request::DeleteMessage(req) => self.delete_message(req).await,
             Request::ToggleReaction(req) => self.toggle_reaction(req).await,

@@ -94,7 +94,11 @@ async fn members_leave_keeping_their_messages_and_rejoin_with_an_invite() {
     assert_eq!(members, std::slice::from_ref(&owner.id));
     assert!(db.find_user_by_pubkey(&[2u8; 32]).await.unwrap().is_none());
     assert!(db.list_read_states(&bob.id).await.unwrap().is_empty());
-    let (messages, _) = db.list_messages(&general.id, None, 10).await.unwrap();
+    let messages = db
+        .list_messages(&general.id, HistoryPage::Newest, 10)
+        .await
+        .unwrap()
+        .messages;
     assert_eq!(messages[0].author_name, "Bob");
 
     // Coming back takes an invite and gives back the same user, in the invite's role.
@@ -441,8 +445,214 @@ async fn channels_are_renamed_moved_and_deleted_with_their_messages() {
     assert_eq!(remaining, 0);
     assert!(db.list_read_states(&owner.id).await.unwrap().is_empty());
     assert!(matches!(
-        db.list_messages(&general.id, None, 10).await,
+        db.list_messages(&general.id, HistoryPage::Newest, 10).await,
         Err(ChatDbError::NotFound(_))
     ));
     assert!(db.find_channel_by_id(&a.id).await.unwrap().is_some());
+}
+
+/// The contents of the messages `query` finds.
+async fn found(db: &Database, query: &str) -> Vec<String> {
+    let (messages, _) = db.search_messages(query, None, 0).await.unwrap();
+    messages.into_iter().map(|m| m.content).collect()
+}
+
+#[tokio::test]
+async fn history_is_listed_around_a_message_and_on_from_it() {
+    let dir = tempdir().unwrap();
+    let (db, owner) = db_with_owner(dir.path()).await;
+    let general = db.list_channels().await.unwrap().remove(0);
+    let mut ids = Vec::new();
+    for n in 0..9 {
+        let msg = db
+            .create_message(&general.id, &owner.id, &n.to_string(), None, &[])
+            .await
+            .unwrap();
+        ids.push(msg.id);
+    }
+    let list = async |page, limit| {
+        let history = db.list_messages(&general.id, page, limit).await.unwrap();
+        let contents: String = history
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        (contents, history.has_more, history.has_newer)
+    };
+
+    let around = |n: usize| HistoryPage::Around(&ids[n]);
+    assert_eq!(list(around(4), 4).await, ("3456".into(), true, true));
+    assert_eq!(list(around(4), 5).await, ("23456".into(), true, true));
+    assert_eq!(list(around(0), 4).await, ("012".into(), false, true));
+    assert_eq!(list(around(8), 4).await, ("78".into(), true, false));
+    assert_eq!(
+        list(around(4), 100).await,
+        ("012345678".into(), false, false)
+    );
+
+    let after = |n: usize| HistoryPage::After(&ids[n]);
+    assert_eq!(list(after(4), 2).await, ("56".into(), false, true));
+    assert_eq!(list(after(6), 2).await, ("78".into(), false, false));
+    assert_eq!(list(after(8), 2).await, (String::new(), false, false));
+    let before = HistoryPage::Before(&ids[4]);
+    assert_eq!(list(before, 2).await, ("23".into(), true, false));
+    assert_eq!(
+        list(HistoryPage::Newest, 2).await,
+        ("78".into(), true, false)
+    );
+
+    // A deleted message still marks its place.
+    db.delete_message(&ids[4], &owner.id, Role::Owner)
+        .await
+        .unwrap();
+    assert_eq!(list(around(4), 4).await, ("2356".into(), true, true));
+}
+
+#[tokio::test]
+async fn searches_find_messages_by_their_words() {
+    let dir = tempdir().unwrap();
+    let (db, owner) = db_with_owner(dir.path()).await;
+    let general = db.list_channels().await.unwrap().remove(0);
+    let other = db
+        .create_channel("other", ChannelKind::ChannelText, 0)
+        .await
+        .unwrap();
+    let mention = format!("hey <@{}>, is it ok?", owner.id);
+    for (channel, content) in [
+        (&general, "Skärmdelning i Malmö"),
+        (&general, "The streams' AUDIO stutters"),
+        (&other, "audio of the stream: `track_id` don't work"),
+        (&general, mention.as_str()),
+        (&general, "okay then"),
+    ] {
+        db.create_message(&channel.id, &owner.id, content, None, &[])
+            .await
+            .unwrap();
+    }
+
+    // Every word, in any order and channel, newest first; longer words that start with them too.
+    let both = [
+        "audio of the stream: `track_id` don't work",
+        "The streams' AUDIO stutters",
+    ];
+    assert_eq!(found(&db, "stream audio").await, both);
+    assert_eq!(found(&db, "Audio STREAM").await, both);
+    assert_eq!(found(&db, "audio stutter").await, both[1..]);
+    assert!(found(&db, "audio malmö").await.is_empty());
+    // Without accents, and words with punctuation in them.
+    assert_eq!(found(&db, "malmo").await, ["Skärmdelning i Malmö"]);
+    assert_eq!(found(&db, "track_id").await, both[..1]);
+    assert_eq!(found(&db, "\"don't\"").await, both[..1]);
+    // Short words match whole: not "okay", nor the start of the mentioned member's ID.
+    assert_eq!(found(&db, "ok").await, [mention.as_str()]);
+    assert!(found(&db, "01").await.is_empty());
+    assert!(found(&db, "?!").await.is_empty());
+
+    let long = "a".repeat(MAX_SEARCH_QUERY_CHARS + 1);
+    assert!(matches!(
+        db.search_messages(&long, None, 0).await,
+        Err(ChatDbError::InvalidArgument(_))
+    ));
+}
+
+#[tokio::test]
+async fn searches_continue_page_by_page() {
+    let dir = tempdir().unwrap();
+    let (db, owner) = db_with_owner(dir.path()).await;
+    let general = db.list_channels().await.unwrap().remove(0);
+    for n in 0..5 {
+        db.create_message(&general.id, &owner.id, &format!("ping {n}"), None, &[])
+            .await
+            .unwrap();
+    }
+    let page = async |before: Option<&str>| {
+        let (messages, more) = db.search_messages("ping", before, 2).await.unwrap();
+        let last = messages.last().map(|m| m.id.clone());
+        let contents: Vec<String> = messages.into_iter().map(|m| m.content).collect();
+        (contents.join(", "), more, last.unwrap_or_default())
+    };
+    let (contents, more, last) = page(None).await;
+    assert_eq!((contents.as_str(), more), ("ping 4, ping 3", true));
+    // The search goes on from a message deleted since.
+    db.delete_message(&last, &owner.id, Role::Owner)
+        .await
+        .unwrap();
+    let (contents, more, last) = page(Some(&last)).await;
+    assert_eq!((contents.as_str(), more), ("ping 2, ping 1", true));
+    let (contents, more, _) = page(Some(&last)).await;
+    assert_eq!((contents.as_str(), more), ("ping 0", false));
+
+    assert!(matches!(
+        db.search_messages("ping", Some("unknown"), 2).await,
+        Err(ChatDbError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn the_search_index_follows_the_messages() {
+    let dir = tempdir().unwrap();
+    let (db, owner) = db_with_owner(dir.path()).await;
+    let general = db.list_channels().await.unwrap().remove(0);
+    let doomed = db
+        .create_channel("doomed", ChannelKind::ChannelText, 0)
+        .await
+        .unwrap();
+    let mut sent = Vec::new();
+    for (channel, content) in [
+        (&doomed, "lost word"),
+        (&general, "first word"),
+        (&general, "second word"),
+        (&general, "third word"),
+    ] {
+        let msg = db
+            .create_message(&channel.id, &owner.id, content, None, &[])
+            .await
+            .unwrap();
+        sent.push(msg.id);
+    }
+
+    // An edited message keeps its place, and is no longer found by its old words.
+    db.edit_message(&sent[1], &owner.id, "edited word")
+        .await
+        .unwrap();
+    assert!(found(&db, "first").await.is_empty());
+    assert_eq!(
+        found(&db, "word").await,
+        ["third word", "second word", "edited word", "lost word"]
+    );
+
+    db.delete_message(&sent[3], &owner.id, Role::Owner)
+        .await
+        .unwrap();
+    db.delete_channel(&doomed.id).await.unwrap();
+    let left = ["second word", "edited word"];
+    assert_eq!(found(&db, "word").await, left);
+    let index_rows = async |db: &Database| -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM message_search")
+            .fetch_one(&db.pool)
+            .await
+            .unwrap()
+    };
+    assert_eq!(index_rows(&db).await, 2);
+
+    // Rewriting the database renumbers the messages' hidden row IDs, not the index's keys.
+    sqlx::query("VACUUM").execute(&db.pool).await.unwrap();
+    assert_eq!(found(&db, "word").await, left);
+
+    // A server updated from before there was an index finds the messages it already had.
+    for drop in [
+        "DROP TRIGGER message_search_on_insert",
+        "DROP TRIGGER message_search_on_update",
+        "DROP TABLE message_search_keys",
+        "DROP TABLE message_search",
+        "DELETE FROM _sqlx_migrations WHERE version = 11",
+    ] {
+        sqlx::query(drop).execute(&db.pool).await.unwrap();
+    }
+    db.pool.close().await;
+    let db = Database::open(&dir.path().join("entmoot.db"))
+        .await
+        .unwrap();
+    assert_eq!(found(&db, "word").await, left);
+    assert_eq!(index_rows(&db).await, 2);
 }

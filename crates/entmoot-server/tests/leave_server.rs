@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use common::{TestServer, first_channel, rejection_code};
-use entmoot_client_core::{ClientError, ClientIdentity, ClientSession, ServerEvent};
+use entmoot_client_core::{ClientError, ClientIdentity, ClientSession, MessagePage, ServerEvent};
 use entmoot_proto::wire::{AuthErrorCode, ChannelKind, ClientCapabilities, UserInfo};
 use tokio::time::timeout;
 
@@ -88,7 +88,11 @@ async fn members_leave_the_server_and_need_an_invite_to_return() {
             .is_err(),
         "nothing more is announced about Bob"
     );
-    let (messages, _) = alice.list_messages(&general, None, 10).await.unwrap();
+    let messages = alice
+        .list_messages(&general, MessagePage::Newest, 10)
+        .await
+        .unwrap()
+        .messages;
     assert_eq!(messages[0].author_id, bob_user_id);
     assert_eq!(messages[0].author_name, "Bob");
 

@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use common::{TestServer, rejection_code};
-use entmoot_client_core::{ChannelChanges, ClientSession, ServerEvent};
+use entmoot_client_core::{ChannelChanges, ClientSession, MessagePage, ServerEvent};
 use entmoot_proto::wire::{ChannelInfo, ChannelKind};
 use tokio::time::timeout;
 
@@ -138,7 +138,10 @@ async fn channel_changes_are_pushed_and_restricted_to_admins() {
     })
     .await;
     assert_eq!(
-        rejection_code(bob.list_messages(&general_id, None, 10).await),
+        rejection_code(
+            bob.list_messages(&general_id, MessagePage::Newest, 10)
+                .await
+        ),
         "NOT_FOUND"
     );
 

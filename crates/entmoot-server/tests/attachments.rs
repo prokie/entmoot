@@ -5,7 +5,7 @@ use std::time::Duration;
 use common::{TestServer, first_channel, is_stored, rejection_code};
 use entmoot_client_core::blobs::upload_file;
 use entmoot_client_core::{
-    BlobUploadOutcome, ClientError, ClientSession, ServerEvent, load_image, save_blob,
+    BlobUploadOutcome, ClientError, ClientSession, MessagePage, ServerEvent, load_image, save_blob,
     server_cache_dir,
 };
 use entmoot_proto::blob::BlobHash;
@@ -116,7 +116,11 @@ async fn uploaded_files_attach_to_messages_with_image_thumbnails() {
     // Bob gets the attachments live and in the history, and can fetch the thumbnail.
     let received = next_message_created(&mut bob).await;
     assert_eq!(received.attachments, sent.attachments);
-    let (history, _) = bob.list_messages(&channel_id, None, 10).await.unwrap();
+    let history = bob
+        .list_messages(&channel_id, MessagePage::Newest, 10)
+        .await
+        .unwrap()
+        .messages;
     assert_eq!(history.last().unwrap().attachments, sent.attachments);
     let thumb_hash = BlobHash::parse(sent.attachments[0].thumb_hash.as_ref().unwrap()).unwrap();
     let mut thumbnail = Vec::new();

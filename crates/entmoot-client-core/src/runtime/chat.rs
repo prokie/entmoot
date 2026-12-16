@@ -1,4 +1,4 @@
-//! Chat sync, channel management, invites, moderation, and attachment actions.
+//! Chat sync and search, channel management, invites, moderation, and attachment actions.
 
 use std::path::PathBuf;
 
@@ -10,7 +10,7 @@ use entmoot_proto::wire::{ChannelKind, ChatEvent, NewAttachment, Role, chat_even
 use tracing::warn;
 
 use crate::attachments::UploadId;
-use crate::client::ChannelChanges;
+use crate::client::{ChannelChanges, ClientError, MessagePage};
 
 use super::connection::Slot;
 use super::{ActorState, ClientUpdate};
@@ -153,33 +153,47 @@ impl ActorState {
     pub(super) async fn load_messages(
         &mut self,
         channel_id: String,
-        before_message_id: Option<String>,
+        page: MessagePage,
         limit: u32,
     ) {
         let Some(conn) = self.servers.viewed.as_mut() else {
             return;
         };
-        match conn
+        let result = conn
             .session
-            .list_messages(&channel_id, before_message_id.clone(), limit)
+            .list_messages(&channel_id, page.clone(), limit)
             .await
-        {
-            Ok((messages, has_more)) => {
-                self.update_tx
-                    .emit(ClientUpdate::MessagesLoaded {
-                        channel_id,
-                        before_message_id,
-                        messages,
-                        has_more,
-                    })
-                    .await;
-            }
-            Err(e) => {
-                self.update_tx
-                    .emit(ClientUpdate::Error(format!("Load messages failed: {e}")))
-                    .await;
-            }
-        }
+            .map_err(|e| e.to_string());
+        self.update_tx
+            .emit(ClientUpdate::MessagesLoaded {
+                channel_id,
+                page,
+                result,
+            })
+            .await;
+    }
+
+    pub(super) async fn search_messages(
+        &mut self,
+        query: String,
+        before_message_id: Option<String>,
+        limit: u32,
+    ) {
+        let result = match self.servers.viewed.as_mut() {
+            Some(conn) => conn
+                .session
+                .search_messages(&query, before_message_id.clone(), limit)
+                .await
+                .map_err(search_error),
+            None => Err("Not connected to the server.".to_string()),
+        };
+        self.update_tx
+            .emit(ClientUpdate::MessageSearchFinished {
+                query,
+                before_message_id,
+                result,
+            })
+            .await;
     }
 
     pub(super) async fn send_message(
@@ -309,9 +323,40 @@ pub(super) fn invite_address(
     }
 }
 
+/// Why a search failed, to show the user.
+fn search_error(error: ClientError) -> String {
+    match error {
+        ClientError::ServerRejected { code, message }
+            if code == "INVALID_ARGUMENT" && message == "empty request payload" =>
+        {
+            // It doesn't know the request, so to it the envelope has nothing in it.
+            "This server is too old to search messages.".to_string()
+        }
+        ClientError::ServerRejected { message, .. } => message,
+        other => other.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::invite_address;
+    use super::{invite_address, search_error};
+    use crate::client::ClientError;
+
+    #[test]
+    fn searching_a_server_without_search_says_so() {
+        let rejected = |message: &str| {
+            search_error(ClientError::ServerRejected {
+                code: "INVALID_ARGUMENT".into(),
+                message: message.into(),
+            })
+        };
+        // What servers answer to a request they don't know.
+        assert_eq!(
+            rejected("empty request payload"),
+            "This server is too old to search messages."
+        );
+        assert_eq!(rejected("search is too long"), "search is too long");
+    }
 
     #[test]
     fn invite_address_prefers_configured_public_host() {

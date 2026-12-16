@@ -35,6 +35,7 @@ use tracing::{debug, info, warn};
 use crate::blobs::BlobTransport;
 use crate::identity::ClientIdentity;
 
+pub use self::chat::MessagePage;
 pub use self::media::{
     PendingGopStream, VideoGopReceiver, VideoGopSender, VideoStreamTransport,
     VoiceDatagramTransport,

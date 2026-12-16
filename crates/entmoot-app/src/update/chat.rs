@@ -2,13 +2,14 @@
 
 use std::path::PathBuf;
 
-use entmoot_client_core::{ClientCommand, UploadId};
+use entmoot_client_core::{ClientCommand, MessagePage, UploadId};
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::wire::AttachmentInfo;
 use iced::widget::operation;
 use iced::widget::scrollable::AbsoluteOffset;
 use iced::{Task, window};
 
+use super::search::scroll_to_jump_target;
 use crate::attachments::{self, SaveState};
 use crate::chat::{ChatApplyOutcome, EditTarget, MESSAGE_PAGE_LIMIT, ParsedMarkdown, ReplyTarget};
 use crate::mentions;
@@ -19,51 +20,68 @@ use crate::{CHAT_TIMELINE_ID, COMPOSER_INPUT_ID, EMOJI_GRID_ID, emoji};
 
 impl EntmootApp {
     pub(super) fn select_text_channel(&mut self, id: String) -> Task<Message> {
+        self.show_text_channel(id, None)
+    }
+
+    /// Shows the text channel `id` at its newest message, or at `message_id`, lit up.
+    pub(super) fn show_text_channel(
+        &mut self,
+        id: String,
+        message_id: Option<&str>,
+    ) -> Task<Message> {
         self.show_connected_server();
         self.close_all_settings();
-        let mut should_load = false;
-        let mut mark_read = None;
-        let mut should_snap = false;
-        if let Some(conn) = self.connected.as_mut() {
-            conn.selected_text_channel = Some(id.clone());
-            conn.active_stage = ActiveStage::TextChat;
-            conn.mention_picker = MentionPicker::default();
-            if conn
+        let Some(conn) = self.connected.as_mut() else {
+            return Task::none();
+        };
+        conn.selected_text_channel = Some(id.clone());
+        conn.active_stage = ActiveStage::TextChat;
+        conn.mention_picker = MentionPicker::default();
+        if conn
+            .chat
+            .replying_to
+            .as_ref()
+            .is_some_and(|r| r.channel_id != id)
+        {
+            conn.chat.replying_to = None;
+        }
+        conn.chat.reaction_picker_for = None;
+        conn.chat.message_menu = None;
+        conn.chat.selection = None;
+        conn.chat.jumped_to = None;
+        let page = match message_id {
+            Some(message_id) => conn.chat.begin_jump(&id, message_id),
+            None => conn
                 .chat
-                .replying_to
-                .as_ref()
-                .is_some_and(|r| r.channel_id != id)
-            {
-                conn.chat.replying_to = None;
-            }
-            conn.chat.reaction_picker_for = None;
-            conn.chat.message_menu = None;
-            conn.chat.selection = None;
-            if conn.chat.begin_initial_load(&id) {
-                should_load = true;
-            } else {
-                mark_read = conn.chat.mark_channel_visible(&id);
-                should_snap = true;
-            }
+                .begin_initial_load(&id)
+                .then_some(MessagePage::Newest),
+        };
+        if let Some(page) = page {
+            self.load_messages(id, page);
+            self.sync_images();
+            return Task::none();
         }
-        if should_load {
-            self.send_cmd(ClientCommand::LoadMessages {
-                channel_id: id,
-                before_message_id: None,
-                limit: MESSAGE_PAGE_LIMIT,
-            });
-        }
-        if let Some((channel_id, last_read_message_id)) = mark_read {
+        if let Some((channel_id, last_read_message_id)) = conn.chat.mark_channel_visible(&id) {
             self.send_cmd(ClientCommand::MarkRead {
                 channel_id,
                 last_read_message_id,
             });
         }
         self.sync_images();
-        if should_snap {
-            return operation::snap_to_end(CHAT_TIMELINE_ID);
+        if message_id.is_some() {
+            scroll_to_jump_target()
+        } else {
+            operation::snap_to_end(CHAT_TIMELINE_ID)
         }
-        Task::none()
+    }
+
+    /// Asks for the `page` of `channel_id` that the chat has marked as loading.
+    pub(super) fn load_messages(&self, channel_id: String, page: MessagePage) {
+        self.send_cmd(ClientCommand::LoadMessages {
+            channel_id,
+            page,
+            limit: MESSAGE_PAGE_LIMIT,
+        });
     }
 
     pub(super) fn handle_chat_draft_changed(&mut self, value: String) {
@@ -200,18 +218,19 @@ impl EntmootApp {
         });
     }
 
-    pub(super) fn handle_load_older_messages(&mut self) {
-        let req = self.connected.as_mut().and_then(|conn| {
-            let ch_id = conn.selected_text_channel.clone()?;
-            let cursor = conn.chat.begin_load_older(&ch_id)?;
-            Some((ch_id, cursor))
+    /// Loads the selected channel's messages just before, or after, those shown.
+    pub(super) fn handle_load_adjacent_messages(&mut self, newer: bool) {
+        let request = self.connected.as_mut().and_then(|conn| {
+            let channel_id = conn.selected_text_channel.clone()?;
+            let page = if newer {
+                conn.chat.begin_load_newer(&channel_id)?
+            } else {
+                conn.chat.begin_load_older(&channel_id)?
+            };
+            Some((channel_id, page))
         });
-        if let Some((channel_id, cursor)) = req {
-            self.send_cmd(ClientCommand::LoadMessages {
-                channel_id,
-                before_message_id: Some(cursor),
-                limit: MESSAGE_PAGE_LIMIT,
-            });
+        if let Some((channel_id, page)) = request {
+            self.load_messages(channel_id, page);
         }
     }
 
@@ -281,7 +300,8 @@ impl EntmootApp {
     }
 
     /// Carries out what a [`crate::chat::ChatStore`] change asks for: persisting the read marker,
-    /// snapping the timeline to the bottom and parsing Markdown off the UI thread.
+    /// scrolling the timeline to the bottom or the message we jumped to, and parsing Markdown off
+    /// the UI thread.
     pub(super) fn apply_chat_outcome(&mut self, outcome: ChatApplyOutcome) -> Task<Message> {
         self.sync_images();
         // Someone mentioned us while no window of ours has focus: flash the taskbar entry.
@@ -299,23 +319,27 @@ impl EntmootApp {
                 last_read_message_id,
             });
         }
-        let snap = if outcome.snap_to_bottom {
-            operation::snap_to_end(CHAT_TIMELINE_ID)
+        let has_jobs = !outcome.markdown_jobs.is_empty();
+        let parsed = Task::batch(outcome.markdown_jobs.into_iter().map(parse_markdown));
+        let (scroll, parsed) = if outcome.show_jump_target {
+            let parsed = if has_jobs {
+                parsed.chain(Task::done(Message::ScrollToJumpTarget))
+            } else {
+                parsed
+            };
+            (scroll_to_jump_target(), parsed)
+        } else if outcome.snap_to_bottom {
+            (operation::snap_to_end(CHAT_TIMELINE_ID), parsed)
         } else {
-            Task::none()
+            (Task::none(), parsed)
         };
-        Task::batch(
-            outcome
-                .markdown_jobs
-                .into_iter()
-                .map(parse_markdown)
-                .chain([snap, attention]),
-        )
+        Task::batch([parsed, scroll, attention])
     }
 
     /// Sends the composer's message in `ch_id`: its draft (with mentions as tokens), the reply
     /// it answers and its uploaded files. If files are still uploading, it is sent once they
-    /// have finished instead.
+    /// have finished instead. An older part of the channel makes way for its newest messages,
+    /// which ours joins.
     pub(super) fn send_chat(&mut self, ch_id: String) {
         let pending = self.connected.as_mut().and_then(|conn| {
             // The core drops requests while it reconnects; the draft waits.
@@ -342,9 +366,15 @@ impl EntmootApp {
                 .take()
                 .filter(|r| r.channel_id == ch_id)
                 .map(|r| r.message_id);
-            Some((ch_id, content, reply_to_id, attachments))
+            conn.chat.jumped_to = None;
+            let to_present =
+                conn.chat.shows_older_part(&ch_id) && conn.chat.begin_initial_load(&ch_id);
+            Some((ch_id, content, reply_to_id, attachments, to_present))
         });
-        if let Some((channel_id, content, reply_to_id, attachments)) = pending {
+        if let Some((channel_id, content, reply_to_id, attachments, to_present)) = pending {
+            if to_present {
+                self.load_messages(channel_id.clone(), MessagePage::Newest);
+            }
             self.send_cmd(ClientCommand::SendMessage {
                 channel_id,
                 content,

@@ -3,6 +3,7 @@
 mod chat;
 mod media;
 mod moderation;
+pub(crate) mod search;
 mod servers;
 mod tray;
 

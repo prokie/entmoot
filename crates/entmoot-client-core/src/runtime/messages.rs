@@ -10,14 +10,14 @@ use entmoot_audio::{
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::{CertFingerprint, InviteUri};
 use entmoot_proto::wire::{
-    BanInfo, ChannelInfo, ChannelKind, ChatEvent, ChatMessage, InviteInfo, NewAttachment,
-    ReadStateInfo, Role, SoundboardSoundInfo, UserInfo, VideoStreamInfo, VideoStreamKind,
-    VoiceChannelParticipants, VoiceParticipant,
+    BanInfo, ChannelInfo, ChannelKind, ChatEvent, InviteInfo, ListMessagesResponse, NewAttachment,
+    ReadStateInfo, Role, SearchMessagesResponse, SoundboardSoundInfo, UserInfo, VideoStreamInfo,
+    VideoStreamKind, VoiceChannelParticipants, VoiceParticipant,
 };
 use entmoot_video::{CaptureTargetInfo, CaptureThumbnail, VideoCapabilities, WebcamDeviceInfo};
 
 use crate::attachments::{DecodedImage, UploadId};
-use crate::client::ChannelChanges;
+use crate::client::{ChannelChanges, MessagePage};
 use crate::ptt::{PttKey, PttStatus};
 use crate::storage::{ClientConfig, SavedInputMode, SavedServer};
 use crate::update::UpdateStatus;
@@ -266,9 +266,19 @@ pub enum ClientCommand {
     LoadMessages {
         /// Target text channel ID.
         channel_id: String,
-        /// Optional ULID cursor to load messages strictly older than this ID.
-        before_message_id: Option<String>,
+        /// Which of its messages to load.
+        page: MessagePage,
         /// Maximum number of messages to fetch (server clamps to `1..=100`).
+        limit: u32,
+    },
+    /// Find messages by their words in every text channel of the viewed server. Answered by
+    /// [`ClientUpdate::MessageSearchFinished`].
+    SearchMessages {
+        /// The words to find.
+        query: String,
+        /// The last message found so far, to find older ones (`None` = start from the newest).
+        before_message_id: Option<String>,
+        /// Maximum number of messages to find (server clamps to `1..=100`).
         limit: u32,
     },
     /// Send a new Markdown text message in a text channel.
@@ -687,16 +697,23 @@ pub enum ClientUpdate {
     /// The people banned from the viewed server, most recently banned first, after
     /// [`ClientCommand::ListBans`] or [`ClientCommand::Unban`].
     BansListed(Vec<BanInfo>),
-    /// Page of historical messages fetched for a text channel.
+    /// A [`ClientCommand::LoadMessages`] finished.
     MessagesLoaded {
-        /// Channel whose messages were loaded.
+        /// The text channel.
         channel_id: String,
-        /// Cursor that was queried (`None` = newest page).
+        /// The page that was asked for.
+        page: MessagePage,
+        /// The page of messages, or why it could not be loaded.
+        result: Result<ListMessagesResponse, String>,
+    },
+    /// A [`ClientCommand::SearchMessages`] finished.
+    MessageSearchFinished {
+        /// The words that were searched for.
+        query: String,
+        /// Where the search went on from (`None` = the newest message).
         before_message_id: Option<String>,
-        /// Messages in oldest-to-newest chronological order.
-        messages: Vec<ChatMessage>,
-        /// True when even older messages exist before the first item.
-        has_more: bool,
+        /// The messages found, newest first, or why the search failed.
+        result: Result<SearchMessagesResponse, String>,
     },
     /// Real-time text chat event broadcast by the server.
     ChatEvent(ChatEvent),

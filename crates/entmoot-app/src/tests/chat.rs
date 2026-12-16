@@ -3,9 +3,11 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use entmoot_client_core::{ClientCommand, ClientUpdate};
+use entmoot_client_core::{ClientCommand, ClientUpdate, MessagePage};
 use entmoot_proto::blob::BlobHash;
-use entmoot_proto::wire::{AttachmentInfo, ChannelInfo, ChannelKind, UserInfo};
+use entmoot_proto::wire::{
+    AttachmentInfo, ChannelInfo, ChannelKind, ListMessagesResponse, UserInfo,
+};
 use iced::window;
 use tokio::sync::mpsc;
 
@@ -381,14 +383,16 @@ fn thumbnails_load_for_the_open_channel_and_full_images_for_the_viewer() {
     sent_commands(&mut rx);
     let _ = app.update(core_update(ClientUpdate::MessagesLoaded {
         channel_id: "general".into(),
-        before_message_id: None,
-        messages: vec![entmoot_proto::wire::ChatMessage {
-            id: "m1".into(),
-            channel_id: "general".into(),
-            attachments: vec![photo.clone(), notes.clone()],
-            ..Default::default()
-        }],
-        has_more: false,
+        page: MessagePage::Newest,
+        result: Ok(ListMessagesResponse {
+            messages: vec![entmoot_proto::wire::ChatMessage {
+                id: "m1".into(),
+                channel_id: "general".into(),
+                attachments: vec![photo.clone(), notes.clone()],
+                ..Default::default()
+            }],
+            ..ListMessagesResponse::default()
+        }),
     }));
     let load_requests = |sent: Vec<ClientCommand>| -> Vec<BlobHash> {
         sent.into_iter()
@@ -511,19 +515,21 @@ fn the_emoji_picker_writes_emoji_and_reacts_to_messages() {
     let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![general])));
     let _ = app.update(core_update(ClientUpdate::MessagesLoaded {
         channel_id: "general".into(),
-        before_message_id: None,
-        messages: vec![ChatMessage {
-            id: "m1".into(),
-            channel_id: "general".into(),
-            author_id: "olive".into(),
-            content: "hi".into(),
-            reactions: vec![ReactionSummary {
-                emoji: "🦆".into(),
-                user_ids: vec!["me".into()],
+        page: MessagePage::Newest,
+        result: Ok(ListMessagesResponse {
+            messages: vec![ChatMessage {
+                id: "m1".into(),
+                channel_id: "general".into(),
+                author_id: "olive".into(),
+                content: "hi".into(),
+                reactions: vec![ReactionSummary {
+                    emoji: "🦆".into(),
+                    user_ids: vec!["me".into()],
+                }],
+                ..ChatMessage::default()
             }],
-            ..ChatMessage::default()
-        }],
-        has_more: false,
+            ..ListMessagesResponse::default()
+        }),
     }));
     sent_commands(&mut rx);
     let composer = || Message::ToggleEmojiPicker(EmojiTarget::Composer("general".into()));
@@ -639,16 +645,18 @@ fn messages_can_be_copied_via_menu_and_links_render_and_handle_clicks() {
     let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![general])));
     let _ = app.update(core_update(ClientUpdate::MessagesLoaded {
         channel_id: "general".into(),
-        before_message_id: None,
-        messages: vec![ChatMessage {
-            id: "m1".into(),
-            channel_id: "general".into(),
-            author_id: "bob".into(),
-            author_name: "Bob".into(),
-            content: "Check https://example.com and [docs](https://docs.rs)".into(),
-            ..ChatMessage::default()
-        }],
-        has_more: false,
+        page: MessagePage::Newest,
+        result: Ok(ListMessagesResponse {
+            messages: vec![ChatMessage {
+                id: "m1".into(),
+                channel_id: "general".into(),
+                author_id: "bob".into(),
+                author_name: "Bob".into(),
+                content: "Check https://example.com and [docs](https://docs.rs)".into(),
+                ..ChatMessage::default()
+            }],
+            ..ListMessagesResponse::default()
+        }),
     }));
 
     // Rendering a message with bare and Markdown links succeeds.
@@ -737,26 +745,28 @@ fn chat_text_selection_tracks_owner_copies_and_clears_on_escape_edit_and_delete(
     let _ = app.update(core_update(ClientUpdate::ChannelsUpdated(vec![general])));
     let _ = app.update(core_update(ClientUpdate::MessagesLoaded {
         channel_id: "general".into(),
-        before_message_id: None,
-        messages: vec![
-            ChatMessage {
-                id: "m1".into(),
-                channel_id: "general".into(),
-                author_id: "bob".into(),
-                author_name: "Bob".into(),
-                content: "# Heading\n\nParagraph with https://example.com".into(),
-                ..ChatMessage::default()
-            },
-            ChatMessage {
-                id: "m2".into(),
-                channel_id: "general".into(),
-                author_id: "bob".into(),
-                author_name: "Bob".into(),
-                content: "Second message".into(),
-                ..ChatMessage::default()
-            },
-        ],
-        has_more: false,
+        page: MessagePage::Newest,
+        result: Ok(ListMessagesResponse {
+            messages: vec![
+                ChatMessage {
+                    id: "m1".into(),
+                    channel_id: "general".into(),
+                    author_id: "bob".into(),
+                    author_name: "Bob".into(),
+                    content: "# Heading\n\nParagraph with https://example.com".into(),
+                    ..ChatMessage::default()
+                },
+                ChatMessage {
+                    id: "m2".into(),
+                    channel_id: "general".into(),
+                    author_id: "bob".into(),
+                    author_name: "Bob".into(),
+                    content: "Second message".into(),
+                    ..ChatMessage::default()
+                },
+            ],
+            ..ListMessagesResponse::default()
+        }),
     }));
 
     let block_a = SelectionBlock {

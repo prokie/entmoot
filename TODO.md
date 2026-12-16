@@ -4,7 +4,6 @@ Open roadmap items from [plan.md](plan.md), grouped by topic. Finished work is i
 
 ## Chat
 - [ ] Track @mentions on background servers and those received while offline.
-- [ ] Message search (SQLite FTS5).
 - [ ] Drag-and-drop files on Wayland. Blocked: winit 0.30 has no Wayland file drops.
 
 ## Streaming
@@ -21,5 +20,5 @@ Open roadmap items from [plan.md](plan.md), grouped by topic. Finished work is i
 - [ ] Published Docker image for the server.
 
 ## Server & identity
-- [ ] Private channels, visible only to chosen members. Their files need the same check: today any member can download a file whose hash they know.
+- [ ] Private channels, visible only to chosen members. Their files and message search need the same check: today any member can download a file whose hash they know, and a search covers every channel.
 - [ ] 24-word recovery backup for the identity key.

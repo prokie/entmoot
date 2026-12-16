@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use entmoot_client_core::MessagePage;
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::wire::{AttachmentInfo, ChatMessage, Role, UserInfo};
 use iced::advanced::text::Highlight;
@@ -30,8 +31,8 @@ use crate::chat::{
 };
 use crate::emoji::{self, EMOJI_FONT};
 use crate::{
-    CHAT_TIMELINE_ID, COMPOSER_INPUT_ID, ConnectedServerState, EmojiTarget, EntmootApp, Message,
-    mentions, theme,
+    CHAT_TIMELINE_ID, COMPOSER_INPUT_ID, ConnectedServerState, EmojiTarget, EntmootApp,
+    JUMP_TARGET_ID, Message, mentions, theme,
 };
 
 /// Inline images are scaled down to fit this box.
@@ -48,7 +49,7 @@ const BOLD: Font = Font {
     ..Font::DEFAULT
 };
 /// Authors' names, a little heavier than their messages so they stand out when scanning.
-const SEMIBOLD: Font = Font {
+pub(super) const SEMIBOLD: Font = Font {
     weight: font::Weight::Semibold,
     ..Font::DEFAULT
 };
@@ -251,7 +252,7 @@ fn mention_pills(
 
 impl EntmootApp {
     /// The selected text channel: its header bar, then `banners`, then the timeline, composer
-    /// and members drawer.
+    /// and members drawer, or the message search in the drawer's place.
     pub(super) fn view_text_chat_stage<'a>(
         &'a self,
         conn: &'a ConnectedServerState,
@@ -293,12 +294,40 @@ impl EntmootApp {
             );
         }
 
+        let searching = conn.search.is_some();
+        let search = button(icons::icon(
+            Icon::Search,
+            16.0,
+            if searching {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::ICON
+            },
+        ))
+        .padding([5, 8])
+        .style(theme::ghost_toggle_button(searching))
+        .on_press(if searching {
+            Message::CloseSearch
+        } else {
+            Message::OpenSearch
+        });
+        header_row = header_row.push(with_tooltip(
+            search,
+            if searching {
+                "Close search"
+            } else {
+                "Search messages (Ctrl+F)"
+            },
+            tooltip::Position::Bottom,
+        ));
+
+        let show_members = conn.show_members && !searching;
         let members = button(
             row![
                 icons::icon(
                     Icon::Users,
                     16.0,
-                    if conn.show_members {
+                    if show_members {
                         theme::TEXT_PRIMARY
                     } else {
                         theme::ICON
@@ -310,9 +339,9 @@ impl EntmootApp {
             .align_y(Alignment::Center),
         )
         .padding([5, 8])
-        .style(theme::ghost_toggle_button(conn.show_members))
+        .style(theme::ghost_toggle_button(show_members))
         .on_press(Message::ToggleMembersDrawer);
-        let members_tip = if conn.show_members {
+        let members_tip = if show_members {
             "Hide members"
         } else {
             "Show members (online/all)"
@@ -332,7 +361,7 @@ impl EntmootApp {
         let mut timeline = Column::new().padding([12, 0]).width(Length::Fill);
 
         if let Some(state) = ch_state {
-            if state.messages.is_empty() && state.loading {
+            if state.messages.is_empty() && state.loading.is_some() {
                 timeline = timeline.push(
                     container(text("Loading messages…").size(13).color(theme::TEXT_MUTED))
                         .padding([0.0, ROW_PADDING_X]),
@@ -340,24 +369,21 @@ impl EntmootApp {
             } else if !state.has_more {
                 timeline = timeline.push(channel_intro(ch_name, state.messages.is_empty()));
             } else {
-                let load_label = if state.loading {
-                    "Loading older messages…"
-                } else {
-                    "Load older messages"
-                };
-                let mut load_btn = button(text(load_label).size(12))
-                    .padding([6, 12])
-                    .style(theme::toggle_button(false, false));
-                if !state.loading {
-                    load_btn = load_btn.on_press(Message::LoadOlderMessages);
-                }
                 timeline = timeline.push(
-                    container(load_btn)
-                        .padding(Padding {
-                            bottom: 8.0,
-                            ..Padding::ZERO
-                        })
-                        .center_x(Length::Fill),
+                    container(load_messages_button(
+                        "Load older messages",
+                        "Loading older messages…",
+                        matches!(state.loading, Some(MessagePage::Before(_))),
+                        state
+                            .loading
+                            .is_none()
+                            .then_some(Message::LoadOlderMessages),
+                    ))
+                    .padding(Padding {
+                        bottom: 8.0,
+                        ..Padding::ZERO
+                    })
+                    .center_x(Length::Fill),
                 );
             }
 
@@ -376,6 +402,24 @@ impl EntmootApp {
                     md_settings,
                 ));
                 previous = Some(&rendered.msg);
+            }
+            if state.has_newer && !state.messages.is_empty() {
+                timeline = timeline.push(
+                    container(load_messages_button(
+                        "Load newer messages",
+                        "Loading newer messages…",
+                        matches!(state.loading, Some(MessagePage::After(_))),
+                        state
+                            .loading
+                            .is_none()
+                            .then_some(Message::LoadNewerMessages),
+                    ))
+                    .padding(Padding {
+                        top: 12.0,
+                        ..Padding::ZERO
+                    })
+                    .center_x(Length::Fill),
+                );
             }
         } else {
             timeline = timeline.push(
@@ -404,10 +448,34 @@ impl EntmootApp {
         .height(Length::Fill)
         .align_bottom(Length::Fill);
 
-        // Pinned message composer at the bottom. The reply banner, mention suggestions and files
-        // go above the input in a column of their own that is always there: the input must keep
-        // its place in the widget tree, or it loses its focus (and Enter) as they come and go.
+        // Pinned message composer at the bottom. The way back from older messages, the reply
+        // banner, mention suggestions and files go above the input in a column of their own that
+        // is always there: the input must keep its place in the widget tree, or it loses its
+        // focus (and Enter) as they come and go.
         let mut above_input = Column::new().spacing(8).width(Length::Fill);
+
+        let shows_older_part = conn.chat.shows_older_part(ch_id);
+        if shows_older_part {
+            above_input = above_input.push(
+                container(
+                    row![
+                        text("You're viewing older messages")
+                            .size(12)
+                            .color(theme::TEXT_PRIMARY)
+                            .width(Length::Fill),
+                        button(text("Jump to present").size(11))
+                            .padding([2, 8])
+                            .style(theme::subtle_action_button)
+                            .on_press(Message::JumpToPresent),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 10])
+                .width(Length::Fill)
+                .style(theme::reply_banner_style),
+            );
+        }
 
         let reply = conn
             .chat
@@ -534,7 +602,8 @@ impl EntmootApp {
             )
         };
 
-        let has_above = reply.is_some() || suggestions.is_some() || !uploads.is_empty();
+        let has_above =
+            shows_older_part || reply.is_some() || suggestions.is_some() || !uploads.is_empty();
         let composer_col = column![
             container(above_input).padding(Padding {
                 bottom: if has_above { 8.0 } else { 0.0 },
@@ -603,7 +672,9 @@ impl EntmootApp {
             .height(Length::Fill)
             .push(chat_column);
 
-        if conn.show_members {
+        if let Some(search) = &conn.search {
+            body_row = body_row.push(Self::view_message_search(conn, search));
+        } else if conn.show_members {
             body_row = body_row.push(self.view_members_drawer(conn));
         }
 
@@ -843,7 +914,9 @@ impl EntmootApp {
                 right: ROW_PADDING_X,
             })
             .width(Length::Fill);
-        if rendered.mentions(&conn.self_user.id) {
+        if conn.chat.jumped_to.as_deref() == Some(msg.id.as_str()) {
+            row_box = row_box.id(JUMP_TARGET_ID).style(theme::jumped_row_style);
+        } else if rendered.mentions(&conn.self_user.id) {
             row_box = row_box.style(theme::mentioned_row_style);
         }
 
@@ -968,6 +1041,21 @@ fn opens_profile<'a>(
     mouse_area(content)
         .on_press(Message::ShowProfile(Some(user_id.to_string())))
         .interaction(mouse::Interaction::Pointer)
+        .into()
+}
+
+/// A button loading more of the channel's messages, reading `busy_label` while it does so
+/// (`busy`). Without `on_press`, it waits for messages already loading.
+fn load_messages_button<'a>(
+    label: &'a str,
+    busy_label: &'a str,
+    busy: bool,
+    on_press: Option<Message>,
+) -> Element<'a, Message> {
+    button(text(if busy { busy_label } else { label }).size(12))
+        .padding([6, 12])
+        .style(theme::toggle_button(false, false))
+        .on_press_maybe(on_press)
         .into()
 }
 

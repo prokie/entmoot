@@ -3,9 +3,11 @@
 use std::collections::BTreeMap;
 
 use entmoot_proto::wire::{
-    AttachmentInfo, ChannelKind, ChatMessage, ReactionSummary, ReadStateInfo, Role,
+    AttachmentInfo, ChannelKind, ChatMessage, ListMessagesResponse, ReactionSummary, ReadStateInfo,
+    Role,
 };
 use sqlx::Row;
+use sqlx::sqlite::SqliteRow;
 
 use super::{BlobImageRow, Database, unix_now_ms};
 
@@ -15,6 +17,46 @@ pub const MAX_MESSAGE_CHARS: usize = 8_000;
 pub const MAX_EMOJI_CHARS: usize = 32;
 /// Maximum messages returned in one `ListMessages` page.
 pub const MAX_LIST_MESSAGES_LIMIT: u32 = 100;
+
+/// A query for the columns [`row_to_chat_message`] reads, from the messages `m` and their authors
+/// `u` that the `FROM` clause and everything after it, `$from`, name.
+macro_rules! message_query {
+    ($($from:literal),+) => {
+        concat!(
+            "SELECT m.id, m.channel_id, m.author_id, u.display_name AS author_name, \
+                    m.content, m.reply_to_id, m.created_at_ms, m.edited_at_ms ",
+            $($from),+
+        )
+    };
+}
+pub(super) use message_query;
+
+/// A query for `?3` of the messages in channel `?1` next to message `?2`, as `$bound` compares
+/// and orders them.
+macro_rules! history_query {
+    ($bound:literal) => {
+        message_query!(
+            "FROM messages m JOIN users u ON u.id = m.author_id \
+             WHERE m.channel_id = ?1 AND m.deleted_at_ms IS NULL AND ",
+            $bound,
+            " LIMIT ?3"
+        )
+    };
+}
+
+/// Which page of a channel's history to list. Message IDs sort by when they were sent, so the
+/// message named need not exist any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryPage<'a> {
+    /// The newest messages.
+    Newest,
+    /// The newest messages older than this one.
+    Before(&'a str),
+    /// The oldest messages newer than this one.
+    After(&'a str),
+    /// This message and those on either side of it.
+    Around(&'a str),
+}
 
 /// An uploaded file to attach to a new message, already checked against the blob store.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,13 +178,14 @@ impl Database {
             .ok_or(ChatDbError::NotFound("inserted message missing"))
     }
 
-    /// Cursor-paginated message history (`before_message_id`), returned oldest-to-newest.
+    /// A page of a channel's history, oldest first, with whether there is more on the sides the
+    /// page was read towards.
     pub async fn list_messages(
         &self,
         channel_id: &str,
-        before_message_id: Option<&str>,
+        page: HistoryPage<'_>,
         limit: u32,
-    ) -> Result<(Vec<ChatMessage>, bool), ChatDbError> {
+    ) -> Result<ListMessagesResponse, ChatDbError> {
         let ch_exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM channels WHERE id = ?1")
             .bind(channel_id)
             .fetch_one(&self.pool)
@@ -151,52 +194,75 @@ impl Database {
             return Err(ChatDbError::NotFound("channel does not exist"));
         }
 
-        let page_limit = if limit == 0 {
-            50
-        } else {
-            limit.min(MAX_LIST_MESSAGES_LIMIT)
-        } as i64;
-        let fetch_limit = page_limit + 1;
+        const NEWEST: &str = history_query!("?2 IS NULL ORDER BY m.id DESC");
+        const OLDER: &str = history_query!("m.id < ?2 ORDER BY m.id DESC");
+        const UP_TO: &str = history_query!("m.id <= ?2 ORDER BY m.id DESC");
+        const NEWER: &str = history_query!("m.id > ?2 ORDER BY m.id");
 
-        let rows = if let Some(before_id) = before_message_id.filter(|s| !s.is_empty()) {
-            sqlx::query(
-                "SELECT m.id, m.channel_id, m.author_id, u.display_name AS author_name, \
-                        m.content, m.reply_to_id, m.created_at_ms, m.edited_at_ms \
-                 FROM messages m \
-                 JOIN users u ON u.id = m.author_id \
-                 WHERE m.channel_id = ?1 AND m.deleted_at_ms IS NULL AND m.id < ?2 \
-                 ORDER BY m.id DESC LIMIT ?3",
-            )
-            .bind(channel_id)
-            .bind(before_id)
-            .bind(fetch_limit)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT m.id, m.channel_id, m.author_id, u.display_name AS author_name, \
-                        m.content, m.reply_to_id, m.created_at_ms, m.edited_at_ms \
-                 FROM messages m \
-                 JOIN users u ON u.id = m.author_id \
-                 WHERE m.channel_id = ?1 AND m.deleted_at_ms IS NULL \
-                 ORDER BY m.id DESC LIMIT ?2",
-            )
-            .bind(channel_id)
-            .bind(fetch_limit)
-            .fetch_all(&self.pool)
-            .await?
+        let limit = page_limit(limit, 50);
+        // The query reading the older part of the page (newest first) and how much of it, then
+        // the same for the newer part.
+        let (id, older, newer) = match page {
+            HistoryPage::Newest => (None, Some((NEWEST, limit)), None),
+            HistoryPage::Before(id) => (Some(id), Some((OLDER, limit)), None),
+            HistoryPage::After(id) => (Some(id), None, Some((NEWER, limit))),
+            HistoryPage::Around(id) => (
+                Some(id),
+                Some((UP_TO, limit - limit / 2)),
+                Some((NEWER, limit / 2)),
+            ),
         };
+        let mut history = ListMessagesResponse::default();
+        if let Some((query, limit)) = older {
+            let (messages, more) = self.history_part(query, channel_id, id, limit).await?;
+            history.messages = messages;
+            history.messages.reverse();
+            history.has_more = more;
+        }
+        if let Some((query, limit)) = newer {
+            let (messages, more) = self.history_part(query, channel_id, id, limit).await?;
+            history.messages.extend(messages);
+            history.has_newer = more;
+        }
+        Ok(history)
+    }
 
-        let has_more = (rows.len() as i64) > page_limit;
-        let mut messages = Vec::with_capacity(rows.len().min(page_limit as usize));
-        for row in rows.into_iter().take(page_limit as usize) {
-            let mut msg = row_to_chat_message(&row);
+    /// Up to `limit` messages that `query` (a [`history_query!`]) finds next to message `id`, and
+    /// whether it finds more.
+    async fn history_part(
+        &self,
+        query: &'static str,
+        channel_id: &str,
+        id: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<ChatMessage>, bool), sqlx::Error> {
+        let rows = sqlx::query(query)
+            .bind(channel_id)
+            .bind(id)
+            .bind(i64::from(limit) + 1)
+            .fetch_all(&self.pool)
+            .await?;
+        self.page_of_messages(rows, limit).await
+    }
+
+    /// The messages of the first `limit` of `rows` (from a [`message_query!`]), and whether there
+    /// were more rows.
+    pub(super) async fn page_of_messages(
+        &self,
+        mut rows: Vec<SqliteRow>,
+        limit: u32,
+    ) -> Result<(Vec<ChatMessage>, bool), sqlx::Error> {
+        let limit = limit as usize;
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        let mut messages = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let mut msg = row_to_chat_message(row);
             msg.attachments = self.load_attachments(&msg.id).await?;
             msg.reactions = self.load_reactions(&msg.id).await?;
             messages.push(msg);
         }
-        messages.reverse();
-        Ok((messages, has_more))
+        Ok((messages, more))
     }
 
     /// Edits a message's text content (author only) and stamps `edited_at_ms`.
@@ -388,13 +454,10 @@ impl Database {
         &self,
         message_id: &str,
     ) -> Result<Option<ChatMessage>, sqlx::Error> {
-        let row = sqlx::query(
-            "SELECT m.id, m.channel_id, m.author_id, u.display_name AS author_name, \
-                    m.content, m.reply_to_id, m.created_at_ms, m.edited_at_ms \
-             FROM messages m \
-             JOIN users u ON u.id = m.author_id \
-             WHERE m.id = ?1 AND m.deleted_at_ms IS NULL",
-        )
+        let row = sqlx::query(message_query!(
+            "FROM messages m JOIN users u ON u.id = m.author_id \
+             WHERE m.id = ?1 AND m.deleted_at_ms IS NULL"
+        ))
         .bind(message_id)
         .fetch_optional(&self.pool)
         .await?;
@@ -459,6 +522,14 @@ impl Database {
     }
 }
 
+/// How many messages to list for a requested `limit`: `default` if it is 0.
+pub(super) fn page_limit(limit: u32, default: u32) -> u32 {
+    match limit {
+        0 => default,
+        limit => limit.min(MAX_LIST_MESSAGES_LIMIT),
+    }
+}
+
 /// Trims a message's text and checks its length. It may be empty if the message has attachments.
 fn validate_message_content(raw: &str, has_attachments: bool) -> Result<&str, ChatDbError> {
     let trimmed = raw.trim();
@@ -476,7 +547,7 @@ fn validate_message_content(raw: &str, has_attachments: bool) -> Result<&str, Ch
     Ok(trimmed)
 }
 
-fn row_to_chat_message(row: &sqlx::sqlite::SqliteRow) -> ChatMessage {
+fn row_to_chat_message(row: &SqliteRow) -> ChatMessage {
     ChatMessage {
         id: row.get("id"),
         channel_id: row.get("channel_id"),

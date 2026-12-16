@@ -1,12 +1,26 @@
-//! Text chat, reactions, and read-state RPCs on [`ClientSession`].
+//! Text chat, search, reactions, and read-state RPCs on [`ClientSession`].
 
 use entmoot_proto::wire::{
-    ChatMessage, DeleteMessageRequest, EditMessageRequest, ListMessagesRequest, MarkReadRequest,
-    NewAttachment, ReactionSummary, SendMessageRequest, ToggleReactionRequest, client_envelope,
+    ChatMessage, DeleteMessageRequest, EditMessageRequest, ListMessagesRequest,
+    ListMessagesResponse, MarkReadRequest, NewAttachment, ReactionSummary, SearchMessagesRequest,
+    SearchMessagesResponse, SendMessageRequest, ToggleReactionRequest, client_envelope,
     server_envelope,
 };
 
 use super::{ClientError, ClientSession};
+
+/// The part of a text channel's history [`ClientSession::list_messages`] fetches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessagePage {
+    /// The newest messages.
+    Newest,
+    /// The newest messages older than the one with this ID.
+    Before(String),
+    /// The oldest messages newer than the one with this ID.
+    After(String),
+    /// The message with this ID and those on either side of it.
+    Around(String),
+}
 
 impl ClientSession {
     /// Sends a new text message (optionally replying to an existing message) in a text channel.
@@ -47,27 +61,56 @@ impl ClientSession {
         }
     }
 
-    /// Fetches a chronological page of messages from a text channel, optionally strictly older
-    /// than `before_message_id`. Returns `(messages, has_more)`.
+    /// Fetches a page of a text channel's messages, oldest first.
     pub async fn list_messages(
         &mut self,
         channel_id: impl Into<String>,
+        page: MessagePage,
+        limit: u32,
+    ) -> Result<ListMessagesResponse, ClientError> {
+        let mut request = ListMessagesRequest {
+            channel_id: channel_id.into(),
+            limit,
+            ..Default::default()
+        };
+        match page {
+            MessagePage::Newest => {}
+            MessagePage::Before(id) => request.before_message_id = Some(id),
+            MessagePage::After(id) => request.after_message_id = Some(id),
+            MessagePage::Around(id) => request.around_message_id = Some(id),
+        }
+        match self
+            .request(client_envelope::Payload::ListMessages(request))
+            .await?
+        {
+            server_envelope::Payload::ListMessages(resp) => Ok(resp),
+            other => Err(ClientError::UnexpectedResponse(format!(
+                "expected ListMessagesResponse, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Finds the messages that have every word of `query`, newest first, in all text channels.
+    /// Pass the last message found so far as `before_message_id` for the next page.
+    pub async fn search_messages(
+        &mut self,
+        query: impl Into<String>,
         before_message_id: Option<String>,
         limit: u32,
-    ) -> Result<(Vec<ChatMessage>, bool), ClientError> {
+    ) -> Result<SearchMessagesResponse, ClientError> {
         match self
-            .request(client_envelope::Payload::ListMessages(
-                ListMessagesRequest {
-                    channel_id: channel_id.into(),
+            .request(client_envelope::Payload::SearchMessages(
+                SearchMessagesRequest {
+                    query: query.into(),
                     before_message_id,
                     limit,
                 },
             ))
             .await?
         {
-            server_envelope::Payload::ListMessages(resp) => Ok((resp.messages, resp.has_more)),
+            server_envelope::Payload::SearchMessages(resp) => Ok(resp),
             other => Err(ClientError::UnexpectedResponse(format!(
-                "expected ListMessagesResponse, got {other:?}"
+                "expected SearchMessagesResponse, got {other:?}"
             ))),
         }
     }

@@ -1,18 +1,18 @@
-//! Chat requests: messages, reactions and read markers. Changes are broadcast to every client as
-//! [`ChatEvent`]s.
+//! Chat requests: messages, searches, reactions and read markers. Changes are broadcast to every
+//! client as [`ChatEvent`]s.
 
 use entmoot_proto::wire::server_envelope::Payload as Reply;
 use entmoot_proto::wire::{
     ChatEvent, DeleteMessageRequest, DeleteMessageResponse, EditMessageRequest,
-    EditMessageResponse, ListMessagesRequest, ListMessagesResponse, MarkReadRequest,
-    MarkReadResponse, MessageDeleted, ReactionsUpdated, SendMessageRequest, SendMessageResponse,
-    ToggleReactionRequest, ToggleReactionResponse, chat_event,
+    EditMessageResponse, ListMessagesRequest, MarkReadRequest, MarkReadResponse, MessageDeleted,
+    ReactionsUpdated, SearchMessagesRequest, SearchMessagesResponse, SendMessageRequest,
+    SendMessageResponse, ToggleReactionRequest, ToggleReactionResponse, chat_event,
 };
 use tracing::warn;
 
 use super::{RpcCtx, error_payload};
 use crate::attachments::resolve_attachments;
-use crate::db::ChatDbError;
+use crate::db::{ChatDbError, HistoryPage};
 
 impl RpcCtx<'_> {
     pub(super) async fn send_message(&self, req: SendMessageRequest) -> Reply {
@@ -49,14 +49,38 @@ impl RpcCtx<'_> {
     }
 
     pub(super) async fn list_messages(&self, req: ListMessagesRequest) -> Reply {
+        let id = |field: &Option<String>| field.clone().filter(|id| !id.is_empty());
+        let (around, after, before) = (
+            id(&req.around_message_id),
+            id(&req.after_message_id),
+            id(&req.before_message_id),
+        );
+        let page = match (&around, &after, &before) {
+            (Some(id), _, _) => HistoryPage::Around(id),
+            (_, Some(id), _) => HistoryPage::After(id),
+            (_, _, Some(id)) => HistoryPage::Before(id),
+            _ => HistoryPage::Newest,
+        };
         match self
             .state
             .db
-            .list_messages(&req.channel_id, req.before_message_id.as_deref(), req.limit)
+            .list_messages(&req.channel_id, page, req.limit)
+            .await
+        {
+            Ok(history) => Reply::ListMessages(history),
+            Err(e) => chat_db_err_payload(&self.user.id, e),
+        }
+    }
+
+    pub(super) async fn search_messages(&self, req: SearchMessagesRequest) -> Reply {
+        match self
+            .state
+            .db
+            .search_messages(&req.query, req.before_message_id.as_deref(), req.limit)
             .await
         {
             Ok((messages, has_more)) => {
-                Reply::ListMessages(ListMessagesResponse { messages, has_more })
+                Reply::SearchMessages(SearchMessagesResponse { messages, has_more })
             }
             Err(e) => chat_db_err_payload(&self.user.id, e),
         }

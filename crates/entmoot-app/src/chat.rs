@@ -5,8 +5,11 @@ use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use std::borrow::Cow;
 use std::collections::HashMap;
 
+use entmoot_client_core::MessagePage;
 use entmoot_proto::mention;
-use entmoot_proto::wire::{ChatEvent, ChatMessage, ReadStateInfo, UserInfo, chat_event};
+use entmoot_proto::wire::{
+    ChatEvent, ChatMessage, ListMessagesResponse, ReadStateInfo, UserInfo, chat_event,
+};
 use iced::widget::markdown;
 
 use crate::mentions::{self, MentionPick};
@@ -132,17 +135,25 @@ impl MarkdownJob {
     }
 }
 
-/// Cached message history and pagination state for one text channel.
+/// Cached message history and pagination state for one text channel: its newest messages, or an
+/// older part of it while a message found there is shown.
 #[derive(Debug, Default)]
 pub struct ChannelChatState {
-    /// Messages in chronological (oldest-to-newest) order, deduplicated by ULID.
+    /// Messages in chronological (oldest-to-newest) order, deduplicated by ULID, with none
+    /// missing in between.
     pub messages: Vec<RenderedMessage>,
     /// True if the server indicated older messages exist before `messages[0]`.
     pub has_more: bool,
+    /// True while an older part of the channel is shown, with newer messages after the last of
+    /// `messages`. New messages are then left out, as they don't follow it.
+    pub has_newer: bool,
     /// True after at least one initial page load completed for this channel.
     pub loaded: bool,
-    /// True while a `LoadMessages` request is currently in flight.
-    pub loading: bool,
+    /// The page a `LoadMessages` request in flight asked for.
+    pub loading: Option<MessagePage>,
+    /// The newest message left out since the request in flight was sent: its answer may claim to
+    /// reach the newest message without having this one.
+    left_out: Option<String>,
 }
 
 /// Pending reply context displayed above the message composer.
@@ -196,6 +207,9 @@ pub struct ChatApplyOutcome {
     pub mark_read: Option<(String, String)>,
     /// True when the visible chat timeline should snap to the latest message at the bottom.
     pub snap_to_bottom: bool,
+    /// True when the timeline should scroll to show [`ChatStore::jumped_to`], now and once
+    /// `markdown_jobs` are done (code blocks then change height).
+    pub show_jump_target: bool,
     /// Messages whose Markdown the caller should parse with [`MarkdownJob::run`] and hand back
     /// to [`ChatStore::apply_parsed_markdown`].
     pub markdown_jobs: Vec<MarkdownJob>,
@@ -227,6 +241,8 @@ pub struct ChatStore {
     pub message_menu: Option<String>,
     /// Text currently highlighted inside a chat message.
     pub selection: Option<ChatSelection>,
+    /// The found message we jumped to, lit up in the timeline until we go elsewhere.
+    pub jumped_to: Option<String>,
 }
 
 impl ChatStore {
@@ -341,31 +357,80 @@ impl ChatStore {
         self.drafts.insert(channel_id.to_string(), value);
     }
 
-    /// Marks `channel_id` as loading and returns `true` if a fresh `LoadMessages` should be issued.
+    /// Whether an older part of `channel_id` is loaded instead of its newest messages.
+    pub fn shows_older_part(&self, channel_id: &str) -> bool {
+        self.channels
+            .get(channel_id)
+            .is_some_and(|state| state.has_newer)
+    }
+
+    /// Marks `channel_id` as loading and returns `true` if a fresh `LoadMessages` should be
+    /// issued. An older part of the channel is dropped for its newest messages.
     pub fn begin_initial_load(&mut self, channel_id: &str) -> bool {
         let state = self.channels.entry(channel_id.to_string()).or_default();
-        if state.loaded || state.loading {
+        if state.has_newer {
+            *state = ChannelChatState::default();
+        }
+        if state.loaded || state.loading.is_some() {
             return false;
         }
-        state.loading = true;
+        state.loading = Some(MessagePage::Newest);
         true
     }
 
-    /// Marks `channel_id` as loading an older page and returns the oldest message ID cursor if
-    /// pagination is possible.
-    pub fn begin_load_older(&mut self, channel_id: &str) -> Option<String> {
+    /// Marks `channel_id` as loading an older page and returns the page to load if pagination is
+    /// possible.
+    pub fn begin_load_older(&mut self, channel_id: &str) -> Option<MessagePage> {
         let state = self.channels.get_mut(channel_id)?;
-        if state.loading || !state.has_more {
+        if state.loading.is_some() || !state.has_more {
             return None;
         }
-        let cursor = state.messages.first()?.msg.id.clone();
-        state.loading = true;
-        Some(cursor)
+        let page = MessagePage::Before(state.messages.first()?.msg.id.clone());
+        state.loading = Some(page.clone());
+        Some(page)
+    }
+
+    /// Marks `channel_id` as loading the messages after the older part shown, and returns the
+    /// page to load if there are any.
+    pub fn begin_load_newer(&mut self, channel_id: &str) -> Option<MessagePage> {
+        let state = self.channels.get_mut(channel_id)?;
+        if state.loading.is_some() || !state.has_newer {
+            return None;
+        }
+        let page = MessagePage::After(state.messages.last()?.msg.id.clone());
+        state.loading = Some(page.clone());
+        state.left_out = None;
+        Some(page)
+    }
+
+    /// Lights up `message_id` in `channel_id`. Unless it is loaded already, drops the channel's
+    /// messages for those around it and returns the page to load.
+    pub fn begin_jump(&mut self, channel_id: &str, message_id: &str) -> Option<MessagePage> {
+        self.jumped_to = Some(message_id.to_string());
+        if self.channels.get(channel_id).is_some_and(|state| {
+            state.loaded && state.messages.iter().any(|r| r.msg.id == message_id)
+        }) {
+            return None;
+        }
+        let page = MessagePage::Around(message_id.to_string());
+        self.channels.insert(
+            channel_id.to_string(),
+            ChannelChatState {
+                has_newer: true,
+                loading: Some(page.clone()),
+                ..ChannelChatState::default()
+            },
+        );
+        Some(page)
     }
 
     /// Clears any local unread badge for `channel_id` and returns `(channel_id, latest_msg_id)` if
-    /// the read marker advanced and should be persisted via `ClientCommand::MarkRead`.
+    /// the read marker advanced and should be persisted via `ClientCommand::MarkRead`. Does
+    /// nothing while an older part of the channel is shown.
     pub fn mark_channel_visible(&mut self, channel_id: &str) -> Option<(String, String)> {
+        if self.shows_older_part(channel_id) {
+            return None;
+        }
         self.unread_counts.remove(channel_id);
         self.mention_counts.remove(channel_id);
         let latest_id = self
@@ -376,23 +441,29 @@ impl ChatStore {
         self.advance_read_marker(channel_id, &latest_id)
     }
 
-    /// Applies a page returned by `ClientUpdate::MessagesLoaded`.
+    /// Applies a page returned by `ClientUpdate::MessagesLoaded`, unless we have asked for
+    /// another part of the channel since.
     pub fn apply_messages_loaded(
         &mut self,
         channel_id: String,
-        before_message_id: Option<String>,
-        messages: Vec<ChatMessage>,
-        has_more: bool,
+        page: &MessagePage,
+        history: ListMessagesResponse,
         visible_channel: Option<&str>,
     ) -> ChatApplyOutcome {
-        let is_initial = before_message_id.is_none();
-        let state = self.channels.entry(channel_id.clone()).or_default();
-        state.loading = false;
-        state.loaded = true;
-        state.has_more = has_more;
-
         let mut outcome = ChatApplyOutcome::default();
-        for msg in messages {
+        let Some(state) = self
+            .channels
+            .get_mut(&channel_id)
+            .filter(|state| state.loading.as_ref() == Some(page))
+        else {
+            return outcome;
+        };
+        state.loading = None;
+        state.loaded = true;
+        if !matches!(page, MessagePage::After(_)) {
+            state.has_more = history.has_more;
+        }
+        for msg in history.messages {
             upsert_sorted_message(
                 &mut state.messages,
                 msg,
@@ -401,11 +472,33 @@ impl ChatStore {
             );
         }
 
-        if is_initial && visible_channel == Some(channel_id.as_str()) {
-            outcome.mark_read = self.mark_channel_visible(&channel_id);
-            outcome.snap_to_bottom = true;
+        if matches!(page, MessagePage::After(_) | MessagePage::Around(_)) {
+            let last = state.messages.last().map(|r| r.msg.id.as_str());
+            state.has_newer = history.has_newer || state.left_out.as_deref() > last;
+        }
+
+        if visible_channel == Some(channel_id.as_str()) {
+            if !matches!(page, MessagePage::Before(_)) {
+                outcome.mark_read = self.mark_channel_visible(&channel_id);
+            }
+            outcome.snap_to_bottom = *page == MessagePage::Newest;
+            outcome.show_jump_target = matches!(page, MessagePage::Around(_));
         }
         outcome
+    }
+
+    /// Forgets that `page` was loading, as that failed. Returns true if the channel's newest
+    /// messages should be loaded in its place: a jump that failed left the channel empty.
+    pub fn load_failed(&mut self, channel_id: &str, page: &MessagePage) -> bool {
+        let Some(state) = self
+            .channels
+            .get_mut(channel_id)
+            .filter(|state| state.loading.as_ref() == Some(page))
+        else {
+            return false;
+        };
+        state.loading = None;
+        matches!(page, MessagePage::Around(_)) && self.begin_initial_load(channel_id)
     }
 
     /// Applies a real-time [`ChatEvent`] pushed by the server.
@@ -424,20 +517,26 @@ impl ChatStore {
                 let mentions_us = !is_self && mention::mentions(&msg.content, self_user_id);
 
                 let state = self.channels.entry(channel_id.clone()).or_default();
-                let inserted_new = upsert_sorted_message(
-                    &mut state.messages,
-                    msg,
-                    &self.names,
-                    &mut outcome.markdown_jobs,
-                );
-                outcome.mentioned = inserted_new && mentions_us;
+                let left_out = state.has_newer;
+                let is_new = if left_out {
+                    state.left_out = state.left_out.take().max(Some(msg_id.clone()));
+                    true
+                } else {
+                    upsert_sorted_message(
+                        &mut state.messages,
+                        msg,
+                        &self.names,
+                        &mut outcome.markdown_jobs,
+                    )
+                };
+                outcome.mentioned = is_new && mentions_us;
 
-                if visible_channel == Some(channel_id.as_str()) {
+                if !left_out && visible_channel == Some(channel_id.as_str()) {
                     self.unread_counts.remove(&channel_id);
                     self.mention_counts.remove(&channel_id);
                     outcome.mark_read = self.advance_read_marker(&channel_id, &msg_id);
                     outcome.snap_to_bottom = true;
-                } else if inserted_new && !is_self && self.is_unread(&channel_id, &msg_id) {
+                } else if is_new && !is_self && self.is_unread(&channel_id, &msg_id) {
                     *self.unread_counts.entry(channel_id.clone()).or_insert(0) += 1;
                     if mentions_us {
                         *self.mention_counts.entry(channel_id).or_insert(0) += 1;
@@ -507,7 +606,7 @@ impl ChatStore {
 
     /// Stores Markdown parsed by a [`MarkdownJob`], unless the message was edited or deleted,
     /// or a member it mentions renamed, since. Returns true if it is the newest message in its
-    /// channel.
+    /// channel, which the timeline should still be at the bottom for.
     pub fn apply_parsed_markdown(&mut self, parsed: ParsedMarkdown) -> bool {
         let ParsedMarkdown { job, items } = parsed;
         let Some(state) = self.channels.get_mut(&job.channel_id) else {
@@ -525,14 +624,7 @@ impl ChatStore {
             return false;
         }
         rendered.markdown = Some(items);
-        index + 1 == state.messages.len()
-    }
-
-    /// Clears in-flight loading flags across channels (used if a `LoadMessages` RPC fails).
-    pub fn clear_loading_flags(&mut self) {
-        for ch in self.channels.values_mut() {
-            ch.loading = false;
-        }
+        index + 1 == state.messages.len() && !state.has_newer && self.jumped_to.is_none()
     }
 
     /// Drops the loaded messages, and an edit or reaction picker on one of them, so channels
@@ -543,6 +635,7 @@ impl ChatStore {
         self.reaction_picker_for = None;
         self.message_menu = None;
         self.selection = None;
+        self.jumped_to = None;
     }
 
     /// Drops everything kept for channels `keep` rejects (deleted channels), including a reply
@@ -726,6 +819,131 @@ mod tests {
             attachments: Vec::new(),
             reactions: Vec::new(),
         }
+    }
+
+    /// A page of messages in channel `ch` with these IDs, saying whether there are older and
+    /// newer ones.
+    fn history(
+        ids: &[&str],
+        content: &str,
+        has_more: bool,
+        has_newer: bool,
+    ) -> ListMessagesResponse {
+        ListMessagesResponse {
+            messages: ids
+                .iter()
+                .map(|id| sample_msg(id, "ch", "bob", content))
+                .collect(),
+            has_more,
+            has_newer,
+        }
+    }
+
+    fn message_created(id: &str) -> ChatEvent {
+        ChatEvent {
+            event: Some(chat_event::Event::MessageCreated(sample_msg(
+                id, "ch", "bob", "hi",
+            ))),
+        }
+    }
+
+    fn shown(store: &ChatStore) -> Vec<&str> {
+        let state = store.channel("ch").unwrap();
+        state.messages.iter().map(|r| r.msg.id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_jump_shows_an_older_part_of_the_channel_until_it_is_back_at_the_newest() {
+        let mut store = ChatStore::default();
+        let around = MessagePage::Around("05".into());
+        assert!(store.begin_initial_load("ch"));
+        store.apply_messages_loaded(
+            "ch".into(),
+            &MessagePage::Newest,
+            history(&["20", "21"], "hi", true, false),
+            Some("ch"),
+        );
+
+        // A message that is loaded is only lit up.
+        assert_eq!(store.begin_jump("ch", "20"), None);
+        assert_eq!(store.jumped_to.as_deref(), Some("20"));
+        assert_eq!(shown(&store), ["20", "21"]);
+
+        // For an older one, those around it take the place of the newest, and what was asked for
+        // before that no longer fits.
+        let older = store.begin_load_older("ch").unwrap();
+        assert_eq!(store.begin_jump("ch", "05"), Some(around.clone()));
+        store.apply_messages_loaded(
+            "ch".into(),
+            &older,
+            history(&["18", "19"], "hi", true, false),
+            Some("ch"),
+        );
+        assert_eq!(shown(&store), [""; 0]);
+        let out = store.apply_messages_loaded(
+            "ch".into(),
+            &around,
+            history(&["04", "05", "06"], "hi", true, true),
+            Some("ch"),
+        );
+        assert!(out.show_jump_target && !out.snap_to_bottom);
+        assert_eq!(out.mark_read, None);
+        assert!(store.shows_older_part("ch"));
+
+        // New messages don't follow what is shown: they are left out, and stay unread.
+        let out = store.apply_chat_event(message_created("22"), "me", Some("ch"));
+        assert!(!out.snap_to_bottom);
+        assert_eq!(out.mark_read, None);
+        assert_eq!(shown(&store), ["04", "05", "06"]);
+        assert_eq!(store.mark_channel_visible("ch"), None);
+        assert_eq!(store.unread_count("ch"), 1);
+
+        // Loading on reaches the newest message, unless another arrives in the meantime.
+        let newer = store.begin_load_newer("ch").unwrap();
+        assert_eq!(newer, MessagePage::After("06".into()));
+        assert_eq!(store.begin_load_newer("ch"), None, "already loading");
+        store.apply_chat_event(message_created("23"), "me", Some("ch"));
+        let out = store.apply_messages_loaded(
+            "ch".into(),
+            &newer,
+            history(&["20", "21", "22"], "hi", false, false),
+            Some("ch"),
+        );
+        assert_eq!(out.mark_read, None);
+        assert!(store.shows_older_part("ch"), "23 is still missing");
+        let newer = store.begin_load_newer("ch").unwrap();
+        let out = store.apply_messages_loaded(
+            "ch".into(),
+            &newer,
+            history(&["23"], "hi", false, false),
+            Some("ch"),
+        );
+        assert!(!store.shows_older_part("ch"));
+        assert!(store.channel("ch").unwrap().has_more);
+        assert_eq!(out.mark_read, Some(("ch".into(), "23".into())));
+        assert!(!out.snap_to_bottom, "we keep our place");
+        assert_eq!(store.unread_count("ch"), 0);
+
+        // New messages show again.
+        let out = store.apply_chat_event(message_created("24"), "me", Some("ch"));
+        assert!(out.snap_to_bottom);
+        assert_eq!(shown(&store).last(), Some(&"24"));
+
+        // Choosing the channel again leaves an older part of it for the newest messages.
+        assert!(store.begin_jump("ch", "01").is_some());
+        assert!(store.begin_initial_load("ch"));
+        assert!(!store.shows_older_part("ch"));
+
+        // A jump that fails does too.
+        assert!(store.begin_jump("ch", "05").is_some());
+        assert!(!store.load_failed("ch", &MessagePage::Newest), "stale");
+        assert!(store.load_failed("ch", &around));
+        assert_eq!(
+            store.channel("ch").unwrap().loading,
+            Some(MessagePage::Newest)
+        );
+        assert!(!store.load_failed("ch", &MessagePage::Newest));
+        assert_eq!(store.channel("ch").unwrap().loading, None);
     }
 
     #[test]
@@ -913,11 +1131,11 @@ mod tests {
         assert!(store.channel("ch").unwrap().messages[1].markdown.is_none());
 
         // Loading the same message again starts no second job.
+        assert!(store.begin_initial_load("ch"));
         let out = store.apply_messages_loaded(
             "ch".into(),
-            Some("01C".into()),
-            vec![sample_msg("01B", "ch", "bob", CODE)],
-            false,
+            &MessagePage::Newest,
+            history(&["01B"], CODE, false, false),
             None,
         );
         assert!(out.markdown_jobs.is_empty());

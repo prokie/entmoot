@@ -89,7 +89,7 @@ fn server_settings_page(app: &EntmootApp) -> Option<ServerSettingsPage> {
         .map(|settings| settings.page)
 }
 
-fn escape_pressed() -> Message {
+pub(super) fn escape_pressed() -> Message {
     let escape = Key::Named(keyboard::key::Named::Escape);
     Message::KeyboardEvent(keyboard::Event::KeyPressed {
         key: escape.clone(),

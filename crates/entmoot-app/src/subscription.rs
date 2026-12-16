@@ -33,8 +33,9 @@ impl EntmootApp {
         ];
         #[cfg(target_os = "windows")]
         subs.push(Subscription::run(crate::tray::events).map(Message::Tray));
-        // Push-to-Talk and Esc (to leave a fullscreen stream, close a dialog, the settings or the
-        // server's settings, or cancel a channel drag) need key events.
+        // Push-to-Talk and Esc (to leave a fullscreen stream, close a dialog, the image viewer,
+        // the message search, the settings or the server's settings, or cancel a channel drag)
+        // need key events.
         let dialog_open = self.connected.as_ref().is_some_and(|c| {
             c.channel_dialog.is_some()
                 || c.channel_drag.is_some()
@@ -50,6 +51,8 @@ impl EntmootApp {
                 || c.chat.selection.is_some()
                 || c.profile.is_some()
                 || c.server_settings.is_some()
+                || c.image_viewer.is_some()
+                || c.search.is_some()
         });
         if self.input_mode == SavedInputMode::PushToTalk
             || self.fullscreen.is_some()
@@ -110,9 +113,9 @@ impl EntmootApp {
 }
 
 /// Window and keyboard events while connected: dragging files over a window and dropping
-/// them, Ctrl+V (Cmd+V on macOS) outside text fields, Esc (closing the image viewer or the
-/// mention suggestions), Up, Down and Tab (for the mention suggestions), and windows gaining
-/// and losing focus (animations pause without it).
+/// them, Ctrl+V (Cmd+V on macOS) outside text fields, Ctrl+F (Cmd+F), Esc (for the mention
+/// suggestions, and for what a text field's Esc closes too), Up, Down and Tab (for the mention
+/// suggestions), and windows gaining and losing focus (animations pause without it).
 pub(crate) fn connected_window_event(
     event: iced::Event,
     status: event::Status,
@@ -143,6 +146,14 @@ pub(crate) fn connected_window_event(
             && status == event::Status::Ignored =>
         {
             Some(Message::PasteShortcut)
+        }
+        // The message search opens from any text field.
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Character(c),
+            modifiers,
+            ..
+        }) if modifiers.command() && !modifiers.shift() && c.eq_ignore_ascii_case("f") => {
+            Some(Message::SearchShortcut(window_id))
         }
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key: Key::Named(keyboard::key::Named::Escape),

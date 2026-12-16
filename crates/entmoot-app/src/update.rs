@@ -6,11 +6,13 @@
 //!   Markdown parsing outcomes.
 //! - [`media`] — voice channels, Push-to-Talk, audio/stream settings, Share Screen dialog,
 //!   webcams, and video stage/popout/fullscreen controls.
+//! - [`search`] — searching messages, and showing the ones found in their channels.
 //! - [`core`] — [`entmoot_client_core::ClientUpdate`] handling from the background core actor.
 
 mod chat;
 mod core;
 mod media;
+mod search;
 
 use std::sync::atomic::Ordering;
 
@@ -30,7 +32,9 @@ use crate::channel_drag::ChannelDrag;
 use crate::chat::ChatSelection;
 use crate::mentions;
 use crate::message::{ActiveStage, Message, ServerSettingsPage};
-use crate::state::{ConfirmRemoval, DEFAULT_INVITE_EXPIRY_SECS, EntmootApp, VoiceUserDrag};
+use crate::state::{
+    ConfirmRemoval, ConnectedServerState, DEFAULT_INVITE_EXPIRY_SECS, EntmootApp, VoiceUserDrag,
+};
 use crate::tray::TrayEvent;
 use crate::{
     CHANNEL_NAME_INPUT_ID, CLIP_RENAME_INPUT_ID, COMPOSER_INPUT_ID, EMOJI_GRID_ID, EMOJI_SEARCH_ID,
@@ -435,7 +439,8 @@ impl EntmootApp {
             }
             Message::ToggleMembersDrawer => {
                 if let Some(conn) = self.connected.as_mut() {
-                    conn.show_members = !conn.show_members;
+                    // The members make way for a search, and come back in its place.
+                    conn.show_members = conn.close_search() || !conn.show_members;
                 }
             }
             Message::ChatDraftChanged(value) => self.handle_chat_draft_changed(value),
@@ -453,17 +458,16 @@ impl EntmootApp {
             Message::MentionKey(key) => return self.handle_mention_key(key),
             Message::ArrowKey(arrow) => return self.handle_arrow_key(arrow),
             Message::EscapePressed { captured } => {
+                if captured && self.close_image_viewer() {
+                    return Task::none();
+                }
                 let refocus = if captured {
                     self.close_emoji_picker()
                 } else {
                     Task::none()
                 };
                 if let Some(conn) = self.connected.as_mut() {
-                    if conn.image_viewer.take().is_some() {
-                        self.sync_images();
-                    } else {
-                        conn.mention_picker.dismissed = true;
-                    }
+                    conn.mention_picker.dismissed = true;
                 }
                 return refocus;
             }
@@ -513,11 +517,7 @@ impl EntmootApp {
                 self.sync_images();
             }
             Message::CloseImageViewer => {
-                if let Some(conn) = self.connected.as_mut()
-                    && conn.image_viewer.take().is_some()
-                {
-                    self.sync_images();
-                }
+                self.close_image_viewer();
             }
             Message::ToastTick(now) => {
                 if self
@@ -557,7 +557,28 @@ impl EntmootApp {
                 self.handle_save_target_chosen(*attachment, dest);
             }
             Message::SaveTargetChosen(_, None) => {}
-            Message::LoadOlderMessages => self.handle_load_older_messages(),
+            Message::LoadOlderMessages => self.handle_load_adjacent_messages(false),
+            Message::LoadNewerMessages => self.handle_load_adjacent_messages(true),
+            Message::JumpToPresent => return self.jump_to_present(),
+            Message::ScrollToJumpTarget => return search::scroll_to_jump_target(),
+            Message::SearchShortcut(window_id) => return self.handle_search_shortcut(window_id),
+            Message::OpenSearch => return self.open_search(),
+            Message::CloseSearch => {
+                if let Some(conn) = self.connected.as_mut() {
+                    conn.close_search();
+                }
+            }
+            Message::SearchInputChanged(value) => {
+                if let Some(search) = self.connected.as_mut().and_then(|c| c.search.as_mut()) {
+                    search.input = value;
+                }
+            }
+            Message::SubmitSearch => return self.handle_submit_search(),
+            Message::LoadMoreSearchResults => self.handle_load_more_results(),
+            Message::OpenSearchResult {
+                channel_id,
+                message_id,
+            } => return self.show_text_channel(channel_id, Some(&message_id)),
             Message::StartReply {
                 channel_id,
                 message_id,
@@ -1174,6 +1195,9 @@ impl EntmootApp {
         {
             return Task::none();
         }
+        if is_escape && self.close_image_viewer() {
+            return Task::none();
+        }
         if is_escape && self.settings_page.is_some() {
             self.close_settings();
             return Task::none();
@@ -1187,10 +1211,31 @@ impl EntmootApp {
             self.close_server_settings();
             return Task::none();
         }
+        if is_escape
+            && self.visible_text_channel_id().is_some()
+            && self
+                .connected
+                .as_mut()
+                .is_some_and(ConnectedServerState::close_search)
+        {
+            return Task::none();
+        }
         if self.input_mode == SavedInputMode::PushToTalk {
             self.handle_keyboard_ptt(ev);
         }
         Task::none()
+    }
+
+    /// Closes the image viewer. Returns false if it was not open.
+    fn close_image_viewer(&mut self) -> bool {
+        let closed = self
+            .connected
+            .as_mut()
+            .is_some_and(|conn| conn.image_viewer.take().is_some());
+        if closed {
+            self.sync_images();
+        }
+        closed
     }
 
     /// Hides the main window in the tray while there is one, and closes any other window

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use entmoot_client_core::{
-    ClientCommand, ClientUpdate, Departure, UpdateStatus, VideoTelemetrySnapshot,
+    ClientCommand, ClientUpdate, Departure, MessagePage, UpdateStatus, VideoTelemetrySnapshot,
     VoiceTelemetrySnapshot,
 };
 use entmoot_proto::blob::BlobHash;
@@ -14,7 +14,7 @@ use iced::widget::operation;
 
 use crate::COMPOSER_INPUT_ID;
 use crate::attachments::{self, ImageCache, PendingUploads, SaveState};
-use crate::chat::{ChatStore, MESSAGE_PAGE_LIMIT};
+use crate::chat::ChatStore;
 use crate::message::{ActiveStage, Message, ServerSettingsPage};
 use crate::state::{ConnectedServerState, EntmootApp, LocalVideoState, MentionPicker};
 use crate::stats::Counter;
@@ -156,11 +156,7 @@ impl EntmootApp {
                     });
                     self.connected = Some(conn);
                     if let Some(channel_id) = load {
-                        self.send_cmd(ClientCommand::LoadMessages {
-                            channel_id,
-                            before_message_id: None,
-                            limit: MESSAGE_PAGE_LIMIT,
-                        });
+                        self.load_messages(channel_id, MessagePage::Newest);
                     }
                     self.sync_images();
                     // Keeps the error that brought us back, if any.
@@ -244,6 +240,7 @@ impl EntmootApp {
                     saves: HashMap::new(),
                     animation_now: Instant::now(),
                     image_viewer: None,
+                    search: None,
                     files_hovering: false,
                     composer_paste: None,
                     mention_picker: MentionPicker::default(),
@@ -252,11 +249,7 @@ impl EntmootApp {
                 });
 
                 if let Some(channel_id) = initial_load {
-                    self.send_cmd(ClientCommand::LoadMessages {
-                        channel_id,
-                        before_message_id: None,
-                        limit: MESSAGE_PAGE_LIMIT,
-                    });
+                    self.load_messages(channel_id, MessagePage::Newest);
                 }
             }
             ClientUpdate::ConnectionLost { host, port } => {
@@ -334,11 +327,7 @@ impl EntmootApp {
                     self.send_cmd(ClientCommand::CancelUpload { upload_id });
                 }
                 if let Some(channel_id) = load {
-                    self.send_cmd(ClientCommand::LoadMessages {
-                        channel_id,
-                        before_message_id: None,
-                        limit: MESSAGE_PAGE_LIMIT,
-                    });
+                    self.load_messages(channel_id, MessagePage::Newest);
                 }
                 self.sync_images();
             }
@@ -775,27 +764,47 @@ impl EntmootApp {
             }
             ClientUpdate::MessagesLoaded {
                 channel_id,
-                before_message_id,
-                messages,
-                has_more,
+                page,
+                result: Ok(history),
             } => {
                 let visible = self.visible_text_channel_id();
                 let outcome = self.connected.as_mut().map(|conn| {
-                    conn.chat.apply_messages_loaded(
-                        channel_id,
-                        before_message_id,
-                        messages,
-                        has_more,
-                        visible.as_deref(),
-                    )
+                    conn.chat
+                        .apply_messages_loaded(channel_id, &page, history, visible.as_deref())
                 });
                 if let Some(outcome) = outcome {
                     return self.apply_chat_outcome(outcome);
                 }
             }
+            ClientUpdate::MessagesLoaded {
+                channel_id,
+                page,
+                result: Err(error),
+            } => {
+                if self
+                    .connected
+                    .as_mut()
+                    .is_some_and(|conn| conn.chat.load_failed(&channel_id, &page))
+                {
+                    self.load_messages(channel_id, MessagePage::Newest);
+                }
+                self.error_banner = Some(format!("Load messages failed: {error}"));
+            }
+            ClientUpdate::MessageSearchFinished {
+                query,
+                before_message_id,
+                result,
+            } => {
+                if let Some(search) = self.connected.as_mut().and_then(|c| c.search.as_mut()) {
+                    search.apply_results(&query, before_message_id, result);
+                }
+            }
             ClientUpdate::ChatEvent(ev) => {
                 let visible = self.visible_text_channel_id();
                 let outcome = self.connected.as_mut().map(|conn| {
+                    if let Some(search) = conn.search.as_mut() {
+                        search.apply_chat_event(&ev);
+                    }
                     let self_id = conn.self_user.id.clone();
                     conn.chat.apply_chat_event(ev, &self_id, visible.as_deref())
                 });
@@ -1004,9 +1013,6 @@ impl EntmootApp {
                 }
             }
             ClientUpdate::Error(err) => {
-                if let Some(conn) = self.connected.as_mut() {
-                    conn.chat.clear_loading_flags();
-                }
                 if let Some(conn) = self.voice_server_mut() {
                     // A failed share or camera start is reported only as an error.
                     if matches!(conn.screen_share, LocalVideoState::Starting) {

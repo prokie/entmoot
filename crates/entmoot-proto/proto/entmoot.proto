@@ -667,14 +667,45 @@ message SendMessageResponse {
   ChatMessage message = 1;
 }
 
+// Lists a page of a text channel's messages: its newest, or those next to a message. At most one
+// of the `*_message_id` fields is set.
 message ListMessagesRequest {
   string channel_id = 1;
+  // The newest messages older than this one.
   optional string before_message_id = 2;
   uint32 limit = 3;
+  // The oldest messages newer than this one.
+  optional string after_message_id = 4;
+  // This message and those on either side of it, about as many older as newer.
+  optional string around_message_id = 5;
 }
 
 message ListMessagesResponse {
+  // Oldest first.
   repeated ChatMessage messages = 1;
+  // There are messages older than the first one. Not set for `after_message_id`.
+  bool has_more = 2;
+  // There are messages newer than the last one. Only set for `after_message_id` and
+  // `around_message_id`.
+  bool has_newer = 3;
+}
+
+// Finds messages in every text channel, newest first. A message matches if it has every word of
+// the query, in any order, ignoring case and accents. Words of three letters or more also find
+// longer words that start with them.
+message SearchMessagesRequest {
+  // At most 200 characters. Without a letter or digit, it finds nothing.
+  string query = 1;
+  // Only messages older than this one: the last one found so far, for the next page.
+  optional string before_message_id = 2;
+  // 0 means 25; at most 100.
+  uint32 limit = 3;
+}
+
+message SearchMessagesResponse {
+  // Newest first.
+  repeated ChatMessage messages = 1;
+  // Older messages match too.
   bool has_more = 2;
 }
 
@@ -820,6 +851,7 @@ message ClientEnvelope {
     PlaySoundboardSoundRequest play_soundboard_sound = 37;
     RenameSoundboardSoundRequest rename_soundboard_sound = 38;
     SetSoundboardSoundEmojiRequest set_soundboard_sound_emoji = 39;
+    SearchMessagesRequest search_messages = 40;
   }
 }
 
@@ -877,5 +909,6 @@ message ServerEnvelope {
     SoundboardList soundboard_updated = 45;
     RenameSoundboardSoundResponse rename_soundboard_sound = 46;
     SetSoundboardSoundEmojiResponse set_soundboard_sound_emoji = 47;
+    SearchMessagesResponse search_messages = 48;
   }
 }

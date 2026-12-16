@@ -453,12 +453,14 @@ impl ActorState {
             ClientCommand::RefreshState => self.refresh_state().await,
             ClientCommand::LoadMessages {
                 channel_id,
+                page,
+                limit,
+            } => self.load_messages(channel_id, page, limit).await,
+            ClientCommand::SearchMessages {
+                query,
                 before_message_id,
                 limit,
-            } => {
-                self.load_messages(channel_id, before_message_id, limit)
-                    .await;
-            }
+            } => self.search_messages(query, before_message_id, limit).await,
             ClientCommand::SendMessage {
                 channel_id,
                 content,

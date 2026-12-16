@@ -257,14 +257,34 @@ pub(crate) enum Message {
     /// An arrow key no text field took, or left or right whether one did: it moves the open
     /// emoji picker's highlight, or else (up and down) through the mention suggestions.
     ArrowKey(Arrow),
-    /// Esc while connected: closes the image viewer, or else hides the mention suggestions.
-    /// When a text field took it (`captured`, unfocusing itself), it also closes the emoji
+    /// Esc while connected: hides the mention suggestions. When a text field took it
+    /// (`captured`, unfocusing itself), it also closes the image viewer over it and the emoji
     /// picker, whose search field has the focus while it is open; Esc that no field takes
-    /// reaches it through [`Message::KeyboardEvent`] instead.
+    /// reaches them through [`Message::KeyboardEvent`] instead.
     EscapePressed {
         captured: bool,
     },
     LoadOlderMessages,
+    /// Loads the messages after the older part shown of the selected channel.
+    LoadNewerMessages,
+    /// Back from an older part of the selected channel to its newest messages.
+    JumpToPresent,
+    /// Scrolls the timeline to the found message we jumped to.
+    ScrollToJumpTarget,
+    /// Ctrl+F (Cmd+F on macOS) in this window.
+    SearchShortcut(window::Id),
+    /// Opens the message search next to the chat.
+    OpenSearch,
+    CloseSearch,
+    SearchInputChanged(String),
+    /// Searches for the words typed.
+    SubmitSearch,
+    LoadMoreSearchResults,
+    /// Shows a found message in its channel.
+    OpenSearchResult {
+        channel_id: String,
+        message_id: String,
+    },
     StartReply {
         channel_id: String,
         message_id: String,

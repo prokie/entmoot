@@ -20,6 +20,7 @@ mod links;
 mod logging;
 mod mentions;
 mod message;
+mod search;
 mod share_dialog;
 mod state;
 mod stats;
@@ -55,6 +56,12 @@ pub(crate) use state::{
 };
 
 pub(crate) const CHAT_TIMELINE_ID: Id = Id::new("chat-timeline");
+/// The row in the chat timeline of the found message we jumped to, scrolled to.
+pub(crate) const JUMP_TARGET_ID: Id = Id::new("jump-target");
+/// The field of the message search, focused when the search opens.
+pub(crate) const SEARCH_INPUT_ID: Id = Id::new("search-input");
+/// The scrolling list of messages found, back at its top for a new search.
+pub(crate) const SEARCH_RESULTS_ID: Id = Id::new("search-results");
 /// The message composer, focused again after completing an `@name` in it.
 pub(crate) const COMPOSER_INPUT_ID: Id = Id::new("chat-composer");
 /// Name field of the channel dialog, focused when the dialog opens.

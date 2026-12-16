@@ -13,6 +13,7 @@ mod image_viewer;
 mod popover;
 mod profile;
 mod reorder;
+mod search;
 mod selectable_text;
 mod server_menu;
 mod server_settings;

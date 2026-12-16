@@ -4,6 +4,7 @@ mod blobs;
 mod channels;
 mod chat;
 mod invites;
+mod search;
 mod soundboard;
 mod users;
 
@@ -23,9 +24,11 @@ use ulid::Generator as UlidGenerator;
 pub use self::blobs::BlobImageRow;
 pub use self::channels::{ChannelChanges, ChannelRow};
 pub use self::chat::{
-    AttachmentDraft, ChatDbError, MAX_EMOJI_CHARS, MAX_LIST_MESSAGES_LIMIT, MAX_MESSAGE_CHARS,
+    AttachmentDraft, ChatDbError, HistoryPage, MAX_EMOJI_CHARS, MAX_LIST_MESSAGES_LIMIT,
+    MAX_MESSAGE_CHARS,
 };
 pub use self::invites::InviteRow;
+pub use self::search::MAX_SEARCH_QUERY_CHARS;
 pub use self::soundboard::SoundboardSoundRow;
 pub use self::users::{AvatarRow, BanRow, MemberError, UserRow};
 

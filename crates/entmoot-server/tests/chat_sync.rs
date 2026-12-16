@@ -3,7 +3,7 @@ mod common;
 use std::time::Duration;
 
 use common::{TestServer, first_channel};
-use entmoot_client_core::{ClientError, ClientIdentity, ClientSession, ServerEvent};
+use entmoot_client_core::{ClientError, ClientIdentity, ClientSession, MessagePage, ServerEvent};
 use entmoot_proto::wire::{ChannelKind, ChatEvent, Role, chat_event};
 use tokio::time::timeout;
 
@@ -186,29 +186,43 @@ async fn persistent_chat_realtime_sync_moderation_pagination_and_read_states() {
         let _ = recv_chat_event(&mut bob).await;
     }
 
-    let (page1, has_more1) = bob.list_messages(&text_channel.id, None, 2).await.unwrap();
-    assert!(has_more1);
-    assert_eq!(page1.len(), 2);
-    assert_eq!(page1[0].id, sent_ids[3]);
-    assert_eq!(page1[1].id, sent_ids[4]);
+    let id = |n: usize| sent_ids[n].clone();
+    for (page, expected, has_more, has_newer) in [
+        (MessagePage::Newest, &sent_ids[3..], true, false),
+        (MessagePage::Before(id(3)), &sent_ids[1..3], true, false),
+        (MessagePage::Before(id(1)), &sent_ids[..1], false, false),
+        (MessagePage::After(id(0)), &sent_ids[1..3], false, true),
+        (MessagePage::Around(id(2)), &sent_ids[2..4], true, true),
+    ] {
+        let history = bob
+            .list_messages(&text_channel.id, page.clone(), 2)
+            .await
+            .unwrap();
+        let ids: Vec<&str> = history.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, expected, "{page:?}");
+        assert_eq!(
+            (history.has_more, history.has_newer),
+            (has_more, has_newer),
+            "{page:?}"
+        );
+    }
 
-    let (page2, has_more2) = bob
-        .list_messages(&text_channel.id, Some(page1[0].id.clone()), 2)
-        .await
-        .unwrap();
-    assert!(has_more2);
-    assert_eq!(page2.len(), 2);
-    assert_eq!(page2[0].id, sent_ids[1]);
-    assert_eq!(page2[1].id, sent_ids[2]);
-
-    let (page3, has_more3) = bob
-        .list_messages(&text_channel.id, Some(page2[0].id.clone()), 2)
-        .await
-        .unwrap();
-    assert!(!has_more3);
-    assert_eq!(page3.len(), 1);
-    assert_eq!(page3[0].id, sent_ids[0]);
-    assert_eq!(page3[0].content, "Hello **Entmoot** (edited)!");
+    // Searches find edited messages by their new words, newest first, and not deleted ones.
+    let found = bob.search_messages("ENTMOOT edit", None, 0).await.unwrap();
+    assert_eq!(found.messages.len(), 1);
+    assert_eq!(found.messages[0].content, "Hello **Entmoot** (edited)!");
+    let found = bob.search_messages("message", None, 3).await.unwrap();
+    assert!(found.has_more);
+    assert_eq!(found.messages[0].id, sent_ids[4]);
+    let last = found.messages[2].id.clone();
+    let found = bob.search_messages("message", Some(last), 3).await.unwrap();
+    assert!(!found.has_more);
+    assert_eq!(found.messages[0].id, sent_ids[1]);
+    let err = bob.search_messages("a".repeat(201), None, 3).await;
+    assert!(matches!(
+        err,
+        Err(ClientError::ServerRejected { ref code, .. }) if code == "INVALID_ARGUMENT"
+    ));
 
     // 8. MarkRead persists in SQLite and is hydrated in AuthSuccess upon reconnect.
     let latest_id = sent_ids.last().unwrap().clone();

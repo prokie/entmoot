@@ -330,6 +330,14 @@ pub fn mentioned_row_style(_theme: &Theme) -> container::Style {
     }
 }
 
+/// The found chat message we jumped to: a wash of the accent color across its row.
+pub fn jumped_row_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color { a: 0.16, ..ACCENT })),
+        ..container::Style::default()
+    }
+}
+
 /// The faint light laid over a chat message's row while the cursor is on it.
 pub fn message_hover_style(_theme: &Theme) -> container::Style {
     container::Style {

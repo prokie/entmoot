@@ -28,6 +28,7 @@ use crate::chat::ChatStore;
 use crate::emoji::{self, EmojiTab};
 use crate::mentions::{self, MentionPick};
 use crate::message::{ActiveStage, Message, ParticipantMenu, ServerSettingsPage, SettingsPage};
+use crate::search::MessageSearch;
 use crate::share_dialog::ShareDialog;
 use crate::stats::RateMeter;
 use crate::video_stage::VideoStageState;
@@ -308,6 +309,8 @@ pub(crate) struct ConnectedServerState {
     pub(crate) saves: HashMap<String, SaveState>,
     /// The image attachment open in the viewer.
     pub(crate) image_viewer: Option<AttachmentInfo>,
+    /// The message search in the panel next to the chat, while open.
+    pub(crate) search: Option<MessageSearch>,
     /// Whether files are being dragged over the main window.
     pub(crate) files_hovering: bool,
     /// The latest paste into the composer, undone if the clipboard held files: file managers
@@ -503,6 +506,9 @@ impl ConnectedServerState {
     pub(crate) fn forget_deleted_channels(&mut self) -> (Option<String>, Vec<UploadId>) {
         let ids: HashSet<&str> = self.channels.iter().map(|c| c.id.as_str()).collect();
         self.chat.retain_channels(|id| ids.contains(id));
+        if let Some(search) = &mut self.search {
+            search.retain_channels(|id| ids.contains(id));
+        }
         let cancelled = self.uploads.retain_channels(|id| ids.contains(id));
         self.send_after_uploads
             .take_if(|id| !ids.contains(id.as_str()));
@@ -720,10 +726,32 @@ impl ConnectedServerState {
         self.participant_menu = None;
     }
 
+    /// Closes the message search and puts out the light on the message it led to. Returns false
+    /// if it was not open.
+    pub(crate) fn close_search(&mut self) -> bool {
+        self.chat.jumped_to = None;
+        self.search.take().is_some()
+    }
+
+    /// Whether a dialog, or the image viewer, covers the window.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.channel_dialog.is_some()
+            || self.share_dialog.is_some()
+            || self.confirm_leave
+            || self.confirm_removal.is_some()
+            || self.confirm_owner.is_some()
+            || self.soundboard_open
+            || self.profile.is_some()
+            || self.image_viewer.is_some()
+    }
+
     /// Drops what only the viewed server keeps, as this one goes to the background: the core
     /// stops its uploads, image loads and saves, and its chat is reloaded when we come back.
     pub(crate) fn set_aside(&mut self) {
         self.chat.forget_messages();
+        if let Some(search) = &mut self.search {
+            search.reset();
+        }
         self.uploads = PendingUploads::default();
         self.images = ImageCache::default();
         self.saves.clear();

@@ -21,8 +21,8 @@ pub use attachments::{
 };
 pub use blobs::{BlobTransport, BlobUploadOutcome, UploadedBlob};
 pub use client::{
-    ChannelChanges, ClientError, ClientSession, PathTelemetry, PendingGopStream, ServerEvent,
-    VideoGopReceiver, VideoGopSender, VideoStreamTransport, VoiceDatagramTransport,
+    ChannelChanges, ClientError, ClientSession, MessagePage, PathTelemetry, PendingGopStream,
+    ServerEvent, VideoGopReceiver, VideoGopSender, VideoStreamTransport, VoiceDatagramTransport,
 };
 pub use entmoot_audio::{
     AudioAppSource, AudioDeviceInfo, AudioDeviceKind, AudioTrackCodecInfo, JitterStats,
