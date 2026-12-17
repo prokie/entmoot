@@ -1,7 +1,9 @@
 //! Persistent client configuration, saved server bookmarks, and local Ed25519 key storage.
 
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use directories::ProjectDirs;
 use entmoot_audio::{InputMode, VoiceDspConfig};
@@ -328,9 +330,30 @@ impl ClientProfileStore {
 
     /// Persists `config` atomically into `config.toml`.
     pub fn save_config(&self, config: &ClientConfig) -> Result<(), StorageError> {
+        static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
         fs::create_dir_all(&self.config_dir)?;
         let rendered = toml::to_string_pretty(config)?;
-        fs::write(self.config_path(), rendered)?;
+        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temp_path = self
+            .config_dir
+            .join(format!(".config.toml.{}.{seq}.tmp", std::process::id()));
+
+        let result = (|| -> std::io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temp_path)?;
+            file.write_all(rendered.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp_path, self.config_path())?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        result?;
         Ok(())
     }
 }
@@ -467,5 +490,30 @@ mod tests {
         let reconnect_uri = reloaded.servers[0].to_reconnect_uri();
         assert_eq!(reconnect_uri.fingerprint, None);
         assert_eq!(reconnect_uri.host, "chat.example.com");
+    }
+
+    #[test]
+    fn save_config_overwrites_atomically_without_leaving_temp_files() {
+        let dir = tempdir().unwrap();
+        let cfg_dir = dir.path().join("cfg");
+        let store = ClientProfileStore::open_at(cfg_dir.clone(), dir.path().join("data"));
+
+        let mut cfg = ClientConfig {
+            display_name: "First".into(),
+            ..ClientConfig::default()
+        };
+        store.save_config(&cfg).unwrap();
+
+        cfg.display_name = "Second".into();
+        store.save_config(&cfg).unwrap();
+
+        let reloaded = store.load_config().unwrap();
+        assert_eq!(reloaded.display_name, "Second");
+
+        let entries: Vec<_> = fs::read_dir(&cfg_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("config.toml")]);
     }
 }
