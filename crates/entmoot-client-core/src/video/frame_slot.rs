@@ -23,6 +23,15 @@ pub struct DecodedVideoFrame {
     pub frame: VideoFrame,
 }
 
+#[derive(Debug, Default)]
+struct VideoFrameSlotInner {
+    frame: RwLock<Option<Arc<DecodedVideoFrame>>>,
+    generation: AtomicU64,
+    last_shown_gen: AtomicU64,
+    reads: AtomicU64,
+    shown: Mutex<ShownFrames>,
+}
+
 /// Thread-safe latest-frame slot handed to the UI layer (`entmoot-app`) when watching a stream.
 ///
 /// Decoded NV12 frames are published directly by the viewer decode thread without copying raw
@@ -30,10 +39,7 @@ pub struct DecodedVideoFrame {
 /// and reads [`Self::latest`] on redraw.
 #[derive(Debug, Clone, Default)]
 pub struct VideoFrameSlot {
-    inner: Arc<RwLock<Option<Arc<DecodedVideoFrame>>>>,
-    generation: Arc<AtomicU64>,
-    reads: Arc<AtomicU64>,
-    shown: Arc<Mutex<ShownFrames>>,
+    inner: Arc<VideoFrameSlotInner>,
 }
 
 /// What the renderer has drawn from a [`VideoFrameSlot`].
@@ -81,16 +87,24 @@ impl VideoFrameSlot {
 
     /// Publishes a newly decoded NV12 frame and returns its new generation number.
     pub fn publish(&self, frame: VideoFrame) -> u64 {
-        let next_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let wrapped = Arc::new(DecodedVideoFrame {
-            generation: next_gen,
-            width: frame.width,
-            height: frame.height,
-            pts_us: frame.pts_us,
-            frame,
-        });
-        let displaced = self.inner.write().ok().and_then(|mut g| g.replace(wrapped));
+        let (next_gen, displaced) = match self.inner.frame.write() {
+            Ok(mut guard) => {
+                let next_gen = guard.as_ref().map_or(1, |f| f.generation + 1);
+                let wrapped = Arc::new(DecodedVideoFrame {
+                    generation: next_gen,
+                    width: frame.width,
+                    height: frame.height,
+                    pts_us: frame.pts_us,
+                    frame,
+                });
+                let displaced = guard.replace(wrapped);
+                (next_gen, displaced)
+            }
+            Err(_) => return self.inner.generation.load(Ordering::Acquire),
+        };
         drop(displaced);
+        // Publish `generation` only after the frame is visible in `inner.frame`.
+        self.inner.generation.fetch_max(next_gen, Ordering::Release);
         next_gen
     }
 
@@ -99,17 +113,23 @@ impl VideoFrameSlot {
     /// The renderer calls this on every redraw, so the first read of each frame counts it as
     /// shown in the stream's telemetry. A frame replaced before any read was never on screen.
     pub fn latest(&self) -> Option<Arc<DecodedVideoFrame>> {
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        let frame = self.inner.read().ok().and_then(|g| g.clone())?;
-        if let Ok(mut shown) = self.shown.lock() {
+        self.inner.reads.fetch_add(1, Ordering::Relaxed);
+        let frame = self.inner.frame.read().ok().and_then(|g| g.clone())?;
+        if frame.generation > self.inner.last_shown_gen.load(Ordering::Acquire)
+            && let Ok(mut shown) = self.inner.shown.lock()
+        {
             shown.record(frame.generation, Instant::now());
+            self.inner
+                .last_shown_gen
+                .fetch_max(frame.generation, Ordering::Release);
         }
         Some(frame)
     }
 
     /// How many frames the renderer has drawn, and the worst gap between them lately.
     pub(crate) fn shown_stats(&self) -> ShownFrameStats {
-        self.shown
+        self.inner
+            .shown
             .lock()
             .map(|shown| shown.stats)
             .unwrap_or_default()
@@ -118,12 +138,12 @@ impl VideoFrameSlot {
     /// Number of [`Self::latest`] calls so far. A producer can skip work while this stops
     /// changing, because nothing is displaying the slot.
     pub fn read_count(&self) -> u64 {
-        self.reads.load(Ordering::Relaxed)
+        self.inner.reads.load(Ordering::Relaxed)
     }
 
     /// Lock-free generation counter incremented on every newly decoded frame.
     pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
+        self.inner.generation.load(Ordering::Acquire)
     }
 }
 
@@ -190,5 +210,35 @@ mod tests {
         // A frame read again doesn't count.
         shown.record(62, at + Duration::from_secs(5));
         assert_eq!(shown.stats.frames, 62);
+    }
+
+    #[test]
+    fn observed_generation_never_precedes_latest_frame() {
+        let slot = VideoFrameSlot::new();
+        let writer_slot = slot.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 1..=2_000u64 {
+                writer_slot.publish(VideoFrame::new_nv12(32, 32, i));
+            }
+        });
+
+        loop {
+            let observed = slot.generation();
+            if observed > 0 {
+                let latest = slot
+                    .latest()
+                    .expect("frame must be visible once generation is published");
+                assert!(
+                    latest.generation >= observed,
+                    "observed generation {observed}, but latest() returned {}",
+                    latest.generation
+                );
+            }
+            if observed >= 2_000 {
+                break;
+            }
+        }
+
+        writer.join().unwrap();
     }
 }
