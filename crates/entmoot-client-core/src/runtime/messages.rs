@@ -674,6 +674,9 @@ pub enum ClientUpdate {
     WebcamCancelled,
     /// Local webcam stream stopped.
     WebcamStopped,
+    /// Our own stream of this kind was stopped because the shared window was closed or the camera
+    /// went away. Follows its [`Self::ScreenShareStopped`] or [`Self::WebcamStopped`].
+    StreamSourceClosed(VideoStreamKind),
     /// Started watching a remote video stream; UI renders directly from `frame_slot`.
     VideoStreamWatching {
         /// SFU-assigned video track ID.

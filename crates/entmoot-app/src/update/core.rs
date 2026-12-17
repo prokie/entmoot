@@ -707,6 +707,14 @@ impl EntmootApp {
                 self.rates.forget(Counter::WebcamBytes);
                 self.rates.forget(Counter::WebcamCaptured);
             }
+            ClientUpdate::StreamSourceClosed(kind) => self.show_toast(match kind {
+                VideoStreamKind::VideoStreamScreen => {
+                    "Screen share stopped: what you were sharing was closed."
+                }
+                VideoStreamKind::VideoStreamWebcam => {
+                    "Webcam stopped: the camera was disconnected."
+                }
+            }),
             ClientUpdate::VideoStreamWatching {
                 track_id,
                 frame_slot,

@@ -387,6 +387,29 @@ impl ActorState {
         self.play_sound(SoundEffect::StreamStop);
     }
 
+    /// Stops those of our streams whose capture source went away, so viewers aren't left with its
+    /// last frame. Called on every telemetry tick while in voice.
+    pub(super) async fn stop_ended_streams(&mut self) {
+        for stream in LocalStream::ALL {
+            let ended = self.servers.voice_mut().is_some_and(|voice| {
+                voice
+                    .publisher_mut(stream)
+                    .as_ref()
+                    .is_some_and(|(_, publisher)| publisher.has_ended())
+            });
+            if ended {
+                info!(
+                    stream = stream.noun(),
+                    "capture source went away; stopping stream"
+                );
+                self.stop_local_stream(stream).await;
+                self.update_tx
+                    .emit(ClientUpdate::StreamSourceClosed(stream.wire_kind()))
+                    .await;
+            }
+        }
+    }
+
     /// Whether a capture for `stream` is starting (e.g. its OS picker is open).
     fn pending_mut(&mut self, stream: LocalStream) -> &mut bool {
         match stream {

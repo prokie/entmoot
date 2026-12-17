@@ -74,6 +74,32 @@ fn viewers_of_our_streams_are_named_until_they_stop() {
 }
 
 #[test]
+fn a_stream_that_ends_by_itself_says_why() {
+    for (kind, stopped, reason) in [
+        (
+            VideoStreamKind::VideoStreamScreen,
+            ClientUpdate::ScreenShareStopped,
+            "what you were sharing was closed",
+        ),
+        (
+            VideoStreamKind::VideoStreamWebcam,
+            ClientUpdate::WebcamStopped,
+            "the camera was disconnected",
+        ),
+    ] {
+        let mut app = connected_app();
+        let _ = app.update(core_update(stopped));
+        assert!(
+            app.status_toast.is_none(),
+            "stopping it ourselves says nothing"
+        );
+        let _ = app.update(core_update(ClientUpdate::StreamSourceClosed(kind)));
+        let toast = app.status_toast.as_ref().expect("a reason is shown");
+        assert!(toast.text.contains(reason), "{}", toast.text);
+    }
+}
+
+#[test]
 fn fullscreen_toggles_and_ends_with_the_stream() {
     let mut app = connected_app();
     let main = app.main_window;

@@ -1547,6 +1547,7 @@ dependencies = [
  "bindgen",
  "bytes",
  "entmoot-proto",
+ "futures-util",
  "libc",
  "pipewire",
  "pkg-config",

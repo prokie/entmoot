@@ -11,6 +11,7 @@ use ashpd::desktop::screencast::{
     StartCastOptions,
 };
 use ashpd::desktop::{PersistMode, ResponseError, Session};
+use futures_util::StreamExt;
 use pipewire as pw;
 use pw::properties::properties;
 use pw::spa;
@@ -22,6 +23,7 @@ use spa::param::video::{VideoFormat, VideoInfoRaw};
 use spa::pod::serialize::PodSerializer;
 use spa::pod::{ChoiceValue, Object, Pod, Property, Value};
 use spa::utils::{Choice, ChoiceEnum, ChoiceFlags, Direction, Fraction, Id, Rectangle, SpaTypes};
+use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
 use super::{
@@ -48,8 +50,8 @@ struct LinuxPortalStopHandle {
     cmd_tx: pw::channel::Sender<PwVideoCommand>,
     slot: LatestCaptureSlot,
     thread: Option<JoinHandle<()>>,
-    portal_session: Option<Session<Screencast>>,
-    rt_handle: tokio::runtime::Handle,
+    /// Dropped last, which makes [`hold_portal_session`] close the portal session.
+    _session_holder: oneshot::Sender<()>,
 }
 
 impl CaptureStopHandle for LinuxPortalStopHandle {}
@@ -61,20 +63,42 @@ impl Drop for LinuxPortalStopHandle {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
-        if let Some(session) = self.portal_session.take() {
-            // Spawn session close onto the captured Tokio runtime so dropping from a synchronous
-            // OS encoder thread never panics and immediately clears the compositor's share badge.
-            self.rt_handle.spawn(async move {
-                let _ = session.close().await;
-            });
-        }
         info!("stopped Linux XDG Portal / PipeWire screen capture");
     }
 }
 
+/// Keeps the portal session open until the sender of `released` is dropped, then closes it, which
+/// clears the compositor's share badge.
+///
+/// Closes `slot` if the compositor ends the session first: the shared window was closed, or the
+/// user stopped sharing from the desktop's own indicator. PipeWire then just sends no more frames.
+async fn hold_portal_session(
+    session: Session<Screencast>,
+    slot: LatestCaptureSlot,
+    mut released: oneshot::Receiver<()>,
+) {
+    match session.receive_closed().await {
+        Ok(closed) => {
+            let mut closed = std::pin::pin!(closed);
+            tokio::select! {
+                _ = &mut released => {}
+                Some(_) = closed.next() => {
+                    info!("compositor ended the screen share; closing its capture");
+                    slot.close();
+                    return;
+                }
+            }
+        }
+        Err(e) => {
+            warn!(error = %e, "can't watch the ScreenCast session for being closed");
+            let _ = released.await;
+        }
+    }
+    let _ = session.close().await;
+}
+
 /// Opens an XDG Desktop Portal ScreenCast dialog and starts a PipeWire video capture thread.
 pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStream, CaptureError> {
-    let rt_handle = tokio::runtime::Handle::current();
     let proxy = Screencast::new().await.map_err(|e| {
         CaptureError::Portal(format!("failed to connect to ScreenCast portal: {e}"))
     })?;
@@ -190,6 +214,9 @@ pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStr
         "started Linux XDG Portal / PipeWire screen capture"
     );
 
+    let (session_holder, released) = oneshot::channel();
+    tokio::spawn(hold_portal_session(session, slot.clone(), released));
+
     Ok(ScreenCaptureStream::from_slot(
         info,
         slot.clone(),
@@ -197,8 +224,7 @@ pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStr
             cmd_tx,
             slot,
             thread: Some(thread),
-            portal_session: Some(session),
-            rt_handle,
+            _session_holder: session_holder,
         }),
     ))
 }

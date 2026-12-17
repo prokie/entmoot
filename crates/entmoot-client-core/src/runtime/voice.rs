@@ -617,6 +617,7 @@ impl ActorState {
     /// Emits 20 Hz voice, video, and mic-test telemetry snapshots and checks AFK idle timeout.
     pub(super) async fn handle_telemetry_tick(&mut self) {
         self.move_to_afk_if_idle().await;
+        self.stop_ended_streams().await;
         if let Some(conn) = self.servers.voice_server()
             && let Some(voice) = conn.voice.as_ref()
         {

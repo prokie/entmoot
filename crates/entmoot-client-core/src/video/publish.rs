@@ -316,6 +316,13 @@ impl VideoPublishEngine {
         self.preview_slot.clone()
     }
 
+    /// Whether the stream ended by itself because its capture source went away (the shared window
+    /// was closed, the camera was unplugged). The engine still has to be stopped.
+    pub fn has_ended(&self) -> bool {
+        // Nothing else ends the encode thread while the engine runs.
+        self.video_thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+
     /// Stops all capture, encode, and transmit tasks cleanly.
     pub fn stop(mut self) {
         self.shutdown_inner();
@@ -580,7 +587,7 @@ fn run_video_encode_loop(
             CaptureRecv::Closed => {
                 info!(
                     track_id = shared.track_id,
-                    "screen capture source closed; stopping video encode loop"
+                    "capture source closed; stopping video encode loop"
                 );
                 break;
             }

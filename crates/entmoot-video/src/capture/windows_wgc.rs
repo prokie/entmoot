@@ -36,7 +36,8 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, Interface, Ref};
 
@@ -297,6 +298,51 @@ fn min_update_interval(target_fps: u32) -> TimeSpan {
     }
 }
 
+/// How long a shared window may stay hidden before it counts as closed. Long enough for an app
+/// that hides its window for a moment, e.g. a game switching display modes.
+const HIDDEN_GRACE: Duration = Duration::from_secs(3);
+
+/// Notices when a shared window is closed.
+///
+/// Windows Graphics Capture then just stops delivering frames, as it does for a window that
+/// doesn't change, and its `Closed` event isn't raised on a thread without a message loop.
+struct WindowWatch {
+    hwnd: HWND,
+    /// When the window was first seen hidden, while it still is.
+    hidden_since: Option<Instant>,
+}
+
+impl WindowWatch {
+    fn new(hwnd: HWND) -> Self {
+        Self {
+            hwnd,
+            hidden_since: None,
+        }
+    }
+
+    /// Whether the window has been destroyed, or hidden for [`HIDDEN_GRACE`] (an app that closes
+    /// to the tray). Minimized windows, windows on another virtual desktop and windows of an app
+    /// that doesn't respond still count as open.
+    fn is_closed(&mut self, now: Instant) -> bool {
+        // SAFETY: Both calls accept any handle value, also one whose window is gone.
+        let (exists, visible) = unsafe {
+            (
+                IsWindow(Some(self.hwnd)).as_bool(),
+                IsWindowVisible(self.hwnd).as_bool(),
+            )
+        };
+        if !exists {
+            return true;
+        }
+        if visible {
+            self.hidden_since = None;
+            return false;
+        }
+        let hidden_since = *self.hidden_since.get_or_insert(now);
+        now.duration_since(hidden_since) >= HIDDEN_GRACE
+    }
+}
+
 fn run_wgc_loop(
     target: CaptureTargetInfo,
     include_cursor: bool,
@@ -324,6 +370,7 @@ fn run_wgc_loop(
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
             .map_err(|e| format!("IGraphicsCaptureItemInterop factory failed: {e}"))?;
 
+        let mut window = None;
         let item: GraphicsCaptureItem = if let Some(raw) = target.id.strip_prefix("monitor:") {
             let ptr_val = raw
                 .parse::<usize>()
@@ -334,7 +381,9 @@ fn run_wgc_loop(
             let ptr_val = raw
                 .parse::<usize>()
                 .map_err(|_| "invalid window target id".to_string())?;
-            unsafe { interop.CreateForWindow(HWND(ptr_val as *mut _)) }
+            let hwnd = HWND(ptr_val as *mut _);
+            window = Some(WindowWatch::new(hwnd));
+            unsafe { interop.CreateForWindow(hwnd) }
                 .map_err(|e| format!("CreateForWindow failed: {e}"))?
         } else {
             return Err(format!("unknown WGC target id '{}'", target.id));
@@ -420,15 +469,16 @@ fn run_wgc_loop(
             session,
             winrt_device,
             pending_resize,
+            window,
             size.Width.max(2) as u32,
             size.Height.max(2) as u32,
         ))
     })();
 
-    let (frame_pool, session, winrt_device, pending_resize) = match init {
-        Ok((pool, session, device, pending, width, height)) => {
+    let (frame_pool, session, winrt_device, pending_resize, mut window) = match init {
+        Ok((pool, session, device, pending, window, width, height)) => {
             let _ = ready_tx.send(Ok((width, height)));
-            (pool, session, device, pending)
+            (pool, session, device, pending, window)
         }
         Err(e) => {
             warn!(error = %e, "Windows Graphics Capture init failed");
@@ -440,6 +490,13 @@ fn run_wgc_loop(
 
     while !stop_flag.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_millis(20));
+        if window
+            .as_mut()
+            .is_some_and(|window| window.is_closed(Instant::now()))
+        {
+            info!("captured window was closed; ending Windows Graphics Capture session");
+            break;
+        }
         let resize = pending_resize.lock().ok().and_then(|mut p| p.take());
         if let Some(size) = resize {
             info!(
@@ -754,7 +811,125 @@ fn stretch_dc_to_thumbnail(
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWMINNOACTIVE,
+        SW_SHOWNOACTIVATE, ShowWindow, WS_EX_NOACTIVATE, WS_POPUP,
+    };
+    use windows::core::w;
+
     use super::*;
+    use crate::CaptureRecv;
+
+    /// A window far outside the desktop, so running the tests doesn't show it. Like any window,
+    /// it belongs to the thread that created it and goes away with it.
+    struct TestWindow(HWND);
+
+    impl TestWindow {
+        fn open() -> Self {
+            // SAFETY: "STATIC" is a window class that always exists.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!("entmoot capture test"),
+                    WS_POPUP,
+                    -20_000,
+                    -20_000,
+                    320,
+                    240,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("a test window should open");
+            let window = Self(hwnd);
+            window.show(SW_SHOWNOACTIVATE);
+            window
+        }
+
+        fn show(&self, how: SHOW_WINDOW_CMD) {
+            // SAFETY: Accepts any window handle.
+            let _ = unsafe { ShowWindow(self.0, how) };
+        }
+
+        fn destroy(&self) {
+            // SAFETY: Called on the thread that created the window.
+            unsafe { DestroyWindow(self.0) }.expect("the test window should close");
+        }
+    }
+
+    #[test]
+    fn a_window_counts_as_closed_once_destroyed_or_hidden_for_a_while() {
+        let window = TestWindow::open();
+        let mut watch = WindowWatch::new(window.0);
+        let start = Instant::now();
+        let mut closed_at = |secs| watch.is_closed(start + Duration::from_secs(secs));
+        assert!(!closed_at(0));
+
+        window.show(SW_SHOWMINNOACTIVE);
+        assert!(!closed_at(1) && !closed_at(100), "minimized is still open");
+
+        window.show(SW_HIDE);
+        assert!(!closed_at(101) && !closed_at(103), "maybe back in a moment");
+        window.show(SW_SHOWNOACTIVATE);
+        assert!(!closed_at(105), "it came back");
+        window.show(SW_HIDE);
+        assert!(!closed_at(106), "the wait starts over");
+        assert!(closed_at(109), "an app that closed to the tray");
+
+        window.show(SW_SHOWNOACTIVATE);
+        assert!(!closed_at(110));
+        window.destroy();
+        assert!(closed_at(111), "a destroyed window is closed at once");
+    }
+
+    #[test]
+    fn capture_ends_when_its_window_is_destroyed() {
+        let Ok(gpu) = GpuDevice::create() else {
+            return; // Headless CI runner without a GPU.
+        };
+        keep_com_apartment_alive();
+        let window = TestWindow::open();
+        let target = CaptureTargetInfo {
+            id: format!("window:{}", window.0.0 as usize),
+            name: "test".into(),
+            kind: CaptureSourceKind::Window,
+            width: 320,
+            height: 240,
+            process_id: None,
+        };
+        let slot = LatestCaptureSlot::new();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (thread_slot, thread_stop) = (slot.clone(), Arc::clone(&stop_flag));
+        let capture = thread::spawn(move || {
+            run_wgc_loop(target, false, 60, gpu, thread_slot, thread_stop, ready_tx);
+        });
+        if ready_rx.recv().is_ok_and(|ready| ready.is_err()) {
+            return; // No Windows Graphics Capture here.
+        }
+
+        let closed_within = |timeout: Duration| {
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                if matches!(
+                    slot.recv_timeout(Duration::from_millis(20)),
+                    CaptureRecv::Closed
+                ) {
+                    return true;
+                }
+            }
+            false
+        };
+        assert!(!closed_within(Duration::from_millis(300)));
+        window.destroy();
+        let closed = closed_within(Duration::from_secs(3));
+        stop_flag.store(true, Ordering::Relaxed);
+        capture.join().expect("the capture thread should not panic");
+        assert!(closed, "the capture must end with its window");
+    }
 
     #[test]
     fn monitor_thumbnails_capture_non_empty_rgba() {

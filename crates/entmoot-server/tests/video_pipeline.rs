@@ -305,7 +305,16 @@ async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audi
     assert_eq!(bob_track_stats.width, width);
     assert_eq!(bob_track_stats.height, height);
 
-    // 6. Clean teardown.
+    // 6. The captured window closes: the publisher reports it, though its audio could go on.
+    assert!(!publisher.has_ended());
+    capture_slot.close();
+    let ended_deadline = Instant::now() + Duration::from_secs(2);
+    while !publisher.has_ended() && Instant::now() < ended_deadline {
+        sleep(Duration::from_millis(10)).await;
+    }
+    assert!(publisher.has_ended(), "a closed capture ends the stream");
+
+    // 7. Clean teardown.
     viewer_mgr.unwatch_track(stream_info.video_track_id);
     viewer_mgr.stop();
     bob.unsubscribe_video(stream_info.video_track_id)
