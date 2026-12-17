@@ -600,11 +600,18 @@ fn collect_files(dir: &Path, files: &mut Vec<(PathBuf, u64, SystemTime)>) -> io:
     };
     for entry in entries {
         let entry = entry?;
-        let meta = entry.metadata()?;
-        if meta.is_dir() {
-            collect_files(&entry.path(), files)?;
-        } else if meta.is_file() {
-            files.push((entry.path(), meta.len(), meta.modified()?));
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if file_type.is_dir() {
+            collect_files(&path, files)?;
+        } else if file_type.is_file() {
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_file() {
+                files.push((path, meta.len(), meta.modified()?));
+            }
         }
     }
     Ok(())
@@ -792,5 +799,35 @@ mod tests {
         assert!(!server.join("ab/middle").exists());
         assert!(server.join("ab/new").exists());
         trim_image_cache(&dir.path().join("missing"), 0).unwrap();
+    }
+
+    #[test]
+    fn trimming_the_cache_ignores_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("cache");
+        let outside_dir = dir.path().join("outside");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("keep.bin");
+        fs::write(&outside_file, [0u8; 200]).unwrap();
+
+        let link_dir = cache_dir.join("linked_dir");
+        let link_file = cache_dir.join("linked_file");
+        #[cfg(unix)]
+        let link_res = std::os::unix::fs::symlink(&outside_dir, &link_dir)
+            .and_then(|()| std::os::unix::fs::symlink(&outside_file, &link_file));
+        #[cfg(windows)]
+        let link_res = std::os::windows::fs::symlink_dir(&outside_dir, &link_dir)
+            .and_then(|()| std::os::windows::fs::symlink_file(&outside_file, &link_file));
+
+        if let Err(e) = link_res {
+            if e.kind() == io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("failed to create test symlink: {e}");
+        }
+
+        trim_image_cache(&cache_dir, 0).unwrap();
+        assert!(outside_file.exists());
     }
 }
