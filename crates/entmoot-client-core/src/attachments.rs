@@ -612,19 +612,27 @@ fn collect_files(dir: &Path, files: &mut Vec<(PathBuf, u64, SystemTime)>) -> io:
         Err(e) => return Err(e),
     };
     for entry in entries {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        if file_type.is_dir() {
-            collect_files(&path, files)?;
-        } else if file_type.is_file() {
-            let meta = fs::symlink_metadata(&path)?;
-            if meta.is_file() {
-                files.push((path, meta.len(), meta.modified()?));
-            }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        // `DirEntry::metadata` does not traverse symlinks and reuses directory-listing metadata
+        // on Windows without an extra lookup.
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if meta.is_dir() {
+            collect_files(&entry.path(), files)?;
+        } else if meta.is_file() {
+            let modified = match meta.modified() {
+                Ok(modified) => modified,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            files.push((entry.path(), meta.len(), modified));
         }
     }
     Ok(())
