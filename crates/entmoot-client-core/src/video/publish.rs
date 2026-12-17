@@ -169,6 +169,7 @@ pub struct VideoPublishEngine {
     video_thread: Option<JoinHandle<()>>,
     preview_thread: Option<JoinHandle<()>>,
     audio_thread: Option<JoinHandle<()>>,
+    stopped: bool,
 }
 
 impl VideoPublishEngine {
@@ -227,8 +228,34 @@ impl VideoPublishEngine {
         let (cmd_tx, cmd_rx) = std_mpsc::channel::<PublishCmd>();
         let (pkt_tx, pkt_rx) = tokio_mpsc::channel::<PublishedPacket>(64);
 
-        // 1. Optional paired 48 kHz stereo Opus screen/game audio thread (bypasses voice DSP).
-        let audio_thread = if let Some((attached, audio_enc)) = attached_encoder {
+        // 1. Async QUIC GOP-per-uni-stream sender task.
+        let net_shared = Arc::clone(&shared);
+        let net_task = tokio::spawn(run_video_publish_net(
+            params.video_transport,
+            pkt_rx,
+            params.kind,
+            params.chroma_444,
+            net_shared,
+        ));
+
+        let preview_slot = VideoFrameSlot::new();
+        // Construct the engine before spawning OS threads so any spawn failure drops `engine`
+        // and stops/joins everything already started.
+        let mut engine = Self {
+            control: VideoPublishControl {
+                shared: Arc::clone(&shared),
+                cmd_tx,
+            },
+            preview_slot: preview_slot.clone(),
+            net_task,
+            video_thread: None,
+            preview_thread: None,
+            audio_thread: None,
+            stopped: false,
+        };
+
+        // 2. Optional paired 48 kHz stereo Opus screen/game audio thread (bypasses voice DSP).
+        if let Some((attached, audio_enc)) = attached_encoder {
             let audio_shared = Arc::clone(&shared);
             let handle = thread::Builder::new()
                 .name("entmoot-stream-audio-tx".to_string())
@@ -240,46 +267,39 @@ impl VideoPublishEngine {
                         audio_shared,
                     );
                 })?;
-            Some(handle)
-        } else {
-            None
-        };
-
-        // 2. Async QUIC GOP-per-uni-stream sender task.
-        let net_shared = Arc::clone(&shared);
-        let net_task = tokio::spawn(run_video_publish_net(
-            params.video_transport,
-            pkt_rx,
-            params.kind,
-            params.chroma_444,
-            net_shared,
-        ));
+            engine.audio_thread = Some(handle);
+        }
 
         // 3. Local preview worker: downscales captured frames to NV12 off the encode thread.
-        let preview_slot = VideoFrameSlot::new();
+        // Declared after `engine` so `preview` / `preview_tx` drops before `engine` joins
+        // `preview_thread` if spawning `video_thread` fails.
         let (preview_tx, preview_rx) = std_mpsc::sync_channel::<Arc<CapturedFrame>>(1);
-        let worker_slot = preview_slot.clone();
+        let worker_slot = preview_slot;
         let track_id = params.video_track_id;
-        let preview_thread = thread::Builder::new()
-            .name("entmoot-video-preview".to_string())
-            .spawn(move || run_preview_loop(preview_rx, worker_slot, track_id))?;
+        engine.preview_thread = Some(
+            thread::Builder::new()
+                .name("entmoot-video-preview".to_string())
+                .spawn(move || run_preview_loop(preview_rx, worker_slot, track_id))?,
+        );
 
         // 4. Dedicated capture + video encode thread.
         let enc_shared = Arc::clone(&shared);
         let preview = PreviewFeed::new(preview_tx);
-        let video_thread = thread::Builder::new()
-            .name("entmoot-video-pub".to_string())
-            .spawn(move || {
-                run_video_encode_loop(
-                    capture,
-                    encoder,
-                    fps_num,
-                    cmd_rx,
-                    pkt_tx,
-                    enc_shared,
-                    Some(preview),
-                );
-            })?;
+        engine.video_thread = Some(
+            thread::Builder::new()
+                .name("entmoot-video-pub".to_string())
+                .spawn(move || {
+                    run_video_encode_loop(
+                        capture,
+                        encoder,
+                        fps_num,
+                        cmd_rx,
+                        pkt_tx,
+                        enc_shared,
+                        Some(preview),
+                    );
+                })?,
+        );
 
         info!(
             track_id = params.video_track_id,
@@ -290,18 +310,11 @@ impl VideoPublishEngine {
             height = params.height,
             fps = fps_num,
             bitrate_kbps = params.bitrate_kbps,
-            has_audio = audio_thread.is_some(),
+            has_audio = engine.audio_thread.is_some(),
             "started VideoPublishEngine"
         );
 
-        Ok(Self {
-            control: VideoPublishControl { shared, cmd_tx },
-            preview_slot,
-            net_task,
-            video_thread: Some(video_thread),
-            preview_thread: Some(preview_thread),
-            audio_thread,
-        })
+        Ok(engine)
     }
 
     /// Returns a cloneable control handle for PLI keyframe triggers, bitrate updates, and stats.
@@ -329,6 +342,10 @@ impl VideoPublishEngine {
     }
 
     fn shutdown_inner(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
         self.control.shared.stop_flag.store(true, Ordering::Release);
         self.net_task.abort();
         if let Some(handle) = self.video_thread.take() {

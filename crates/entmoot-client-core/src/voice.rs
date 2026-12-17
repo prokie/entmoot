@@ -320,6 +320,7 @@ pub struct VoiceCallEngine {
     tx_thread: Option<JoinHandle<()>>,
     rx_thread: Option<JoinHandle<()>>,
     device_thread: Option<JoinHandle<()>>,
+    stopped: bool,
 }
 
 impl VoiceCallEngine {
@@ -391,6 +392,21 @@ impl VoiceCallEngine {
             }
         });
 
+        // Construct the engine before spawning OS threads so any spawn failure drops `engine`
+        // and stops/joins everything already started.
+        let mut engine = Self {
+            control: VoiceControlHandle {
+                shared: Arc::clone(&shared),
+                tx_cmd: tx_cmd_tx.clone(),
+                rx_cmd: rx_cmd_tx.clone(),
+            },
+            rx_net_task,
+            tx_thread: None,
+            rx_thread: None,
+            device_thread: None,
+            stopped: false,
+        };
+
         // 2. Dedicated capture + AEC3/AGC2/noise suppression DSP + VAD/PTT + Opus TX thread.
         let tx_ctx = TxLoopContext {
             capture,
@@ -402,32 +418,38 @@ impl VoiceCallEngine {
             cmd_rx: tx_cmd_rx,
             shared: Arc::clone(&shared),
         };
-        let tx_thread = thread::Builder::new()
-            .name("entmoot-voice-tx".to_string())
-            .spawn(move || {
-                run_tx_loop(tx_ctx);
-            })?;
+        engine.tx_thread = Some(
+            thread::Builder::new()
+                .name("entmoot-voice-tx".to_string())
+                .spawn(move || {
+                    run_tx_loop(tx_ctx);
+                })?,
+        );
 
         // 3. Dedicated DAC-clock-paced jitter/decode/mix playout thread.
         let rx_shared = Arc::clone(&shared);
-        let rx_thread = thread::Builder::new()
-            .name("entmoot-voice-rx".to_string())
-            .spawn(move || {
-                run_rx_loop(playback, aec_ref_tx, mixer, pkt_rx, rx_cmd_rx, rx_shared);
-            })?;
+        engine.rx_thread = Some(
+            thread::Builder::new()
+                .name("entmoot-voice-rx".to_string())
+                .spawn(move || {
+                    run_rx_loop(playback, aec_ref_tx, mixer, pkt_rx, rx_cmd_rx, rx_shared);
+                })?,
+        );
 
         // 4. Device supervisor: reopens the microphone or speakers when their stream ends.
         let supervisor = devices::DeviceSupervisor::new(
             backend,
             Arc::clone(&shared),
-            tx_cmd_tx.clone(),
-            rx_cmd_tx.clone(),
+            tx_cmd_tx,
+            rx_cmd_tx,
             capture_cfg,
             playback_cfg,
         );
-        let device_thread = thread::Builder::new()
-            .name("entmoot-voice-devices".to_string())
-            .spawn(move || supervisor.run())?;
+        engine.device_thread = Some(
+            thread::Builder::new()
+                .name("entmoot-voice-devices".to_string())
+                .spawn(move || supervisor.run())?,
+        );
 
         info!(
             track_id = assigned_voice_track_id,
@@ -436,17 +458,7 @@ impl VoiceCallEngine {
             "started VoiceCallEngine"
         );
 
-        Ok(Self {
-            control: VoiceControlHandle {
-                shared,
-                tx_cmd: tx_cmd_tx,
-                rx_cmd: rx_cmd_tx,
-            },
-            rx_net_task,
-            tx_thread: Some(tx_thread),
-            rx_thread: Some(rx_thread),
-            device_thread: Some(device_thread),
-        })
+        Ok(engine)
     }
 
     /// Returns a cloneable [`VoiceControlHandle`] for live UI/hotkey controls and telemetry.
@@ -460,6 +472,10 @@ impl VoiceCallEngine {
     }
 
     fn shutdown_inner(&mut self) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
         self.control.shared.stop_flag.store(true, Ordering::Relaxed);
         self.rx_net_task.abort();
         if let Some(handle) = self.tx_thread.take() {
