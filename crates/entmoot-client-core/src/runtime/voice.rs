@@ -46,14 +46,17 @@ pub(super) struct ActiveVoice {
 }
 
 impl ActiveVoice {
-    pub(super) fn shutdown(mut self) {
-        for stream in LocalStream::ALL {
-            if let Some((_, publisher)) = self.publisher_mut(stream).take() {
-                publisher.stop();
+    pub(super) async fn shutdown(mut self) {
+        let _ = tokio::task::spawn_blocking(move || {
+            for stream in LocalStream::ALL {
+                if let Some((_, publisher)) = self.publisher_mut(stream).take() {
+                    publisher.stop();
+                }
             }
-        }
-        self.video_viewers.stop();
-        self.engine.stop();
+            self.video_viewers.stop();
+            self.engine.stop();
+        })
+        .await;
     }
 
     /// Our publisher for `stream` and its SFU descriptor, while it is live.
@@ -77,7 +80,7 @@ impl ActiveVoice {
     }
 
     /// Stops and removes our publisher whose SFU stream is `track_id`, returning which one.
-    pub(super) fn stop_own_publisher(&mut self, track_id: u32) -> Option<LocalStream> {
+    pub(super) async fn stop_own_publisher(&mut self, track_id: u32) -> Option<LocalStream> {
         for stream in LocalStream::ALL {
             let slot = self.publisher_mut(stream);
             if slot
@@ -85,7 +88,7 @@ impl ActiveVoice {
                 .is_some_and(|(info, _)| info.video_track_id == track_id)
                 && let Some((_, publisher)) = slot.take()
             {
-                publisher.stop();
+                let _ = tokio::task::spawn_blocking(move || publisher.stop()).await;
                 return Some(stream);
             }
         }
@@ -169,7 +172,9 @@ impl ActorState {
     }
 
     pub(super) async fn rebind_global_ptt(&mut self) {
-        self.ptt_listener = None;
+        if let Some(prev) = self.ptt_listener.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(prev)).await;
+        }
         if self.config.input_mode != SavedInputMode::PushToTalk {
             self.update_tx
                 .emit(ClientUpdate::PttStatusChanged(PttStatus::Inactive))
@@ -211,7 +216,7 @@ impl ActorState {
 
     pub(super) async fn stop_mic_test(&mut self) {
         if let Some(test) = self.mic_test.take() {
-            test.stop();
+            let _ = tokio::task::spawn_blocking(move || test.stop()).await;
             self.update_tx
                 .emit(ClientUpdate::MicTestUpdate {
                     running: false,
@@ -240,7 +245,8 @@ impl ActorState {
             let webcam_publisher = prev_voice.webcam_publisher;
             let video_viewers = prev_voice.video_viewers;
             let last_spoke = prev_voice.last_spoke;
-            prev_voice.engine.stop();
+            let prev_engine = prev_voice.engine;
+            let _ = tokio::task::spawn_blocking(move || prev_engine.stop()).await;
 
             match VoiceCallEngine::start(
                 Arc::new(default_backend()),
@@ -365,7 +371,7 @@ impl ActorState {
         let mut had_voice = false;
         if let Some(conn) = self.servers.voice_server_mut() {
             if let Some(voice) = conn.voice.take() {
-                voice.shutdown();
+                voice.shutdown().await;
                 had_voice = true;
             }
             let _ = conn.session.leave_voice().await;
@@ -717,7 +723,7 @@ impl ActorState {
             return false;
         };
         if let Some(prev_voice) = conn.voice.take() {
-            prev_voice.shutdown();
+            prev_voice.shutdown().await;
         }
 
         let resp = match conn
@@ -810,7 +816,7 @@ impl ActorState {
         let self_user_id = conn.session.self_user().id.clone();
         if let Some(voice_room_event::Event::Kicked(kicked)) = ev.event {
             if let Some(voice) = conn.voice.take_if(|v| v.channel_id == ev.channel_id) {
-                voice.shutdown();
+                voice.shutdown().await;
                 self.sound_player.stop_soundboard();
                 info!(channel_id = %ev.channel_id, by_user_id = %kicked.by_user_id, "removed from voice by an admin");
                 self.play_sound(SoundEffect::VoiceLeave);
@@ -960,7 +966,7 @@ impl ActorState {
                     voice.engine.control().remove_track(audio_track_id);
                 }
 
-                let stopped_own = voice.stop_own_publisher(track_id);
+                let stopped_own = voice.stop_own_publisher(track_id).await;
                 if (was_remote || stopped_own.is_some()) && !self.self_deafened {
                     cue = Some(SoundEffect::StreamStop);
                 }

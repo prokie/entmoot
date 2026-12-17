@@ -583,14 +583,16 @@ impl ActorState {
             tokio::task::yield_now().await;
         }
 
-        self.ptt_listener = None;
+        if let Some(ptt) = self.ptt_listener.take() {
+            let _ = tokio::task::spawn_blocking(move || drop(ptt)).await;
+        }
         self.sound_player.stop();
         if let Some(test) = self.mic_test.take() {
-            test.stop();
+            let _ = tokio::task::spawn_blocking(move || test.stop()).await;
         }
         for conn in open_conns {
             if let Some(voice) = conn.voice {
-                voice.shutdown();
+                voice.shutdown().await;
             }
             let _ = tokio::time::timeout(Duration::from_millis(500), conn.session.close()).await;
         }

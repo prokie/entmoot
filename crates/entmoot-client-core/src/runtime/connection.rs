@@ -730,7 +730,7 @@ impl ActorState {
     /// Closes `conn`, ending our voice call on it, if any.
     pub(super) async fn close_connection(&self, conn: ActiveConnection, play_leave_sound: bool) {
         if let Some(voice) = conn.voice {
-            voice.shutdown();
+            voice.shutdown().await;
             self.sound_player.stop_soundboard();
             if play_leave_sound {
                 self.play_sound(SoundEffect::VoiceLeave);
@@ -869,7 +869,7 @@ impl ActorState {
         );
         // The UI keeps showing the call while we rejoin it.
         if let Some(voice) = conn.voice {
-            voice.shutdown();
+            voice.shutdown().await;
             self.sound_player.stop_soundboard();
             self.play_sound(SoundEffect::VoiceLeave);
         }
@@ -1031,7 +1031,7 @@ impl ActorState {
         {
             info!(%channel_id, "voice channel was deleted; leaving voice");
             if let Some(voice) = conn.voice.take() {
-                voice.shutdown();
+                voice.shutdown().await;
                 left_voice = true;
             }
             // Normally a no-op, as the server already removed us from the room.

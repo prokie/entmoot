@@ -367,7 +367,7 @@ impl ActorState {
         let Some((info, publisher)) = voice.publisher_mut(stream).take() else {
             return;
         };
-        publisher.stop();
+        let _ = tokio::task::spawn_blocking(move || publisher.stop()).await;
         if let Err(e) = conn.session.stop_video_stream(info.video_track_id).await {
             warn!(
                 stream = stream.noun(),
