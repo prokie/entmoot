@@ -107,14 +107,6 @@ pub enum ClientError {
         /// Actual slice length supplied by caller.
         actual: usize,
     },
-    /// Received a video frame whose declared payload length exceeds the client's safety limit.
-    #[error("video frame payload too large: {len} bytes (max {max})")]
-    VideoFrameTooLarge {
-        /// Byte count declared in the incoming frame header.
-        len: usize,
-        /// Maximum accepted payload size.
-        max: usize,
-    },
     /// Received malformed binary media packet header.
     #[error("malformed media header: {0}")]
     MediaHeader(#[from] MediaHeaderError),

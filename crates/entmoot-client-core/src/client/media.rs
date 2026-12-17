@@ -150,9 +150,6 @@ pub struct VideoGopReceiver {
     recv: quinn::RecvStream,
 }
 
-/// Upper bound on a single encoded video frame payload accepted from a peer.
-const MAX_VIDEO_FRAME_BYTES: usize = 8 * 1024 * 1024;
-
 impl VideoGopReceiver {
     /// Returns the parsed 20-byte [`VideoGopHeader`] for this stream.
     pub const fn header(&self) -> VideoGopHeader {
@@ -169,12 +166,6 @@ impl VideoGopReceiver {
         let frame_hdr = VideoFrameHeader::decode(&mut slice)?;
 
         let payload_len = frame_hdr.payload_len as usize;
-        if payload_len > MAX_VIDEO_FRAME_BYTES {
-            return Err(ClientError::VideoFrameTooLarge {
-                len: payload_len,
-                max: MAX_VIDEO_FRAME_BYTES,
-            });
-        }
         let mut payload = BytesMut::with_capacity(payload_len.min(64 * 1024));
         while payload.len() < payload_len {
             let to_read = payload_len - payload.len();
