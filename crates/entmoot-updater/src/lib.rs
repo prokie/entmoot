@@ -532,7 +532,7 @@ fn install_release(
 /// Deletes the files a previous update moved aside, and its staging folder, in the background.
 ///
 /// Right after [`relaunch`] the old app may still be exiting, and Windows can't delete a file
-/// that is still in use, so any left over are tried again after [`SECOND_CLEANUP_DELAY`]. Files
+/// that is still in use, so any left over are tried again after a short delay. Files
 /// in use after that, by another instance still running the old version, wait for a later start.
 pub fn spawn_cleanup() {
     let Some(dir) = install_dir() else {
