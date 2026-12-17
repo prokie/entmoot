@@ -7,6 +7,7 @@ members = [
     "crates/entmoot-audio",
     "crates/entmoot-video",
     "crates/entmoot-server",
+    "crates/entmoot-updater",
     "crates/entmoot-client-core",
     "crates/entmoot-app",
 ]
@@ -24,6 +25,7 @@ entmoot-net = { path = "crates/entmoot-net" }
 entmoot-sfu = { path = "crates/entmoot-sfu" }
 entmoot-audio = { path = "crates/entmoot-audio" }
 entmoot-video = { path = "crates/entmoot-video" }
+entmoot-updater = { path = "crates/entmoot-updater" }
 entmoot-client-core = { path = "crates/entmoot-client-core" }
 
 anyhow = "1.0.105"

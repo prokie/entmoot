@@ -39,8 +39,9 @@ use crate::avatar::LocalAvatar;
 use crate::identity::ClientIdentity;
 use crate::ptt::GlobalPttListener;
 use crate::storage::{ClientConfig, ClientProfileStore, SavedInputMode, StorageError};
-use crate::update::{self, Updater};
 use crate::video::WebcamShareConfig;
+
+use self::updater_bridge::UpdateController;
 
 use self::avatar::AvatarEvent;
 use self::connection::{
@@ -155,8 +156,7 @@ pub async fn run_client_actor(
     let video_capabilities = tokio::task::spawn_blocking(probe_capabilities)
         .await
         .unwrap_or_default();
-    let (updater, mut update_event_rx) = Updater::new(store.update_cache_dir());
-    update::spawn_cleanup();
+    let (updater, mut update_stream) = updater_bridge::start(store.update_cache_dir());
 
     let sound_player = SoundPlayer::new(
         Arc::new(default_backend()),
@@ -205,11 +205,6 @@ pub async fn run_client_actor(
     telemetry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut downlink_ping_tick = tokio::time::interval(Duration::from_millis(500));
     downlink_ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut update_tick = tokio::time::interval_at(
-        tokio::time::Instant::now() + update::FIRST_CHECK_DELAY,
-        update::CHECK_INTERVAL,
-    );
-    update_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         actor.close_idle_background().await;
@@ -257,18 +252,12 @@ pub async fn run_client_actor(
                     actor.handle_soundboard_event(event).await;
                 }
             }
-            _ = update_tick.tick() => {
-                if actor.config.check_for_updates
-                    && let Some(status) = actor.updater.check(false)
+            signal = update_stream.next() => {
+                if let Some(update) = actor
+                    .updater
+                    .handle_signal(signal, actor.config.check_for_updates)
                 {
-                    actor.update_tx.emit(ClientUpdate::UpdateStatus(status)).await;
-                }
-            }
-            maybe_event = update_event_rx.recv() => {
-                if let Some(event) = maybe_event
-                    && let Some(status) = actor.updater.handle(event)
-                {
-                    actor.update_tx.emit(ClientUpdate::UpdateStatus(status)).await;
+                    actor.update_tx.emit(update).await;
                 }
             }
             maybe_event = next_server_event(actor.servers.viewed.as_mut()) => {
@@ -348,7 +337,7 @@ struct ActorState {
     /// tick; the device list is refreshed when that changes.
     audio_reconnecting: bool,
     /// App update checks and installs.
-    updater: Updater,
+    updater: UpdateController,
     update_tx: UpdateSender,
 }
 
@@ -546,11 +535,10 @@ impl ActorState {
                 }
                 debug!(show, "saved audio information visibility");
             }
+            #[cfg(feature = "self-update")]
             ClientCommand::CheckForUpdates => {
-                if let Some(status) = self.updater.check(true) {
-                    self.update_tx
-                        .emit(ClientUpdate::UpdateStatus(status))
-                        .await;
+                if let Some(update) = self.updater.check(true) {
+                    self.update_tx.emit(update).await;
                 }
             }
             ClientCommand::SetCheckForUpdates(enabled) => {
@@ -559,17 +547,14 @@ impl ActorState {
                     warn!(error = %e, "failed to persist client config");
                 }
                 info!(enabled, "saved automatic update checks");
-                if enabled && let Some(status) = self.updater.check(false) {
-                    self.update_tx
-                        .emit(ClientUpdate::UpdateStatus(status))
-                        .await;
+                if enabled && let Some(update) = self.updater.check(false) {
+                    self.update_tx.emit(update).await;
                 }
             }
+            #[cfg(feature = "self-update")]
             ClientCommand::InstallUpdate => {
-                if let Some(status) = self.updater.install() {
-                    self.update_tx
-                        .emit(ClientUpdate::UpdateStatus(status))
-                        .await;
+                if let Some(update) = self.updater.install() {
+                    self.update_tx.emit(update).await;
                 }
             }
         }
@@ -603,6 +588,107 @@ impl ActorState {
                 voice.shutdown().await;
             }
             let _ = tokio::time::timeout(Duration::from_millis(500), conn.session.close()).await;
+        }
+    }
+}
+
+#[cfg(feature = "self-update")]
+mod updater_bridge {
+    use std::path::PathBuf;
+
+    use entmoot_updater::{self as update, UpdateEvent, Updater};
+    use tokio::sync::mpsc;
+
+    use super::ClientUpdate;
+
+    pub(super) struct UpdateController(Updater);
+
+    pub(super) struct UpdateStream {
+        rx: mpsc::UnboundedReceiver<UpdateEvent>,
+        tick: tokio::time::Interval,
+    }
+
+    pub(super) fn start(cache_dir: PathBuf) -> (UpdateController, UpdateStream) {
+        let (updater, rx) = Updater::new(cache_dir);
+        update::spawn_cleanup();
+        let mut tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + update::FIRST_CHECK_DELAY,
+            update::CHECK_INTERVAL,
+        );
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        (UpdateController(updater), UpdateStream { rx, tick })
+    }
+
+    impl UpdateController {
+        pub(super) fn check(&mut self, manual: bool) -> Option<ClientUpdate> {
+            self.0.check(manual).map(ClientUpdate::UpdateStatus)
+        }
+
+        pub(super) fn install(&mut self) -> Option<ClientUpdate> {
+            self.0.install().map(ClientUpdate::UpdateStatus)
+        }
+
+        pub(super) fn handle_signal(
+            &mut self,
+            signal: UpdateSignal,
+            check_for_updates: bool,
+        ) -> Option<ClientUpdate> {
+            match signal {
+                UpdateSignal::Tick => check_for_updates.then(|| self.check(false)).flatten(),
+                UpdateSignal::Event(event) => self.0.handle(event).map(ClientUpdate::UpdateStatus),
+            }
+        }
+    }
+
+    pub(super) enum UpdateSignal {
+        Tick,
+        Event(UpdateEvent),
+    }
+
+    impl UpdateStream {
+        pub(super) async fn next(&mut self) -> UpdateSignal {
+            tokio::select! {
+                _ = self.tick.tick() => UpdateSignal::Tick,
+                maybe_event = self.rx.recv() => match maybe_event {
+                    Some(event) => UpdateSignal::Event(event),
+                    None => std::future::pending().await,
+                },
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "self-update"))]
+mod updater_bridge {
+    use std::path::PathBuf;
+
+    use super::ClientUpdate;
+
+    pub(super) struct UpdateController;
+    pub(super) struct UpdateStream;
+    pub(super) enum UpdateSignal {}
+
+    pub(super) fn start(_cache_dir: PathBuf) -> (UpdateController, UpdateStream) {
+        (UpdateController, UpdateStream)
+    }
+
+    impl UpdateController {
+        pub(super) fn check(&mut self, _manual: bool) -> Option<ClientUpdate> {
+            None
+        }
+
+        pub(super) fn handle_signal(
+            &mut self,
+            signal: UpdateSignal,
+            _check_for_updates: bool,
+        ) -> Option<ClientUpdate> {
+            match signal {}
+        }
+    }
+
+    impl UpdateStream {
+        pub(super) async fn next(&mut self) -> UpdateSignal {
+            std::future::pending().await
         }
     }
 }

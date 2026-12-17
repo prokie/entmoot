@@ -20,6 +20,7 @@ use crate::attachments::{DecodedImage, UploadId};
 use crate::client::{ChannelChanges, MessagePage};
 use crate::ptt::{PttKey, PttStatus};
 use crate::storage::{ClientConfig, SavedInputMode, SavedServer};
+#[cfg(feature = "self-update")]
 use crate::update::UpdateStatus;
 use crate::video::{
     ScreenShareConfig, StreamQuality, VideoFrameSlot, VideoTelemetrySnapshot, WebcamShareConfig,
@@ -399,12 +400,14 @@ pub enum ClientCommand {
     /// uplink/downlink loss, and per-track codec, bitrate and jitter).
     SetShowAudioInfo(bool),
     /// Look for a new release now, answered with [`ClientUpdate::UpdateStatus`].
+    #[cfg(feature = "self-update")]
     CheckForUpdates,
     /// Save whether to look for a new release at startup and every 12 hours. Turning it on
-    /// checks at once.
+    /// checks at once when self-updates are enabled.
     SetCheckForUpdates(bool),
     /// Download and install the release the last check found, if this build can install it.
     /// The new version runs from the next start.
+    #[cfg(feature = "self-update")]
     InstallUpdate,
     /// Open OS webcam capture and begin publishing a live webcam video stream.
     StartWebcam(WebcamShareConfig),
@@ -437,6 +440,7 @@ pub enum ClientCommand {
 #[derive(Debug, Clone)]
 pub enum ClientUpdate {
     /// What is known about app updates changed.
+    #[cfg(feature = "self-update")]
     UpdateStatus(UpdateStatus),
     /// Initial persisted config and Ed25519 identity loaded on startup.
     ProfileLoaded {

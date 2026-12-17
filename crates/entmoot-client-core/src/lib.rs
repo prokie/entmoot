@@ -12,7 +12,8 @@ pub mod identity;
 pub mod ptt;
 pub mod runtime;
 pub mod storage;
-pub mod update;
+#[cfg(feature = "self-update")]
+pub use entmoot_updater as update;
 pub mod video;
 pub mod voice;
 
@@ -34,6 +35,7 @@ pub use identity::{ClientIdentity, IdentityError};
 pub use ptt::{GlobalPttListener, PttKey, PttStatus};
 pub use runtime::{ClientCommand, ClientUpdate, Departure, ListedInvite, run_client_actor};
 pub use storage::{ClientConfig, ClientProfileStore, SavedInputMode, SavedServer, StorageError};
+#[cfg(feature = "self-update")]
 pub use update::{AvailableUpdate, CURRENT_VERSION, UpdateStatus};
 pub use video::{
     AttachedStreamAudio, DecodedVideoFrame, ScreenShareConfig, StreamQuality, VideoEngineError,

@@ -9,6 +9,7 @@ Entmoot is a self-hosted voice and chat app (screen sharing later). It has a nat
 - `entmoot-sfu` — in-memory voice rooms and zero-copy datagram fanout.
 - `entmoot-server` — server binary: SQLite (`sqlx` migrations), Ed25519 auth and invites, control RPCs, SFU bridge.
 - `entmoot-audio` — PipeWire/WASAPI I/O, voice DSP, Opus, jitter buffer, mixer.
+- `entmoot-updater` — GitHub release self-updater (HTTPS check, SHA-256 verification, in-place Windows swap & relaunch).
 - `entmoot-client-core` — headless client: identity, profiles, sessions, voice engine, and the actor driven by `ClientCommand` / `ClientUpdate`.
 - `entmoot-app` — Iced UI.
 

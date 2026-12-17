@@ -39,9 +39,9 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASE_PACKAGE: Option<&str> = option_env!("ENTMOOT_RELEASE_PACKAGE");
 
 /// How often the actor looks for a new release while automatic checks are on.
-pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 /// Delay before the first automatic check, so it doesn't compete with startup.
-pub(crate) const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
+pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
 /// Delay before deleting replaced files a second time, by when an app that restarted into an
 /// update has finished exiting.
 const SECOND_CLEANUP_DELAY: Duration = Duration::from_secs(30);
@@ -145,7 +145,7 @@ struct Asset {
 
 /// A published release newer than the running version.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Release {
+struct Release {
     version: Version,
     page_url: String,
     /// The package for this build, if the release has one.
@@ -534,7 +534,7 @@ fn install_release(
 /// Right after [`relaunch`] the old app may still be exiting, and Windows can't delete a file
 /// that is still in use, so any left over are tried again after [`SECOND_CLEANUP_DELAY`]. Files
 /// in use after that, by another instance still running the old version, wait for a later start.
-pub(crate) fn spawn_cleanup() {
+pub fn spawn_cleanup() {
     let Some(dir) = install_dir() else {
         return;
     };
@@ -597,7 +597,10 @@ pub fn relaunch() -> io::Result<()> {
 
 /// Result of background update work, handled by [`Updater::handle`] on the actor.
 #[derive(Debug)]
-pub(crate) enum UpdateEvent {
+pub struct UpdateEvent(UpdateEventKind);
+
+#[derive(Debug)]
+enum UpdateEventKind {
     /// A check finished.
     Checked {
         result: Result<Option<Release>, String>,
@@ -612,7 +615,7 @@ pub(crate) enum UpdateEvent {
 
 /// The client actor's update state: runs checks and installs in the background and turns their
 /// results into [`UpdateStatus`]es for the UI.
-pub(crate) struct Updater {
+pub struct Updater {
     status: UpdateStatus,
     /// The newest release found, kept for installing it.
     release: Option<Release>,
@@ -623,7 +626,7 @@ pub(crate) struct Updater {
 
 impl Updater {
     /// An updater downloading into `cache_dir`, and the receiver of its background events.
-    pub(crate) fn new(cache_dir: PathBuf) -> (Self, mpsc::UnboundedReceiver<UpdateEvent>) {
+    pub fn new(cache_dir: PathBuf) -> (Self, mpsc::UnboundedReceiver<UpdateEvent>) {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let updater = Self {
             status: UpdateStatus::Unknown,
@@ -644,7 +647,7 @@ impl Updater {
 
     /// Starts looking for a new release, unless a check or install is under way. Returns the
     /// status to show, if it changed.
-    pub(crate) fn check(&mut self, manual: bool) -> Option<UpdateStatus> {
+    pub fn check(&mut self, manual: bool) -> Option<UpdateStatus> {
         if self.checking || self.installing() {
             return None;
         }
@@ -652,14 +655,14 @@ impl Updater {
         let tx = self.events_tx.clone();
         tokio::task::spawn_blocking(move || {
             let result = fetch_latest_release(&agent()).map_err(|e| e.to_string());
-            let _ = tx.send(UpdateEvent::Checked { result, manual });
+            let _ = tx.send(UpdateEvent(UpdateEventKind::Checked { result, manual }));
         });
         manual.then(|| self.set(UpdateStatus::Checking))
     }
 
     /// Starts installing the release found by the last check, if this build can. Returns the
     /// status to show, if it changed.
-    pub(crate) fn install(&mut self) -> Option<UpdateStatus> {
+    pub fn install(&mut self) -> Option<UpdateStatus> {
         if self.checking || self.installing() {
             return None;
         }
@@ -682,10 +685,12 @@ impl Updater {
             let result = install_release(&release, &cache_dir, &install_dir, |received| {
                 if received - reported >= step || received == total {
                     reported = received;
-                    let _ = tx.send(UpdateEvent::Progress(received));
+                    let _ = tx.send(UpdateEvent(UpdateEventKind::Progress(received)));
                 }
             });
-            let _ = tx.send(UpdateEvent::Installed(result.map_err(|e| e.to_string())));
+            let _ = tx.send(UpdateEvent(UpdateEventKind::Installed(
+                result.map_err(|e| e.to_string()),
+            )));
         });
         Some(self.set(UpdateStatus::Downloading {
             update,
@@ -695,9 +700,9 @@ impl Updater {
     }
 
     /// Applies the result of background work. Returns the status to show, if it changed.
-    pub(crate) fn handle(&mut self, event: UpdateEvent) -> Option<UpdateStatus> {
-        match event {
-            UpdateEvent::Checked { result, manual } => {
+    pub fn handle(&mut self, event: UpdateEvent) -> Option<UpdateStatus> {
+        match event.0 {
+            UpdateEventKind::Checked { result, manual } => {
                 self.checking = false;
                 match result {
                     Ok(Some(release)) => {
@@ -729,7 +734,7 @@ impl Updater {
                     }
                 }
             }
-            UpdateEvent::Progress(received) => match &self.status {
+            UpdateEventKind::Progress(received) => match &self.status {
                 UpdateStatus::Downloading { update, total, .. } => {
                     let status = if received >= *total {
                         UpdateStatus::Installing(update.clone())
@@ -744,7 +749,7 @@ impl Updater {
                 }
                 _ => None,
             },
-            UpdateEvent::Installed(result) => {
+            UpdateEventKind::Installed(result) => {
                 let update = self.release.as_ref()?.available();
                 Some(match result {
                     Ok(()) => {

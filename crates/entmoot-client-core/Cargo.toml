@@ -6,6 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["self-update"]
+self-update = ["dep:entmoot-updater"]
+
 [dependencies]
 arboard.workspace = true
 blake3.workspace = true
@@ -15,22 +19,17 @@ ed25519-dalek.workspace = true
 entmoot-audio.workspace = true
 entmoot-net.workspace = true
 entmoot-proto.workspace = true
+entmoot-updater = { workspace = true, optional = true }
 entmoot-video.workspace = true
 image.workspace = true
 quinn.workspace = true
 rand.workspace = true
 rtrb.workspace = true
-rustls.workspace = true
-semver.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
-ureq.workspace = true
-zip.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd.workspace = true
