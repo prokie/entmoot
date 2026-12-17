@@ -1,19 +1,23 @@
 //! Cross-platform global Push-to-Talk hotkey listener.
 //!
-//! - **Linux Wayland**: Uses XDG Desktop Portal `GlobalShortcuts` (`ashpd 0.14`) so global PTT
+//! - **Linux Wayland**: Uses XDG Desktop Portal `GlobalShortcuts` (`ashpd 0.13`) so global PTT
 //!   works across KDE Plasma, GNOME, and Hyprland without insecure X11 key sniffing.
 //! - **Linux X11**: Polls the X server's key and pointer state on a lightweight thread (see
 //!   `x11`), falling back to the portal if that fails.
 //! - **Windows**: Polls Win32 `GetAsyncKeyState` on a lightweight thread so PTT works reliably
 //!   even inside fullscreen DirectX/Vulkan games without installing global hooks.
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "global-ptt", target_os = "linux"))]
 mod x11;
 
 use std::fmt;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+#[cfg(all(
+    feature = "global-ptt",
+    any(target_os = "linux", target_os = "windows")
+))]
 use tracing::{info, warn};
 
 /// User-selectable Push-to-Talk trigger key preset.
@@ -58,8 +62,8 @@ impl PttKey {
     }
 
     /// Preferred XDG Shortcuts specification hint sent to the Wayland GlobalShortcuts portal.
-    #[cfg(target_os = "linux")]
-    pub const fn wayland_preferred_trigger(self) -> &'static str {
+    #[cfg(all(feature = "global-ptt", target_os = "linux"))]
+    pub(crate) const fn wayland_preferred_trigger(self) -> &'static str {
         match self {
             Self::RightControl => "Control_R",
             Self::RightAlt => "Alt_R",
@@ -70,8 +74,8 @@ impl PttKey {
     }
 
     /// Win32 Virtual-Key code polled via `GetAsyncKeyState`.
-    #[cfg(target_os = "windows")]
-    pub const fn windows_vk(self) -> i32 {
+    #[cfg(all(feature = "global-ptt", target_os = "windows"))]
+    pub(crate) const fn windows_vk(self) -> i32 {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             VK_CAPITAL, VK_OEM_3, VK_RCONTROL, VK_RMENU, VK_XBUTTON1, VK_XBUTTON2,
         };
@@ -112,11 +116,11 @@ pub enum PttStatus {
 
 /// Running OS global Push-to-Talk listener; dropping it releases the hotkey session/thread.
 pub struct GlobalPttListener {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "global-ptt", target_os = "linux"))]
     linux: LinuxPtt,
-    #[cfg(target_os = "windows")]
+    #[cfg(all(feature = "global-ptt", target_os = "windows"))]
     stop_flag: Arc<std::sync::atomic::AtomicBool>,
-    #[cfg(target_os = "windows")]
+    #[cfg(all(feature = "global-ptt", target_os = "windows"))]
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -127,21 +131,29 @@ impl GlobalPttListener {
         key: PttKey,
         on_state: Arc<dyn Fn(bool) + Send + Sync>,
     ) -> (Option<Self>, PttStatus) {
-        #[cfg(target_os = "linux")]
+        #[cfg(all(feature = "global-ptt", target_os = "linux"))]
         {
             start_linux(key, on_state).await
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(all(feature = "global-ptt", target_os = "windows"))]
         {
             start_windows_poller(key, on_state)
         }
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        #[cfg(not(all(
+            feature = "global-ptt",
+            any(target_os = "linux", target_os = "windows")
+        )))]
         {
             let _ = (key, on_state);
+            let reason = if cfg!(feature = "global-ptt") {
+                "Global PTT is only implemented on Linux and Windows"
+            } else {
+                "Global PTT support is disabled in this build"
+            };
             (
                 None,
                 PttStatus::FallbackInApp {
-                    reason: "Global PTT is only implemented on Linux (Wayland) and Windows".into(),
+                    reason: reason.into(),
                 },
             )
         }
@@ -151,12 +163,12 @@ impl GlobalPttListener {
 impl Drop for GlobalPttListener {
     fn drop(&mut self) {
         // The X11 poller stops its thread in its own `Drop`.
-        #[cfg(target_os = "linux")]
+        #[cfg(all(feature = "global-ptt", target_os = "linux"))]
         if let LinuxPtt::Portal(task) = &self.linux {
             task.abort();
             info!("stopped Linux GlobalShortcuts PTT listener");
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(all(feature = "global-ptt", target_os = "windows"))]
         {
             self.stop_flag
                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -168,7 +180,7 @@ impl Drop for GlobalPttListener {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "global-ptt", target_os = "linux"))]
 enum LinuxPtt {
     /// `GlobalShortcuts` portal subscription task.
     Portal(tokio::task::JoinHandle<()>),
@@ -177,7 +189,7 @@ enum LinuxPtt {
 }
 
 /// True in an X11 session. X11 clients can't see global input under Wayland (via XWayland).
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "global-ptt", target_os = "linux"))]
 fn is_x11_session() -> bool {
     let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     set("DISPLAY") && !set("WAYLAND_DISPLAY")
@@ -185,7 +197,7 @@ fn is_x11_session() -> bool {
 
 /// Uses the X11 poller in X11 sessions and the `GlobalShortcuts` portal otherwise, or when the
 /// X11 poller fails.
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "global-ptt", target_os = "linux"))]
 async fn start_linux(
     key: PttKey,
     on_state: Arc<dyn Fn(bool) + Send + Sync>,
@@ -224,7 +236,7 @@ async fn start_linux(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "global-ptt", target_os = "linux"))]
 async fn start_linux_portal(
     key: PttKey,
     on_state: Arc<dyn Fn(bool) + Send + Sync>,
@@ -308,7 +320,7 @@ async fn start_linux_portal(
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(feature = "global-ptt", target_os = "windows"))]
 fn start_windows_poller(
     key: PttKey,
     on_state: Arc<dyn Fn(bool) + Send + Sync>,

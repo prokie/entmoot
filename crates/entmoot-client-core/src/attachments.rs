@@ -5,20 +5,23 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
-use std::io::{self, BufReader, Cursor};
+#[cfg(feature = "clipboard")]
+use std::io::Cursor;
+use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use entmoot_proto::blob::BlobHash;
+#[cfg(any(feature = "clipboard", test))]
+use image::RgbaImage;
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::imageops::{self, FilterType};
 use image::metadata::Orientation;
 use image::{
     AnimationDecoder, Delay, DynamicImage, Frames, ImageDecoder, ImageFormat, ImageReader, Limits,
-    RgbaImage,
 };
 use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info, warn};
@@ -45,6 +48,7 @@ pub const IMAGE_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 /// Shortest time between two progress reports of one transfer.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// File name of images pasted from the clipboard.
+#[cfg(feature = "clipboard")]
 const PASTED_IMAGE_NAME: &str = "image.png";
 
 /// Names an upload in [`ClientUpdate`]s and [`crate::ClientCommand::CancelUpload`].
@@ -161,6 +165,7 @@ impl Attachments {
     /// dropped ones; they come first because file managers may add an icon as an image.
     /// Otherwise the image on the clipboard is uploaded as PNG. Does nothing if the clipboard
     /// holds neither.
+    #[cfg(feature = "clipboard")]
     pub(crate) fn upload_clipboard(&mut self, channel_id: &str) {
         let upload_id = NEXT_UPLOAD_ID.fetch_add(1, Ordering::Relaxed);
         let blobs = self.blobs.clone();
@@ -206,6 +211,12 @@ impl Attachments {
             finish_upload(&updates, upload_id, result.map_err(|e| e.to_string())).await;
         });
         self.uploads.insert(upload_id, task);
+    }
+
+    /// No-op when the `clipboard` feature is disabled.
+    #[cfg(not(feature = "clipboard"))]
+    pub(crate) fn upload_clipboard(&mut self, _channel_id: &str) {
+        debug!("clipboard support is disabled in this build");
     }
 
     /// Stops the upload `upload_id`, if it is still running.
@@ -326,6 +337,7 @@ async fn finish_upload(
 }
 
 /// What the clipboard holds to attach.
+#[cfg(feature = "clipboard")]
 enum Clipboard {
     /// Files copied in a file manager.
     Files(Vec<PathBuf>),
@@ -335,6 +347,7 @@ enum Clipboard {
 }
 
 /// Reads the files on the clipboard, or else its image.
+#[cfg(feature = "clipboard")]
 fn read_clipboard() -> Result<Clipboard, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     match clipboard.get().file_list() {

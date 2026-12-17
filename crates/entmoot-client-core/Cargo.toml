@@ -7,11 +7,13 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["self-update"]
+default = ["self-update", "clipboard", "global-ptt"]
 self-update = ["dep:entmoot-updater"]
+clipboard = ["dep:arboard"]
+global-ptt = ["dep:ashpd", "dep:futures-util", "dep:x11rb", "dep:windows-sys"]
 
 [dependencies]
-arboard.workspace = true
+arboard = { workspace = true, optional = true }
 blake3.workspace = true
 bytes.workspace = true
 directories.workspace = true
@@ -32,12 +34,12 @@ toml.workspace = true
 tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-ashpd.workspace = true
-futures-util = "0.3"
-x11rb.workspace = true
+ashpd = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+x11rb = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys.workspace = true
+windows-sys = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

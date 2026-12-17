@@ -33,7 +33,7 @@ ulid.workspace = true
 
 [dev-dependencies]
 entmoot-audio.workspace = true
-entmoot-client-core.workspace = true
+entmoot-client-core = { workspace = true, default-features = false }
 entmoot-video.workspace = true
 rtrb.workspace = true
 tempfile.workspace = true
