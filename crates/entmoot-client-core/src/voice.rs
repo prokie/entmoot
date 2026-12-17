@@ -759,17 +759,8 @@ fn push_aec_reference(ref_tx: &mut rtrb::Producer<f32>, stereo_pcm: &[f32]) {
     if ref_tx.slots() < stereo_pcm.len() {
         return;
     }
-    if let Ok(mut chunk) = ref_tx.write_chunk_uninit(stereo_pcm.len()) {
-        let (first, second) = chunk.as_mut_slices();
-        let n1 = first.len();
-        for (dst, &val) in first.iter_mut().zip(&stereo_pcm[..n1]) {
-            dst.write(val);
-        }
-        for (dst, &val) in second.iter_mut().zip(&stereo_pcm[n1..]) {
-            dst.write(val);
-        }
-        // SAFETY: Both `first` and `second` slices (`stereo_pcm.len()` total) were initialized.
-        unsafe { chunk.commit_all() };
+    if let Ok(chunk) = ref_tx.write_chunk_uninit(stereo_pcm.len()) {
+        chunk.fill_from_iter(stereo_pcm.iter().copied());
     }
 }
 
