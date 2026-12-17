@@ -249,9 +249,33 @@ pub async fn upload_file(
     })
 }
 
+/// Deletes a temporary download file on drop unless disarmed after a successful rename.
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Downloads blob `hash` to `dest`, replacing any file there, and returns its size. The bytes
-/// go to a temporary file next to `dest` that is renamed only once verified, so a failed
-/// download leaves nothing at `dest`. `on_progress` is called with the bytes received so far.
+/// go to a temporary file next to `dest` that is renamed only once verified, so a failed or
+/// interrupted download leaves nothing behind. `on_progress` is called with the bytes received so
+/// far.
 pub async fn download_file(
     transport: &BlobTransport,
     hash: BlobHash,
@@ -259,19 +283,16 @@ pub async fn download_file(
     on_progress: impl FnMut(u64),
 ) -> Result<u64, ClientError> {
     let temp = partial_download_path(dest, &hash);
-    let result = async {
-        let mut file = tokio::fs::File::create(&temp).await?;
-        let size = transport.download(hash, &mut file, on_progress).await?;
-        file.sync_all().await?;
-        drop(file);
-        tokio::fs::rename(&temp, dest).await?;
-        Ok(size)
-    }
-    .await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_file(&temp).await;
-    }
-    result
+    // Declared before `file` so `file` is dropped and its OS handle closed before `guard`
+    // deletes `temp` if this future is cancelled or fails.
+    let mut guard = TempFileGuard::new(temp.clone());
+    let mut file = tokio::fs::File::create(&temp).await?;
+    let size = transport.download(hash, &mut file, on_progress).await?;
+    file.sync_all().await?;
+    drop(file);
+    tokio::fs::rename(&temp, dest).await?;
+    guard.disarm();
+    Ok(size)
 }
 
 static NEXT_PART_ID: AtomicU64 = AtomicU64::new(1);
@@ -301,5 +322,23 @@ mod tests {
         assert_ne!(first, second);
         assert_eq!(first.parent(), dest.parent());
         assert_eq!(second.parent(), dest.parent());
+    }
+
+    #[test]
+    fn temp_file_guard_removes_file_unless_disarmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let armed_path = dir.path().join("armed.part");
+        let disarmed_path = dir.path().join("disarmed.part");
+        std::fs::write(&armed_path, b"partial").unwrap();
+        std::fs::write(&disarmed_path, b"complete").unwrap();
+
+        {
+            let _armed = TempFileGuard::new(armed_path.clone());
+            let mut disarmed = TempFileGuard::new(disarmed_path.clone());
+            disarmed.disarm();
+        }
+
+        assert!(!armed_path.exists());
+        assert!(disarmed_path.exists());
     }
 }
