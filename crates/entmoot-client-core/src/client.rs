@@ -107,6 +107,14 @@ pub enum ClientError {
         /// Actual slice length supplied by caller.
         actual: usize,
     },
+    /// Received a video frame whose declared payload length exceeds the client's safety limit.
+    #[error("video frame payload too large: {len} bytes (max {max})")]
+    VideoFrameTooLarge {
+        /// Byte count declared in the incoming frame header.
+        len: usize,
+        /// Maximum accepted payload size.
+        max: usize,
+    },
     /// Received malformed binary media packet header.
     #[error("malformed media header: {0}")]
     MediaHeader(#[from] MediaHeaderError),
@@ -145,6 +153,7 @@ pub enum ClientError {
     #[error("downloaded blob does not match its hash")]
     BlobHashMismatch,
 
+    /// A downloaded or pasted image could not be decoded.
     #[error("image could not be decoded: {0}")]
     ImageDecode(#[from] image::ImageError),
     /// A blob download ended with a different number of bytes than announced.
