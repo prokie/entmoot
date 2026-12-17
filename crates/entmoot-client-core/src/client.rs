@@ -7,7 +7,7 @@ mod voice;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -28,7 +28,7 @@ use entmoot_proto::wire::{
 };
 use entmoot_proto::{BULK_ATTACH_TOKEN_LEN, PROTOCOL_VERSION};
 use thiserror::Error;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -169,7 +169,31 @@ pub enum ClientError {
     UnexpectedResponse(String),
 }
 
+/// Maximum time an authenticated control RPC waits for a server reply.
+const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum time [`ClientSession::close`] waits for the local UDP endpoint to drain.
+const CLOSE_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
+
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<ServerEnvelope>>>>;
+
+/// Removes an in-flight RPC entry from [`PendingMap`] if the request is cancelled, times out,
+/// or fails while writing.
+struct PendingGuard<'a> {
+    pending: &'a PendingMap,
+    request_id: u64,
+    armed: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.request_id);
+        }
+    }
+}
 
 /// Server-reported primary-connection packet counters updated from `Pong` frames.
 #[derive(Default)]
@@ -312,7 +336,7 @@ impl ClientSession {
                 // Spawn background reader task to demux RPC replies (`reply_to > 0`)
                 // from server-pushed events (`reply_to == 0`).
                 let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-                let downlink = Arc::new(std::sync::Mutex::new(DownlinkCounters::default()));
+                let downlink = Arc::new(Mutex::new(DownlinkCounters::default()));
                 let (event_tx, event_rx) = mpsc::channel(256);
                 let reader_pending = Arc::clone(&pending);
                 let reader_downlink = Arc::clone(&downlink);
@@ -349,7 +373,10 @@ impl ClientSession {
                                     dl.sample_seq += 1;
                                 }
                                 if env.reply_to > 0 {
-                                    let tx = reader_pending.lock().await.remove(&env.reply_to);
+                                    let tx = reader_pending
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&env.reply_to);
                                     if let Some(tx) = tx {
                                         let _ = tx.send(env);
                                     }
@@ -442,7 +469,10 @@ impl ClientSession {
                         }
                     }
                     // Fail any pending RPC callers cleanly on disconnect.
-                    reader_pending.lock().await.clear();
+                    reader_pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear();
                 });
 
                 Ok(Self {
@@ -659,7 +689,7 @@ impl ClientSession {
         info!(user_id = %self.self_user.id, "closing Entmoot client session");
         self.initiate_close();
         self.reader_task.abort();
-        self.endpoint.wait_idle().await;
+        let _ = tokio::time::timeout(CLOSE_IDLE_TIMEOUT, self.endpoint.wait_idle()).await;
     }
 
     async fn request(
@@ -670,22 +700,39 @@ impl ClientSession {
         self.next_request_id += 1;
 
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(request_id, tx);
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id, tx);
+        let mut guard = PendingGuard {
+            pending: &self.pending,
+            request_id,
+            armed: true,
+        };
 
-        if let Err(e) = write_proto(
+        write_proto(
             &mut self.send,
             &ClientEnvelope {
                 request_id,
                 payload: Some(payload),
             },
         )
-        .await
-        {
-            self.pending.lock().await.remove(&request_id);
-            return Err(e.into());
-        }
+        .await?;
 
-        let reply = rx.await.map_err(|_| ClientError::Disconnected)?;
+        let reply = match tokio::time::timeout(RPC_TIMEOUT, rx).await {
+            Ok(Ok(reply)) => {
+                guard.armed = false;
+                reply
+            }
+            Ok(Err(_)) => {
+                guard.armed = false;
+                return Err(ClientError::Disconnected);
+            }
+            Err(_) => {
+                warn!(request_id, "RPC timed out waiting for server reply");
+                return Err(ClientError::Timeout("server RPC reply"));
+            }
+        };
         match reply.payload {
             Some(server_envelope::Payload::Error(err)) => {
                 warn!(code = %err.code, message = %err.message, "server rejected RPC");
@@ -699,6 +746,13 @@ impl ClientSession {
                 "empty ServerEnvelope payload".into(),
             )),
         }
+    }
+}
+
+impl Drop for ClientSession {
+    fn drop(&mut self) {
+        self.initiate_close();
+        self.reader_task.abort();
     }
 }
 
@@ -783,4 +837,39 @@ async fn resolve_socket_addr(uri: &InviteUri) -> Result<SocketAddr, std::io::Err
                 format!("DNS lookup returned no addresses for {target}"),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_guard_cleans_up_only_when_armed() {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
+        {
+            let mut map = pending.lock().unwrap();
+            map.insert(1, tx1);
+            map.insert(2, tx2);
+        }
+
+        {
+            let _armed = PendingGuard {
+                pending: &pending,
+                request_id: 1,
+                armed: true,
+            };
+            let mut disarmed = PendingGuard {
+                pending: &pending,
+                request_id: 2,
+                armed: true,
+            };
+            disarmed.armed = false;
+        }
+
+        let map = pending.lock().unwrap();
+        assert!(!map.contains_key(&1));
+        assert!(map.contains_key(&2));
+    }
 }
