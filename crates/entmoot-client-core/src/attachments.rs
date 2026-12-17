@@ -91,6 +91,7 @@ pub(crate) struct Attachments {
     updates: UpdateSender,
     tasks: JoinSet<()>,
     uploads: HashMap<UploadId, AbortHandle>,
+    image_loads: HashMap<BlobHash, AbortHandle>,
 }
 
 impl Attachments {
@@ -101,6 +102,7 @@ impl Attachments {
             updates,
             tasks: JoinSet::new(),
             uploads: HashMap::new(),
+            image_loads: HashMap::new(),
         }
     }
 
@@ -108,11 +110,13 @@ impl Attachments {
     pub(crate) fn stop_all(&mut self) {
         self.tasks.abort_all();
         self.uploads.clear();
+        self.image_loads.clear();
     }
 
     fn spawn(&mut self, task: impl Future<Output = ()> + Send + 'static) -> AbortHandle {
         while self.tasks.try_join_next().is_some() {}
         self.uploads.retain(|_, task| !task.is_finished());
+        self.image_loads.retain(|_, task| !task.is_finished());
         self.tasks.spawn(task)
     }
 
@@ -215,10 +219,15 @@ impl Attachments {
 
     /// Fetches the image blob `hash` (from the cache, or else the server) and decodes it.
     pub(crate) fn load_image(&mut self, hash: BlobHash) {
+        self.image_loads.retain(|_, task| !task.is_finished());
+        if self.image_loads.contains_key(&hash) {
+            debug!(%hash, "image load already in flight");
+            return;
+        }
         let blobs = self.blobs.clone();
         let updates = self.updates.clone();
         let cache_dir = self.cache_dir.clone();
-        self.spawn(async move {
+        let task = self.spawn(async move {
             let result = load_image(&blobs, &cache_dir, hash).await;
             match &result {
                 Ok(image) => debug!(
@@ -235,6 +244,7 @@ impl Attachments {
                 .emit(ClientUpdate::ImageLoaded { hash, result })
                 .await;
         });
+        self.image_loads.insert(hash, task);
     }
 
     /// Saves the blob `hash` of attachment `attachment_id` to `dest`, replacing any file there.

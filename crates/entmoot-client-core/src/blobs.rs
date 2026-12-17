@@ -3,6 +3,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use entmoot_net::framing::{read_proto, write_proto};
@@ -126,7 +127,7 @@ impl BlobTransport {
         let mut buf = vec![0u8; BLOB_CHUNK_BYTES];
         let mut sent = 0u64;
         while sent < size {
-            let want = buf.len().min((size - sent) as usize);
+            let want = (size - sent).min(buf.len() as u64) as usize;
             let n = reader.read(&mut buf[..want]).await?;
             if n == 0 {
                 let _ = send.reset(0u32.into());
@@ -273,12 +274,32 @@ pub async fn download_file(
     result
 }
 
+static NEXT_PART_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Where [`download_file`] writes `hash` before moving it to `dest`.
 fn partial_download_path(dest: &Path, hash: &BlobHash) -> PathBuf {
     let name = dest
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let short_hash = &hash.to_string()[..16];
-    dest.with_file_name(format!(".{name}.{short_hash}.part"))
+    let short_hash: String = hash.to_string().chars().take(16).collect();
+    let pid = std::process::id();
+    let seq = NEXT_PART_ID.fetch_add(1, Ordering::Relaxed);
+    dest.with_file_name(format!(".{name}.{short_hash}.{pid}.{seq}.part"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_download_paths_are_unique_for_concurrent_downloads() {
+        let dest = Path::new("/tmp/cache/blob.bin");
+        let hash = BlobHash::from_bytes([0xab; 32]);
+        let first = partial_download_path(dest, &hash);
+        let second = partial_download_path(dest, &hash);
+        assert_ne!(first, second);
+        assert_eq!(first.parent(), dest.parent());
+        assert_eq!(second.parent(), dest.parent());
+    }
 }
