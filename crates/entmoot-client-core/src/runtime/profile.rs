@@ -25,7 +25,7 @@ impl ActorState {
         }
         if name != self.config.display_name {
             self.config.display_name.clone_from(&name);
-            if let Err(e) = self.store.save_config(&self.config) {
+            if let Err(e) = self.save_config().await {
                 warn!(error = %e, "failed to persist client config");
             }
             info!(display_name = %name, "display name changed");

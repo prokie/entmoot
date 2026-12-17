@@ -206,10 +206,18 @@ impl ActorState {
     /// connected to.
     async fn replace_avatar(&mut self, avatar: Option<LocalAvatar>) {
         let path = self.store.avatar_path();
-        let saved = match &avatar {
-            Some(avatar) => avatar.save(&path),
-            None => avatar::remove_saved(&path),
-        };
+        let save_path = path.clone();
+        let save_avatar = avatar.clone();
+        let saved = tokio::task::spawn_blocking(move || match save_avatar {
+            Some(avatar) => avatar.save(&save_path),
+            None => avatar::remove_saved(&save_path),
+        })
+        .await
+        .unwrap_or_else(|e| {
+            Err(std::io::Error::other(format!(
+                "avatar save task failed: {e}"
+            )))
+        });
         if let Err(e) = saved {
             warn!(path = %path.display(), error = %e, "failed to save our avatar");
             self.update_tx

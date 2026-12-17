@@ -70,12 +70,12 @@ pub(super) enum SoundboardEvent {
 }
 
 impl ActorState {
-    pub(super) fn set_soundboard_volume(&mut self, volume: f32) {
+    pub(super) async fn set_soundboard_volume(&mut self, volume: f32) {
         self.config.soundboard_volume = volume.clamp(0.0, 1.0);
         if self.config.soundboard_volume <= 0.001 {
             self.sound_player.stop_soundboard();
         }
-        if let Err(e) = self.store.save_config(&self.config) {
+        if let Err(e) = self.save_config().await {
             warn!(error = %e, "failed to persist client config");
         }
         debug!(
@@ -84,12 +84,12 @@ impl ActorState {
         );
     }
 
-    pub(super) fn set_soundboard_muted(&mut self, muted: bool) {
+    pub(super) async fn set_soundboard_muted(&mut self, muted: bool) {
         self.config.soundboard_muted = muted;
         if muted {
             self.sound_player.stop_soundboard();
         }
-        if let Err(e) = self.store.save_config(&self.config) {
+        if let Err(e) = self.save_config().await {
             warn!(error = %e, "failed to persist client config");
         }
         info!(muted, "saved soundboard mute setting");
@@ -514,20 +514,31 @@ async fn load_or_download_clip(
     let hash = BlobHash::parse(blob_hash).map_err(|e| format!("Invalid blob hash: {e}"))?;
     let cached_path = cache_dir.join(hash.to_string());
 
-    let bytes = match tokio::fs::read(&cached_path).await {
-        Ok(b) if BlobHash::from_bytes(*blake3::hash(&b).as_bytes()) == hash => b,
-        _ => {
-            tokio::fs::create_dir_all(cache_dir)
-                .await
-                .map_err(|e| format!("Could not create soundboard cache directory: {e}"))?;
-            download_file(transport, hash, &cached_path, |_| {})
-                .await
-                .map_err(|e| format!("Failed to download soundboard clip: {e}"))?;
-            tokio::fs::read(&cached_path)
-                .await
-                .map_err(|e| format!("Failed to read downloaded soundboard clip: {e}"))?
+    if let Ok(bytes) = tokio::fs::read(&cached_path).await {
+        let cached = tokio::task::spawn_blocking(move || {
+            if BlobHash::from_bytes(*blake3::hash(&bytes).as_bytes()) != hash {
+                return Ok(None);
+            }
+            decode_audio_clip(&bytes, None)
+                .map(|clip| Some(clip.samples))
+                .map_err(|e| format!("Failed to decode soundboard clip: {e}"))
+        })
+        .await
+        .map_err(|e| format!("Soundboard decode task failed: {e}"))??;
+        if let Some(samples) = cached {
+            return Ok(samples);
         }
-    };
+    }
+
+    tokio::fs::create_dir_all(cache_dir)
+        .await
+        .map_err(|e| format!("Could not create soundboard cache directory: {e}"))?;
+    download_file(transport, hash, &cached_path, |_| {})
+        .await
+        .map_err(|e| format!("Failed to download soundboard clip: {e}"))?;
+    let bytes = tokio::fs::read(&cached_path)
+        .await
+        .map_err(|e| format!("Failed to read downloaded soundboard clip: {e}"))?;
 
     tokio::task::spawn_blocking(move || {
         decode_audio_clip(&bytes, None)

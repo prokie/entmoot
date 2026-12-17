@@ -480,20 +480,20 @@ impl ActorState {
 
     pub(super) async fn set_saved_input_mode(&mut self, mode: SavedInputMode) {
         self.config.input_mode = mode;
-        let _ = self.store.save_config(&self.config);
+        let _ = self.save_config().await;
         self.sync_input_mode_live();
         self.rebind_global_ptt().await;
     }
 
-    pub(super) fn set_vad_threshold_dbfs(&mut self, threshold: f32) {
+    pub(super) async fn set_vad_threshold_dbfs(&mut self, threshold: f32) {
         self.config.vad_threshold_dbfs = threshold.clamp(-65.0, -10.0);
-        let _ = self.store.save_config(&self.config);
+        let _ = self.save_config().await;
         self.sync_input_mode_live();
     }
 
     pub(super) async fn set_ptt_key(&mut self, key: PttKey) {
         self.config.ptt_key = key;
-        let _ = self.store.save_config(&self.config);
+        let _ = self.save_config().await;
         if self.config.input_mode == SavedInputMode::PushToTalk {
             self.rebind_global_ptt().await;
         }
@@ -501,7 +501,7 @@ impl ActorState {
 
     pub(super) async fn set_bitrate_kbps(&mut self, kbps: u32) {
         self.config.audio_bitrate_kbps = kbps.clamp(16, 510);
-        let _ = self.store.save_config(&self.config);
+        let _ = self.save_config().await;
         self.sync_voice_bitrate().await;
         if let Some(test) = self.mic_test.as_ref() {
             test.handle()
@@ -509,9 +509,9 @@ impl ActorState {
         }
     }
 
-    pub(super) fn set_dsp_config(&mut self, dsp_cfg: VoiceDspConfig) {
+    pub(super) async fn set_dsp_config(&mut self, dsp_cfg: VoiceDspConfig) {
         self.config.dsp = dsp_cfg;
-        let _ = self.store.save_config(&self.config);
+        let _ = self.save_config().await;
         if let Some(voice) = self.servers.voice() {
             voice.engine.control().set_dsp_config(dsp_cfg);
         }
@@ -522,29 +522,29 @@ impl ActorState {
 
     pub(super) async fn set_capture_device(&mut self, device_id: Option<String>) {
         self.config.capture_device_id = device_id;
-        let _ = self.store.save_config(&self.config);
+        let _ = self.save_config().await;
         self.restart_active_audio_streams().await;
     }
 
     pub(super) async fn set_playback_device(&mut self, device_id: Option<String>) {
         self.config.playback_device_id = device_id;
-        let _ = self.store.save_config(&self.config);
+        let _ = self.save_config().await;
         self.sound_player
             .set_device(self.config.playback_device_id.clone());
         self.restart_active_audio_streams().await;
     }
 
-    pub(super) fn set_sounds_enabled(&mut self, enabled: bool) {
+    pub(super) async fn set_sounds_enabled(&mut self, enabled: bool) {
         self.config.sounds_enabled = enabled;
-        if let Err(e) = self.store.save_config(&self.config) {
+        if let Err(e) = self.save_config().await {
             warn!(error = %e, "failed to persist client config");
         }
         info!(enabled, "saved notification sounds setting");
     }
 
-    pub(super) fn set_sound_volume(&mut self, volume: f32) {
+    pub(super) async fn set_sound_volume(&mut self, volume: f32) {
         self.config.sound_volume = volume.clamp(0.0, 1.0);
-        if let Err(e) = self.store.save_config(&self.config) {
+        if let Err(e) = self.save_config().await {
             warn!(error = %e, "failed to persist client config");
         }
         debug!(

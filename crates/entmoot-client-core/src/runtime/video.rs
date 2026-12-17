@@ -217,13 +217,17 @@ impl ActorState {
         }
     }
 
-    pub(super) fn set_stream_quality(&mut self, kind: VideoStreamKind, quality: StreamQuality) {
+    pub(super) async fn set_stream_quality(
+        &mut self,
+        kind: VideoStreamKind,
+        quality: StreamQuality,
+    ) {
         let quality = quality.sanitized(kind);
         match kind {
             VideoStreamKind::VideoStreamScreen => self.config.screen_share_quality = quality,
             VideoStreamKind::VideoStreamWebcam => self.config.webcam_quality = quality,
         }
-        if let Err(e) = self.store.save_config(&self.config) {
+        if let Err(e) = self.save_config().await {
             warn!(error = %e, "failed to persist client config");
         }
         let live = self.servers.voice().and_then(|voice| match kind {
@@ -245,7 +249,7 @@ impl ActorState {
 
     pub(super) async fn set_webcam_device(&mut self, device_id: Option<String>) {
         self.config.webcam_device_id = device_id.clone();
-        let _ = self.store.save_config(&self.config);
+        let _ = self.save_config().await;
         let webcam_is_live = self
             .servers
             .voice()
@@ -483,7 +487,7 @@ impl ActorState {
         let was_remembered = self.config.screen_share_restore_token.is_some();
         let remembered = token.is_some();
         self.config.screen_share_restore_token = token;
-        if let Err(e) = self.store.save_config(&self.config) {
+        if let Err(e) = self.save_config().await {
             warn!(error = %e, "failed to persist client config");
         }
         if remembered != was_remembered {

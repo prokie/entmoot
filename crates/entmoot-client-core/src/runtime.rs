@@ -38,7 +38,7 @@ use tracing::{debug, info, warn};
 use crate::avatar::LocalAvatar;
 use crate::identity::ClientIdentity;
 use crate::ptt::GlobalPttListener;
-use crate::storage::{ClientConfig, ClientProfileStore, SavedInputMode};
+use crate::storage::{ClientConfig, ClientProfileStore, SavedInputMode, StorageError};
 use crate::update::{self, Updater};
 use crate::video::WebcamShareConfig;
 
@@ -353,6 +353,14 @@ struct ActorState {
 }
 
 impl ActorState {
+    pub(super) async fn save_config(&self) -> Result<(), StorageError> {
+        let store = self.store.clone();
+        let config = self.config.clone();
+        tokio::task::spawn_blocking(move || store.save_config(&config))
+            .await
+            .map_err(|e| std::io::Error::other(format!("config save task failed: {e}")))?
+    }
+
     async fn handle_command(&mut self, cmd: ClientCommand) {
         match cmd {
             // Connection lifecycle
@@ -376,20 +384,20 @@ impl ActorState {
             ClientCommand::SetPttPressed(pressed) => self.apply_ptt_pressed(pressed).await,
             ClientCommand::SetSavedInputMode(mode) => self.set_saved_input_mode(mode).await,
             ClientCommand::SetVadThresholdDbfs(threshold) => {
-                self.set_vad_threshold_dbfs(threshold);
+                self.set_vad_threshold_dbfs(threshold).await;
             }
             ClientCommand::SetPttKey(key) => self.set_ptt_key(key).await,
             ClientCommand::SetBitrateKbps(kbps) => self.set_bitrate_kbps(kbps).await,
-            ClientCommand::SetDspConfig(dsp_cfg) => self.set_dsp_config(dsp_cfg),
+            ClientCommand::SetDspConfig(dsp_cfg) => self.set_dsp_config(dsp_cfg).await,
             ClientCommand::SetCaptureDevice(device_id) => self.set_capture_device(device_id).await,
             ClientCommand::SetPlaybackDevice(device_id) => {
                 self.set_playback_device(device_id).await;
             }
-            ClientCommand::SetSoundsEnabled(enabled) => self.set_sounds_enabled(enabled),
-            ClientCommand::SetSoundVolume(volume) => self.set_sound_volume(volume),
+            ClientCommand::SetSoundsEnabled(enabled) => self.set_sounds_enabled(enabled).await,
+            ClientCommand::SetSoundVolume(volume) => self.set_sound_volume(volume).await,
             ClientCommand::PreviewSound(effect) => self.preview_sound(effect),
-            ClientCommand::SetSoundboardVolume(volume) => self.set_soundboard_volume(volume),
-            ClientCommand::SetSoundboardMuted(muted) => self.set_soundboard_muted(muted),
+            ClientCommand::SetSoundboardVolume(volume) => self.set_soundboard_volume(volume).await,
+            ClientCommand::SetSoundboardMuted(muted) => self.set_soundboard_muted(muted).await,
             ClientCommand::CreateSoundboardSound { name, emoji, path } => {
                 self.create_soundboard_sound(name, emoji, path).await;
             }
@@ -510,7 +518,7 @@ impl ActorState {
                 self.set_screen_share_bitrate_kbps(kbps);
             }
             ClientCommand::SetStreamQuality { kind, quality } => {
-                self.set_stream_quality(kind, quality);
+                self.set_stream_quality(kind, quality).await;
             }
             ClientCommand::StartWebcam(config) => self.begin_start_webcam(config).await,
             ClientCommand::StopWebcam => self.stop_local_stream(LocalStream::Webcam).await,
@@ -526,14 +534,14 @@ impl ActorState {
             // Diagnostics preferences & app updater
             ClientCommand::SetShowStreamInfo(show) => {
                 self.config.show_stream_info = show;
-                if let Err(e) = self.store.save_config(&self.config) {
+                if let Err(e) = self.save_config().await {
                     warn!(error = %e, "failed to persist client config");
                 }
                 debug!(show, "saved stream information visibility");
             }
             ClientCommand::SetShowAudioInfo(show) => {
                 self.config.show_audio_info = show;
-                if let Err(e) = self.store.save_config(&self.config) {
+                if let Err(e) = self.save_config().await {
                     warn!(error = %e, "failed to persist client config");
                 }
                 debug!(show, "saved audio information visibility");
@@ -547,7 +555,7 @@ impl ActorState {
             }
             ClientCommand::SetCheckForUpdates(enabled) => {
                 self.config.check_for_updates = enabled;
-                if let Err(e) = self.store.save_config(&self.config) {
+                if let Err(e) = self.save_config().await {
                     warn!(error = %e, "failed to persist client config");
                 }
                 info!(enabled, "saved automatic update checks");

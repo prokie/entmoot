@@ -505,7 +505,7 @@ impl ActorState {
                     fingerprint: pinned_fingerprint,
                     avatar_hash: server_avatar_hash,
                 });
-                if let Err(e) = self.store.save_config(&self.config) {
+                if let Err(e) = self.save_config().await {
                     warn!(error = %e, "failed to persist client config");
                 }
 
@@ -590,7 +590,7 @@ impl ActorState {
                     if self
                         .config
                         .set_server_avatar(&host, port, avatar_hash.clone())
-                        && let Err(e) = self.store.save_config(&self.config)
+                        && let Err(e) = self.save_config().await
                     {
                         warn!(error = %e, "failed to persist client config");
                     }
@@ -673,7 +673,7 @@ impl ActorState {
             }
         }
         if self.config.remove_server(&conn.host, conn.port)
-            && let Err(e) = self.store.save_config(&self.config)
+            && let Err(e) = self.save_config().await
         {
             warn!(error = %e, "failed to persist client config");
         }
@@ -715,7 +715,7 @@ impl ActorState {
             return;
         };
         self.config.remove_server(host, port);
-        if let Err(e) = self.store.save_config(&self.config) {
+        if let Err(e) = self.save_config().await {
             warn!(error = %e, "failed to persist client config");
         }
         info!(server = %server_name, %host, port, "removed saved server");
@@ -992,7 +992,7 @@ impl ActorState {
         if self
             .config
             .set_server_avatar(&uri.host, uri.port, conn.server_avatar_hash.clone())
-            && let Err(e) = self.store.save_config(&self.config)
+            && let Err(e) = self.save_config().await
         {
             warn!(error = %e, "failed to persist client config");
         }

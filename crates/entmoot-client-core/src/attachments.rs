@@ -167,7 +167,7 @@ impl Attachments {
         let updates = self.updates.clone();
         let channel_id = channel_id.to_string();
         let task = self.spawn(async move {
-            let png = match tokio::task::spawn_blocking(read_clipboard).await {
+            let (png, hash) = match tokio::task::spawn_blocking(read_clipboard).await {
                 Ok(Ok(Clipboard::Files(paths))) => {
                     debug!(files = paths.len(), "files pasted from the clipboard");
                     updates
@@ -175,7 +175,7 @@ impl Attachments {
                         .await;
                     return;
                 }
-                Ok(Ok(Clipboard::Image(png))) => Bytes::from(png),
+                Ok(Ok(Clipboard::Image(png, hash))) => (Bytes::from(png), hash),
                 Ok(Ok(Clipboard::Nothing)) => {
                     debug!("the clipboard holds no files or image to attach");
                     return;
@@ -198,7 +198,6 @@ impl Attachments {
                     size_bytes,
                 })
                 .await;
-            let hash = BlobHash::from_bytes(*blake3::hash(&png).as_bytes());
             let progress = upload_progress(&updates, upload_id);
             let result = blobs
                 .upload(hash, size_bytes, Cursor::new(png), progress)
@@ -330,8 +329,8 @@ async fn finish_upload(
 enum Clipboard {
     /// Files copied in a file manager.
     Files(Vec<PathBuf>),
-    /// An image, encoded as PNG.
-    Image(Vec<u8>),
+    /// An image, encoded as PNG, with its BLAKE3 hash.
+    Image(Vec<u8>, BlobHash),
     Nothing,
 }
 
@@ -358,7 +357,8 @@ fn read_clipboard() -> Result<Clipboard, String> {
     let mut png = Vec::new();
     rgba.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
         .map_err(|e| e.to_string())?;
-    Ok(Clipboard::Image(png))
+    let hash = BlobHash::from_bytes(*blake3::hash(&png).as_bytes());
+    Ok(Clipboard::Image(png, hash))
 }
 
 /// The directory in the image cache under `cache_root` for the server named `server` (any
