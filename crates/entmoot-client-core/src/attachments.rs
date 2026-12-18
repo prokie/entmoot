@@ -40,6 +40,11 @@ const MAX_DECODE_SIDE: u32 = 16_384;
 const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
 /// Decoded frames of one animation may take up this many bytes; later frames are dropped.
 const MAX_ANIMATION_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum number of frames kept for one animation; later frames are dropped.
+const MAX_ANIMATION_FRAMES: usize = 2_000;
+/// Estimated per-frame metadata overhead (`ImageFrame` + `Bytes` backing allocation) counted
+/// against [`MAX_ANIMATION_BYTES`] so tiny 1×1 frames cannot bypass the memory cap.
+const ANIMATION_FRAME_OVERHEAD_BYTES: usize = 128;
 /// Frames meant to show for this long or less are shown for [`SHORT_FRAME_DELAY`], as browsers
 /// do: such delays are usually a mistake, and would make animations run far too fast.
 const MIN_FRAME_DELAY: Duration = Duration::from_millis(10);
@@ -516,8 +521,17 @@ fn animation_alloc_bytes(width: u32, height: u32) -> u64 {
 }
 
 /// The frames of the animated GIF or WebP at `path`, or `None` if it is a still image. Frames
-/// past [`MAX_ANIMATION_BYTES`] are dropped.
+/// past [`MAX_ANIMATION_BYTES`] or [`MAX_ANIMATION_FRAMES`] are dropped.
 fn decode_animation(path: &Path, format: ImageFormat) -> Result<Option<DecodedImage>, ClientError> {
+    decode_animation_with_limits(path, format, MAX_ANIMATION_BYTES, MAX_ANIMATION_FRAMES)
+}
+
+fn decode_animation_with_limits(
+    path: &Path,
+    format: ImageFormat,
+    max_bytes: usize,
+    max_frames: usize,
+) -> Result<Option<DecodedImage>, ClientError> {
     let file = BufReader::new(fs::File::open(path)?);
     let frames: Frames<'_> = match format {
         ImageFormat::Gif => {
@@ -542,8 +556,16 @@ fn decode_animation(path: &Path, format: ImageFormat) -> Result<Option<DecodedIm
 
     let mut decoded: Vec<ImageFrame> = Vec::new();
     let mut size = None;
-    let mut total_bytes = 0;
+    let mut total_bytes: usize = 0;
     for frame in frames {
+        if decoded.len() >= max_frames {
+            debug!(
+                path = %path.display(),
+                frames = decoded.len(),
+                "animation cut short at frame limit"
+            );
+            break;
+        }
         // Like browsers, play a damaged or truncated animation up to where it breaks.
         let frame = match frame {
             Ok(frame) => frame,
@@ -560,8 +582,10 @@ fn decode_animation(path: &Path, format: ImageFormat) -> Result<Option<DecodedIm
         if (buffer.width(), buffer.height()) != (width, height) {
             buffer = imageops::resize(&buffer, width, height, FilterType::Triangle);
         }
-        total_bytes += buffer.len();
-        if total_bytes > MAX_ANIMATION_BYTES && !decoded.is_empty() {
+        total_bytes = total_bytes
+            .saturating_add(buffer.len())
+            .saturating_add(ANIMATION_FRAME_OVERHEAD_BYTES);
+        if total_bytes > max_bytes && !decoded.is_empty() {
             debug!(
                 path = %path.display(),
                 frames = decoded.len(),
@@ -878,6 +902,37 @@ mod tests {
             matches!(err, ClientError::ImageDecode(ImageError::Limits(_))),
             "expected limits error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn animation_decoder_enforces_frame_and_overhead_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiny.gif");
+        let mut encoder = image::codecs::gif::GifEncoder::new(fs::File::create(&path).unwrap());
+        encoder
+            .encode_frames((0..5u8).map(|i| {
+                image::Frame::from_parts(
+                    RgbaImage::from_pixel(1, 1, image::Rgba([i * 40, 0, 0, 255])),
+                    0,
+                    0,
+                    Delay::from_numer_denom_ms(50, 1),
+                )
+            }))
+            .unwrap();
+        drop(encoder);
+
+        let capped_frames = decode_animation_with_limits(&path, ImageFormat::Gif, usize::MAX, 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(capped_frames.frames.len(), 3);
+
+        // Each 1×1 frame costs 4 pixel bytes + ANIMATION_FRAME_OVERHEAD_BYTES.
+        let two_frame_budget = 2 * (4 + ANIMATION_FRAME_OVERHEAD_BYTES);
+        let capped_bytes =
+            decode_animation_with_limits(&path, ImageFormat::Gif, two_frame_budget, 100)
+                .unwrap()
+                .unwrap();
+        assert_eq!(capped_bytes.frames.len(), 2);
     }
 
     #[test]
