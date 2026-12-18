@@ -484,8 +484,9 @@ async fn decode_with_permit(
         .map_err(io::Error::other)?
 }
 
-/// Saves the blob `hash` to `dest`, replacing any file there: copied from the image cache in
-/// `cache_dir` if it is there, else downloaded, calling `on_progress` with the bytes received.
+/// Saves the blob `hash` to `dest`, replacing any file there: copied atomically from the image
+/// cache in `cache_dir` if it is there, else downloaded, calling `on_progress` with the bytes
+/// received.
 pub async fn save_blob(
     blobs: &BlobTransport,
     cache_dir: &Path,
@@ -495,11 +496,55 @@ pub async fn save_blob(
 ) -> Result<(), ClientError> {
     let cached = cached_blob_path(cache_dir, &hash);
     if tokio::fs::try_exists(&cached).await.unwrap_or(false) {
-        tokio::fs::copy(&cached, dest).await?;
-    } else {
-        download_file(blobs, hash, dest, on_progress).await?;
+        let dest_owned = dest.to_path_buf();
+        let copy_res =
+            tokio::task::spawn_blocking(move || copy_file_atomically(&cached, &dest_owned))
+                .await
+                .map_err(io::Error::other)?;
+        match copy_res {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                debug!(%hash, "cached blob disappeared before save; downloading");
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
+    download_file(blobs, hash, dest, on_progress).await?;
     Ok(())
+}
+
+/// Copies `src` to a unique synced temp file beside `dest`, then renames it into place.
+fn copy_file_atomically(src: &Path, dest: &Path) -> io::Result<()> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+    let mut reader = fs::File::open(src)?;
+    if let Some(dir) = dest.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        fs::create_dir_all(dir)?;
+    }
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let temp = dest.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+
+    let result = (|| -> io::Result<()> {
+        let mut writer = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)?;
+        io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        drop(writer);
+        fs::rename(&temp, dest)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 /// Decodes the image file at `path` the right way up, scaled down to fit
@@ -1009,6 +1054,33 @@ mod tests {
         assert!(!server.join("ab/middle").exists());
         assert!(server.join("ab/new").exists());
         trim_image_cache(&dir.path().join("missing"), 0).unwrap();
+    }
+
+    #[test]
+    fn copy_file_atomically_replaces_destination_without_temp_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let dest = dir.path().join("out/dest.bin");
+        fs::write(&src, b"hello").unwrap();
+
+        copy_file_atomically(&src, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"hello");
+
+        fs::write(&src, b"world!").unwrap();
+        copy_file_atomically(&src, &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"world!");
+
+        let leftovers: Vec<_> = fs::read_dir(dest.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, vec!["dest.bin"]);
+
+        let missing = dir.path().join("missing.bin");
+        assert_eq!(
+            copy_file_atomically(&missing, &dest).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
     #[test]
