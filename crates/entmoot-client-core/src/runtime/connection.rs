@@ -407,12 +407,33 @@ impl ActorState {
             self.connect_cancelled(prev, "connecting to another server")
                 .await;
         }
-        // A server we are reconnecting to: try again now.
+        // A server we are reconnecting to: bring it into view and try again now.
         if let Some(slot) = self
             .servers
             .reconnect_slot(|r| r.is(uri.host(), uri.port()))
         {
-            self.retry_reconnect_now(slot);
+            if slot == Slot::Background {
+                if let Some(promoted) = self.servers.background_reconnect.take() {
+                    let closed_viewed = self
+                        .servers
+                        .viewed
+                        .as_ref()
+                        .is_some_and(|c| c.voice.is_none());
+                    if let Some(prev) = self.servers.viewed.take() {
+                        self.set_aside(prev).await;
+                    }
+                    if let Some(prev) = self.servers.viewed_reconnect.take() {
+                        self.set_aside_reconnect(prev);
+                    }
+                    self.servers.viewed_reconnect = Some(promoted);
+                    if closed_viewed {
+                        self.update_tx.emit(ClientUpdate::Disconnected).await;
+                    }
+                }
+                self.retry_reconnect_now(Slot::Viewed);
+            } else {
+                self.retry_reconnect_now(slot);
+            }
             return;
         }
         let is_target =
@@ -425,6 +446,7 @@ impl ActorState {
         // connected until this one is, and is then set aside.
         if let Some(prev) = self.servers.viewed.take_if(|c| is_target(c)) {
             self.close_connection(prev, true).await;
+            self.update_tx.emit(ClientUpdate::Disconnected).await;
         }
 
         let target = uri.socket_host_port();
@@ -541,6 +563,9 @@ impl ActorState {
     }
 
     pub(super) async fn disconnect(&mut self) {
+        if let Some(pending) = self.servers.pending_connect.take() {
+            self.connect_cancelled(pending, "disconnected").await;
+        }
         if let Some(conn) = self.servers.viewed.take() {
             self.close_connection(conn, true).await;
         }
