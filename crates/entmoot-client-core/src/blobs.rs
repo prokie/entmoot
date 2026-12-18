@@ -1,7 +1,7 @@
 //! Blob uploads and downloads: each transfer runs on its own bidirectional QUIC stream at the
 //! lowest send priority, so it never delays voice, control messages or video.
 
-use std::io;
+use std::io::{self, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -253,8 +253,21 @@ pub async fn upload_file(
     path: &Path,
     on_progress: impl FnMut(u64),
 ) -> Result<UploadedBlob, ClientError> {
-    let (hash, size) = hash_file(path).await?;
-    let file = tokio::fs::File::open(path).await?;
+    let owned_path = path.to_path_buf();
+    let (file, hash, size) = tokio::task::spawn_blocking(move || -> io::Result<_> {
+        let mut file = std::fs::File::open(&owned_path)?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(&mut file)?;
+        file.seek(SeekFrom::Start(0))?;
+        Ok((
+            file,
+            BlobHash::from_bytes(*hasher.finalize().as_bytes()),
+            hasher.count(),
+        ))
+    })
+    .await
+    .map_err(io::Error::other)??;
+    let file = tokio::fs::File::from_std(file);
     let outcome = transport.upload(hash, size, file, on_progress).await?;
     debug!(%hash, size, ?outcome, path = %path.display(), "uploaded file");
     Ok(UploadedBlob {
