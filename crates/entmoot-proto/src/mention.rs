@@ -150,9 +150,7 @@ fn push_prose<'a>(prose: &'a str, out: &mut Vec<Segment<'a>>) {
 /// `from`. Code spans don't cross a blank line.
 fn closing_backticks(prose: &str, from: usize, len: usize) -> Option<usize> {
     let bytes = prose.as_bytes();
-    let paragraph_end = prose[from..]
-        .find("\n\n")
-        .map_or(prose.len(), |offset| from + offset);
+    let paragraph_end = find_blank_line(prose, from).unwrap_or(prose.len());
     let mut i = from;
     while i < paragraph_end {
         if bytes[i] == b'`' {
@@ -167,6 +165,20 @@ fn closing_backticks(prose: &str, from: usize, len: usize) -> Option<usize> {
         } else {
             i += 1;
         }
+    }
+    None
+}
+
+/// Byte offset in `prose` of the first blank line (empty or whitespace-only) after the line
+/// containing `from`.
+fn find_blank_line(prose: &str, from: usize) -> Option<usize> {
+    let first_nl = prose[from..].find('\n')?;
+    let mut offset = from + first_nl + 1;
+    for line in prose[offset..].split_inclusive('\n') {
+        if line.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
+            return Some(offset);
+        }
+        offset += line.len();
     }
     None
 }
@@ -263,6 +275,9 @@ mod tests {
         assert!(mentioned_user_ids("~~~\n<@a>\n```\n<@b>").is_empty());
         // A code span doesn't cross a blank line.
         assert_eq!(mentioned_user_ids("`a\n\n<@b>`"), ["b"]);
+        assert_eq!(mentioned_user_ids("`a\r\n\r\n<@b>`"), ["b"]);
+        assert_eq!(mentioned_user_ids("`a\n   \n<@b>`"), ["b"]);
+        assert_eq!(mentioned_user_ids("`a\r\n \t \r\n<@b>`"), ["b"]);
     }
 
     #[test]
