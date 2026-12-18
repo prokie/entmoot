@@ -1,5 +1,6 @@
 //! Persistent client configuration, saved server bookmarks, and local Ed25519 key storage.
 
+use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -9,7 +10,8 @@ use directories::ProjectDirs;
 use entmoot_audio::{InputMode, VoiceDspConfig};
 use entmoot_proto::cert::CertFingerprint;
 use entmoot_proto::invite::InviteUri;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, IgnoredAny, SeqAccess, Unexpected, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
 use crate::identity::{ClientIdentity, IdentityError};
@@ -43,6 +45,9 @@ pub struct SavedServer {
     /// QUIC UDP port.
     pub port: u16,
     /// Pinned SHA-256 leaf TLS fingerprint (`None` for WebPKI CA-signed domains).
+    ///
+    /// Accepts both the current URL-safe base64 string and the legacy 32-integer array format.
+    #[serde(default, deserialize_with = "deserialize_legacy_fingerprint")]
     pub fingerprint: Option<CertFingerprint>,
     /// BLAKE3 hash of the server's avatar blob, if it has one (used to load its cached icon
     /// before reconnecting).
@@ -55,6 +60,56 @@ impl SavedServer {
     pub fn to_reconnect_uri(&self) -> InviteUri {
         InviteUri::new(self.host.clone(), self.port, self.fingerprint, None)
     }
+}
+
+fn deserialize_legacy_fingerprint<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<CertFingerprint>, D::Error> {
+    struct LegacyFingerprintVisitor;
+
+    impl<'de> Visitor<'de> for LegacyFingerprintVisitor {
+        type Value = Option<CertFingerprint>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a URL-safe base64 SHA-256 fingerprint or a 32-byte array")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2: Deserializer<'de>>(
+            self,
+            deserializer: D2,
+        ) -> Result<Self::Value, D2::Error> {
+            deserializer.deserialize_any(self)
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            CertFingerprint::from_base64_url(v)
+                .map(Some)
+                .map_err(|_| E::invalid_value(Unexpected::Str(v), &self))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut bytes = [0u8; CertFingerprint::LEN];
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                *byte = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(i, &self))?;
+            }
+            if seq.next_element::<IgnoredAny>()?.is_some() {
+                return Err(de::Error::invalid_length(CertFingerprint::LEN + 1, &self));
+            }
+            Ok(Some(CertFingerprint::from_bytes(bytes)))
+        }
+    }
+
+    deserializer.deserialize_any(LegacyFingerprintVisitor)
 }
 
 /// Persisted user selection for microphone transmission gating mode.
@@ -516,5 +571,39 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("config.toml")]);
+    }
+
+    #[test]
+    fn saved_server_reads_base64_absent_and_legacy_array_fingerprints() {
+        let fp = CertFingerprint::from_bytes([7u8; 32]);
+        let base64_toml = format!(
+            "name = \"A\"\nhost = \"127.0.0.1\"\nport = 4433\nfingerprint = \"{}\"\n",
+            fp.to_base64_url()
+        );
+        let parsed: SavedServer = toml::from_str(&base64_toml).unwrap();
+        assert_eq!(parsed.fingerprint, Some(fp));
+
+        let legacy_toml = format!(
+            "name = \"A\"\nhost = \"127.0.0.1\"\nport = 4433\nfingerprint = {:?}\n",
+            [7u8; 32]
+        );
+        let parsed_legacy: SavedServer = toml::from_str(&legacy_toml).unwrap();
+        assert_eq!(parsed_legacy.fingerprint, Some(fp));
+
+        let absent_toml = "name = \"WebPKI\"\nhost = \"chat.example.com\"\nport = 4433\n";
+        let parsed_absent: SavedServer = toml::from_str(absent_toml).unwrap();
+        assert_eq!(parsed_absent.fingerprint, None);
+
+        let short_toml = format!(
+            "name = \"A\"\nhost = \"127.0.0.1\"\nport = 4433\nfingerprint = {:?}\n",
+            [7u8; 31]
+        );
+        assert!(toml::from_str::<SavedServer>(&short_toml).is_err());
+
+        let long_toml = format!(
+            "name = \"A\"\nhost = \"127.0.0.1\"\nport = 4433\nfingerprint = {:?}\n",
+            [7u8; 33]
+        );
+        assert!(toml::from_str::<SavedServer>(&long_toml).is_err());
     }
 }

@@ -299,30 +299,4 @@ mod tests {
             Err(InviteUriError::UnknownParam("fingerprint".to_string()))
         );
     }
-
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
-    struct Saved {
-        fingerprint: CertFingerprint,
-    }
-
-    #[test]
-    fn fingerprint_serializes_as_base64_and_reads_legacy_array() {
-        let saved = Saved {
-            fingerprint: CertFingerprint::from_bytes([7u8; 32]),
-        };
-        let rendered = toml::to_string(&saved).unwrap();
-        assert_eq!(
-            rendered.trim(),
-            format!("fingerprint = \"{}\"", saved.fingerprint.to_base64_url())
-        );
-        assert_eq!(toml::from_str::<Saved>(&rendered).unwrap(), saved);
-
-        let legacy = format!("fingerprint = {:?}", [7u8; 32]);
-        assert_eq!(toml::from_str::<Saved>(&legacy).unwrap(), saved);
-
-        let short = format!("fingerprint = {:?}", [7u8; 31]);
-        assert!(toml::from_str::<Saved>(&short).is_err());
-        let long = format!("fingerprint = {:?}", [7u8; 33]);
-        assert!(toml::from_str::<Saved>(&long).is_err());
-    }
 }

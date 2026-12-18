@@ -5,7 +5,7 @@ use std::str::FromStr;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::de::{self, IgnoredAny, SeqAccess, Unexpected, Visitor};
+use serde::de::{self, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
@@ -16,8 +16,7 @@ pub struct InvalidCertFingerprint;
 
 /// SHA-256 fingerprint of a server's DER-encoded leaf TLS certificate (used for TOFU pinning).
 ///
-/// Serializes as a URL-safe base64 string. Deserializing also accepts the array of 32
-/// integers that earlier releases wrote to `config.toml`.
+/// Serializes and deserializes as a URL-safe base64 string.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CertFingerprint([u8; 32]);
 
@@ -105,7 +104,7 @@ impl Serialize for CertFingerprint {
 
 impl<'de> Deserialize<'de> for CertFingerprint {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(FingerprintVisitor)
+        deserializer.deserialize_str(FingerprintVisitor)
     }
 }
 
@@ -121,18 +120,30 @@ impl<'de> Visitor<'de> for FingerprintVisitor {
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
         CertFingerprint::from_base64_url(v).map_err(|_| E::invalid_value(Unexpected::Str(v), &self))
     }
+}
 
-    /// Legacy format: an array of 32 integers.
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut bytes = [0u8; CertFingerprint::LEN];
-        for (i, byte) in bytes.iter_mut().enumerate() {
-            *byte = seq
-                .next_element()?
-                .ok_or_else(|| de::Error::invalid_length(i, &self))?;
-        }
-        if seq.next_element::<IgnoredAny>()?.is_some() {
-            return Err(de::Error::invalid_length(CertFingerprint::LEN + 1, &self));
-        }
-        Ok(CertFingerprint(bytes))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Saved {
+        fingerprint: CertFingerprint,
+    }
+
+    #[test]
+    fn serializes_and_deserializes_as_base64_url() {
+        let saved = Saved {
+            fingerprint: CertFingerprint::from_bytes([7u8; 32]),
+        };
+        let rendered = toml::to_string(&saved).unwrap();
+        assert_eq!(
+            rendered.trim(),
+            format!("fingerprint = \"{}\"", saved.fingerprint.to_base64_url())
+        );
+        assert_eq!(toml::from_str::<Saved>(&rendered).unwrap(), saved);
+
+        let legacy = format!("fingerprint = {:?}", [7u8; 32]);
+        assert!(toml::from_str::<Saved>(&legacy).is_err());
     }
 }
