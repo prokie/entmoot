@@ -138,6 +138,8 @@ pub enum InviteUriError {
     UnexpectedComponent(&'static str),
     #[error("URI fragment repeats the '{0}' parameter")]
     DuplicateParam(&'static str),
+    #[error("URI fragment has unknown parameter '{0}'")]
+    UnknownParam(String),
 }
 
 /// Strips the brackets around an IPv6 literal host, if present.
@@ -255,7 +257,7 @@ impl FromStr for InviteUri {
                         }
                         invite_code = Some(v.into_owned());
                     }
-                    _ => {}
+                    other => return Err(InviteUriError::UnknownParam(other.to_owned())),
                 }
             }
         }
@@ -375,6 +377,18 @@ mod tests {
         assert_eq!(
             "entmoot://example.com#invite=a&invite=b".parse::<InviteUri>(),
             Err(InviteUriError::DuplicateParam("invite"))
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_fragment_params() {
+        assert_eq!(
+            "entmoot://example.com#fpp=abc".parse::<InviteUri>(),
+            Err(InviteUriError::UnknownParam("fpp".to_string()))
+        );
+        assert_eq!(
+            "entmoot://example.com#fingerprint=abc".parse::<InviteUri>(),
+            Err(InviteUriError::UnknownParam("fingerprint".to_string()))
         );
     }
 
