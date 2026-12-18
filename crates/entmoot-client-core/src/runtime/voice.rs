@@ -722,9 +722,16 @@ impl ActorState {
         let Some(conn) = self.servers.get_mut(slot) else {
             return false;
         };
-        if let Some(prev_voice) = conn.voice.take() {
-            prev_voice.shutdown().await;
-        }
+        let (had_prev_voice, had_screen_share, had_webcam) =
+            if let Some(prev_voice) = conn.voice.take() {
+                let had_screen = prev_voice.screen_publisher.is_some();
+                let had_webcam = prev_voice.webcam_publisher.is_some();
+                prev_voice.shutdown().await;
+                self.sound_player.stop_soundboard();
+                (true, had_screen, had_webcam)
+            } else {
+                (false, false, false)
+            };
 
         let resp = match conn
             .session
@@ -733,6 +740,16 @@ impl ActorState {
         {
             Ok(resp) => resp,
             Err(e) => {
+                if had_prev_voice {
+                    let _ = conn.session.leave_voice().await;
+                    if had_screen_share {
+                        self.update_tx.emit(ClientUpdate::ScreenShareStopped).await;
+                    }
+                    if had_webcam {
+                        self.update_tx.emit(ClientUpdate::WebcamStopped).await;
+                    }
+                    self.update_tx.emit(ClientUpdate::VoiceLeft).await;
+                }
                 self.update_tx
                     .emit(ClientUpdate::Error(format!("Join voice failed: {e}")))
                     .await;
@@ -751,6 +768,15 @@ impl ActorState {
             Err(e) => {
                 warn!(error = %e, "failed to open OS audio streams; leaving voice");
                 let _ = conn.session.leave_voice().await;
+                if had_prev_voice {
+                    if had_screen_share {
+                        self.update_tx.emit(ClientUpdate::ScreenShareStopped).await;
+                    }
+                    if had_webcam {
+                        self.update_tx.emit(ClientUpdate::WebcamStopped).await;
+                    }
+                    self.update_tx.emit(ClientUpdate::VoiceLeft).await;
+                }
                 self.update_tx
                     .emit(ClientUpdate::Error(format!("Audio device error: {e}")))
                     .await;
@@ -844,7 +870,6 @@ impl ActorState {
                     "moved to another voice channel by an admin"
                 );
                 if self.join_voice(slot, moved.target_channel_id.clone()).await {
-                    self.play_sound(SoundEffect::VoiceJoin);
                     self.update_tx
                         .emit(ClientUpdate::MovedInVoice {
                             channel_id: moved.target_channel_id,
