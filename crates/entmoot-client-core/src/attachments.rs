@@ -9,6 +9,7 @@ use std::fs;
 use std::io::Cursor;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -25,6 +26,7 @@ use image::{
     AnimationDecoder, Delay, DynamicImage, Frames, ImageDecoder, ImageError, ImageFormat,
     ImageReader, Limits,
 };
+use tokio::sync::Semaphore;
 use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info, warn};
 
@@ -52,6 +54,8 @@ const MIN_FRAME_DELAY: Duration = Duration::from_millis(10);
 const SHORT_FRAME_DELAY: Duration = Duration::from_millis(100);
 /// The image cache is trimmed to this size when the client starts.
 pub const IMAGE_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Maximum number of images decoded concurrently per connection.
+const MAX_CONCURRENT_IMAGE_DECODES: usize = 4;
 /// Shortest time between two progress reports of one transfer.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 /// File name of images pasted from the clipboard.
@@ -100,6 +104,7 @@ pub(crate) struct Attachments {
     /// This server's directory in the image cache.
     cache_dir: PathBuf,
     updates: UpdateSender,
+    decode_permits: Arc<Semaphore>,
     tasks: JoinSet<()>,
     uploads: HashMap<UploadId, AbortHandle>,
     image_loads: HashMap<BlobHash, AbortHandle>,
@@ -111,6 +116,7 @@ impl Attachments {
             blobs,
             cache_dir,
             updates,
+            decode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_IMAGE_DECODES)),
             tasks: JoinSet::new(),
             uploads: HashMap::new(),
             image_loads: HashMap::new(),
@@ -250,8 +256,10 @@ impl Attachments {
         let blobs = self.blobs.clone();
         let updates = self.updates.clone();
         let cache_dir = self.cache_dir.clone();
+        let decode_permits = Arc::clone(&self.decode_permits);
         let task = self.spawn(async move {
-            let result = load_image(&blobs, &cache_dir, hash).await;
+            let result =
+                load_image_with_permits(&blobs, &cache_dir, hash, Some(&decode_permits)).await;
             match &result {
                 Ok(image) => debug!(
                     %hash,
@@ -426,8 +434,18 @@ pub async fn load_image(
     cache_dir: &Path,
     hash: BlobHash,
 ) -> Result<DecodedImage, ClientError> {
+    load_image_with_permits(blobs, cache_dir, hash, None).await
+}
+
+async fn load_image_with_permits(
+    blobs: &BlobTransport,
+    cache_dir: &Path,
+    hash: BlobHash,
+    decode_permits: Option<&Semaphore>,
+) -> Result<DecodedImage, ClientError> {
     let path = cached_blob_path(cache_dir, &hash);
-    if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+    let from_cache = tokio::fs::try_exists(&path).await.unwrap_or(false);
+    if from_cache {
         // Marks it recently used, so trimming the cache keeps it.
         let touched = path.clone();
         let _ = tokio::task::spawn_blocking(move || {
@@ -437,12 +455,30 @@ pub async fn load_image(
                 .set_modified(SystemTime::now())
         })
         .await;
-    } else {
-        if let Some(dir) = path.parent() {
-            tokio::fs::create_dir_all(dir).await?;
+        match decode_with_permit(&path, decode_permits).await {
+            Ok(image) => return Ok(image),
+            Err(e) => {
+                debug!(%hash, error = %e, "cached image could not be decoded; re-downloading");
+                let _ = tokio::fs::remove_file(&path).await;
+            }
         }
-        download_file(blobs, hash, &path, |_| {}).await?;
     }
+    if let Some(dir) = path.parent() {
+        tokio::fs::create_dir_all(dir).await?;
+    }
+    download_file(blobs, hash, &path, |_| {}).await?;
+    decode_with_permit(&path, decode_permits).await
+}
+
+async fn decode_with_permit(
+    path: &Path,
+    decode_permits: Option<&Semaphore>,
+) -> Result<DecodedImage, ClientError> {
+    let _permit = match decode_permits {
+        Some(sem) => Some(sem.acquire().await.map_err(io::Error::other)?),
+        None => None,
+    };
+    let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || decode_for_display(&path))
         .await
         .map_err(io::Error::other)?
