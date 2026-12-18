@@ -1,8 +1,8 @@
 //! Opt-in viewing of remote video streams: GOP stream receive → decode → [`VideoFrameSlot`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, mpsc as std_mpsc};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -34,6 +34,104 @@ const SUPERSEDED_GOP_GRACE: Duration = Duration::from_millis(250);
 /// Sentinel value indicating no GOP has been received yet on a watched track.
 const NO_GOP_RECEIVED: u64 = u64::MAX;
 
+/// Maximum queued incoming video units waiting for decode per watched track.
+const DECODE_QUEUE_CAPACITY: usize = 64;
+
+fn is_newer_gop(candidate: u32, current: u32) -> bool {
+    let diff = candidate.wrapping_sub(current);
+    diff != 0 && diff < 0x8000_0000
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueuePushResult {
+    Pushed { evicted: usize },
+    Full,
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueRecvError {
+    Timeout,
+    Closed,
+}
+
+struct GopFrameQueueState {
+    frames: VecDeque<IncomingVideoUnit>,
+    closed: bool,
+}
+
+/// Bounded decode queue that evicts stale frames from older GOPs so a newer GOP's recovery
+/// keyframe is never dropped behind a full queue of obsolete frames.
+struct GopFrameQueue {
+    state: Mutex<GopFrameQueueState>,
+    ready: Condvar,
+    capacity: usize,
+}
+
+impl GopFrameQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: Mutex::new(GopFrameQueueState {
+                frames: VecDeque::with_capacity(capacity),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+            capacity,
+        }
+    }
+
+    fn push(&self, unit: IncomingVideoUnit) -> QueuePushResult {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return QueuePushResult::Closed;
+        }
+        let gop_id = unit.gop_header.gop_id;
+        let before = state.frames.len();
+        state
+            .frames
+            .retain(|queued| !is_newer_gop(gop_id, queued.gop_header.gop_id));
+        let evicted = before - state.frames.len();
+        if state.frames.len() >= self.capacity {
+            return QueuePushResult::Full;
+        }
+        state.frames.push_back(unit);
+        self.ready.notify_one();
+        QueuePushResult::Pushed { evicted }
+    }
+
+    fn recv_timeout(&self, timeout: Duration) -> Result<IncomingVideoUnit, QueueRecvError> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(unit) = state.frames.pop_front() {
+                return Ok(unit);
+            }
+            if state.closed {
+                return Err(QueueRecvError::Closed);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(QueueRecvError::Timeout);
+            }
+            let (guard, timeout_result) = self
+                .ready
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = guard;
+            if timeout_result.timed_out() && state.frames.is_empty() && !state.closed {
+                return Err(QueueRecvError::Timeout);
+            }
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        drop(state);
+        self.ready.notify_all();
+    }
+}
+
 struct IncomingVideoUnit {
     gop_header: VideoGopHeader,
     frame_header: VideoFrameHeader,
@@ -45,7 +143,7 @@ struct IncomingVideoUnit {
 struct WatchedTrackShared {
     track_id: u32,
     frame_slot: VideoFrameSlot,
-    pkt_tx: std_mpsc::SyncSender<IncomingVideoUnit>,
+    queue: Arc<GopFrameQueue>,
     latest_gop_id: AtomicU64,
     stop_flag: AtomicBool,
     frames_decoded: AtomicU64,
@@ -96,8 +194,7 @@ impl WatchedTrackShared {
             let current = self.latest_gop_id.load(Ordering::Acquire);
             if current != NO_GOP_RECEIVED {
                 let prev = current as u32;
-                let diff = gop_id.wrapping_sub(prev);
-                if diff == 0 || diff >= 0x8000_0000 {
+                if !is_newer_gop(gop_id, prev) {
                     return false;
                 }
             }
@@ -158,6 +255,7 @@ struct WatchedTrackHandle {
 impl WatchedTrackHandle {
     fn stop(mut self) {
         self.shared.stop_flag.store(true, Ordering::Release);
+        self.shared.queue.close();
         if let Some(handle) = self.decode_thread.take() {
             let _ = handle.join();
         }
@@ -204,11 +302,11 @@ impl VideoViewerManager {
         }
 
         let frame_slot = VideoFrameSlot::new();
-        let (pkt_tx, pkt_rx) = std_mpsc::sync_channel::<IncomingVideoUnit>(64);
+        let queue = Arc::new(GopFrameQueue::new(DECODE_QUEUE_CAPACITY));
         let shared = Arc::new(WatchedTrackShared {
             track_id,
             frame_slot: frame_slot.clone(),
-            pkt_tx,
+            queue: Arc::clone(&queue),
             latest_gop_id: AtomicU64::new(NO_GOP_RECEIVED),
             stop_flag: AtomicBool::new(false),
             frames_decoded: AtomicU64::new(0),
@@ -232,7 +330,7 @@ impl VideoViewerManager {
         let decode_thread = thread::Builder::new()
             .name(format!("entmoot-video-dec-{track_id}"))
             .spawn(move || {
-                run_video_decode_loop(pkt_rx, dec_shared, prefer_hardware);
+                run_video_decode_loop(queue, dec_shared, prefer_hardware);
             })?;
 
         if let Ok(mut guard) = self.watched_map.write() {
@@ -379,14 +477,20 @@ async fn receive_gop_stream(
                     payload,
                     received_at: Instant::now(),
                 };
-                match track.pkt_tx.try_send(unit) {
-                    Ok(()) => {}
-                    Err(std_mpsc::TrySendError::Full(_)) => {
+                match track.queue.push(unit) {
+                    QueuePushResult::Pushed { evicted } => {
+                        if evicted > 0 {
+                            track
+                                .frames_dropped
+                                .fetch_add(evicted as u64, Ordering::Relaxed);
+                        }
+                    }
+                    QueuePushResult::Full => {
                         track.frames_dropped.fetch_add(1, Ordering::Relaxed);
                         track.request_recovery_pli();
                         break;
                     }
-                    Err(std_mpsc::TrySendError::Disconnected(_)) => break,
+                    QueuePushResult::Closed => break,
                 }
             }
             Ok(None) => break,
@@ -409,7 +513,7 @@ async fn receive_gop_stream(
 }
 
 fn run_video_decode_loop(
-    pkt_rx: std_mpsc::Receiver<IncomingVideoUnit>,
+    queue: Arc<GopFrameQueue>,
     shared: Arc<WatchedTrackShared>,
     prefer_hardware: bool,
 ) {
@@ -421,10 +525,10 @@ fn run_video_decode_loop(
     let mut largest = RecentLargest::default();
 
     while !shared.stop_flag.load(Ordering::Acquire) {
-        let unit = match pkt_rx.recv_timeout(Duration::from_millis(25)) {
+        let unit = match queue.recv_timeout(Duration::from_millis(25)) {
             Ok(u) => u,
-            Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(QueueRecvError::Timeout) => continue,
+            Err(QueueRecvError::Closed) => break,
         };
 
         let gop_hdr = unit.gop_header;
@@ -540,5 +644,134 @@ fn run_video_decode_loop(
                 shared.request_recovery_pli();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use entmoot_proto::media::VideoGopFlags;
+
+    use super::*;
+
+    fn unit(gop_id: u32, frame_idx: u16, keyframe: bool) -> IncomingVideoUnit {
+        IncomingVideoUnit {
+            gop_header: VideoGopHeader {
+                codec: VideoCodecId::H264,
+                layer_id: 0,
+                flags: VideoGopFlags::EMPTY,
+                track_id: 1,
+                gop_id,
+                width: 64,
+                height: 64,
+                fps_num: 30,
+            },
+            frame_header: VideoFrameHeader {
+                frame_idx,
+                flags: if keyframe {
+                    VideoFrameFlags::KEYFRAME
+                } else {
+                    VideoFrameFlags::EMPTY
+                },
+                pts_us: u64::from(frame_idx) * 33_333,
+                payload_len: 0,
+            },
+            payload: Bytes::new(),
+            received_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn newer_gop_keyframe_evicts_stale_frames_from_full_queue() {
+        let queue = GopFrameQueue::new(3);
+        assert_eq!(
+            queue.push(unit(1, 0, true)),
+            QueuePushResult::Pushed { evicted: 0 }
+        );
+        assert_eq!(
+            queue.push(unit(1, 1, false)),
+            QueuePushResult::Pushed { evicted: 0 }
+        );
+        assert_eq!(
+            queue.push(unit(1, 2, false)),
+            QueuePushResult::Pushed { evicted: 0 }
+        );
+
+        // Same-GOP overflow drops instead of evicting existing frames.
+        assert_eq!(queue.push(unit(1, 3, false)), QueuePushResult::Full);
+
+        // A newer GOP evicts all stale frames so its keyframe is accepted.
+        assert_eq!(
+            queue.push(unit(2, 0, true)),
+            QueuePushResult::Pushed { evicted: 3 }
+        );
+        let received = queue.recv_timeout(Duration::from_millis(50)).unwrap();
+        assert_eq!(received.gop_header.gop_id, 2);
+        assert_eq!(received.frame_header.frame_idx, 0);
+    }
+
+    #[test]
+    fn gop_queue_handles_wraparound_and_close_wakeup() {
+        let queue = Arc::new(GopFrameQueue::new(2));
+        assert_eq!(
+            queue.push(unit(u32::MAX, 0, true)),
+            QueuePushResult::Pushed { evicted: 0 }
+        );
+        assert_eq!(
+            queue.push(unit(u32::MAX, 1, false)),
+            QueuePushResult::Pushed { evicted: 0 }
+        );
+        assert_eq!(
+            queue.push(unit(0, 0, true)),
+            QueuePushResult::Pushed { evicted: 2 }
+        );
+        let received = queue.recv_timeout(Duration::from_millis(50)).unwrap();
+        assert_eq!(received.gop_header.gop_id, 0);
+
+        let closer = Arc::clone(&queue);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            closer.close();
+        });
+        assert_eq!(
+            queue.recv_timeout(Duration::from_secs(2)).err(),
+            Some(QueueRecvError::Closed)
+        );
+        assert_eq!(queue.push(unit(1, 0, true)), QueuePushResult::Closed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn try_advance_gop_rejects_stale_and_duplicate_ids() {
+        let (pli_tx, _pli_rx) = tokio_mpsc::unbounded_channel();
+        let shared = WatchedTrackShared {
+            track_id: 1,
+            frame_slot: VideoFrameSlot::new(),
+            queue: Arc::new(GopFrameQueue::new(4)),
+            latest_gop_id: AtomicU64::new(NO_GOP_RECEIVED),
+            stop_flag: AtomicBool::new(false),
+            frames_decoded: AtomicU64::new(0),
+            frames_dropped: AtomicU64::new(0),
+            bytes_received: AtomicU64::new(0),
+            keyframes_received: AtomicU64::new(0),
+            recovery_requests: AtomicU64::new(0),
+            queue_avg_us: AtomicU32::new(0),
+            decode_avg_us: AtomicU32::new(0),
+            jitter_us: AtomicU32::new(0),
+            sender_worst_gap_us: AtomicU32::new(0),
+            largest_frame: AtomicU64::new(0),
+            last_pli_ms: AtomicU64::new(0),
+            started_at: Instant::now(),
+            pli_tx,
+            meta: RwLock::new((None, String::new(), 0, 0)),
+        };
+        assert!(shared.try_advance_gop(10));
+        assert!(!shared.try_advance_gop(10));
+        assert!(!shared.try_advance_gop(9));
+        assert!(shared.try_advance_gop(11));
+        assert!(!shared.try_advance_gop(u32::MAX));
+        shared
+            .latest_gop_id
+            .store(u64::from(u32::MAX - 1), Ordering::Release);
+        assert!(shared.try_advance_gop(0));
     }
 }
