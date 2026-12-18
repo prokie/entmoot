@@ -744,6 +744,23 @@ fn forward_packets(
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GopAction {
+    Open,
+    Reuse,
+    Drop,
+}
+
+fn decide_gop_action(is_keyframe: bool, has_active_gop: bool) -> GopAction {
+    if is_keyframe {
+        GopAction::Open
+    } else if has_active_gop {
+        GopAction::Reuse
+    } else {
+        GopAction::Drop
+    }
+}
+
 async fn run_video_publish_net(
     transport: VideoStreamTransport,
     mut pkt_rx: tokio_mpsc::Receiver<PublishedPacket>,
@@ -778,39 +795,50 @@ async fn run_video_publish_net(
             continue;
         };
 
-        if pkt.is_keyframe || active_gop.is_none() {
-            if let Some(prev) = active_gop.take() {
-                prev.finish();
+        match decide_gop_action(pkt.is_keyframe, active_gop.is_some()) {
+            GopAction::Drop => {
+                shared.pli_requested.store(true, Ordering::Release);
+                debug!(
+                    track_id = shared.track_id,
+                    "dropped delta frame with no active GOP stream; requesting keyframe"
+                );
+                continue;
             }
-            let gop_id = next_gop_id;
-            next_gop_id = next_gop_id.wrapping_add(1).max(1);
-            frame_idx = 0;
-
-            let gop_header = VideoGopHeader {
-                codec: shared.codec,
-                layer_id: 0,
-                flags: gop_flags,
-                track_id: shared.track_id,
-                gop_id,
-                width: width.min(u32::from(u16::MAX)) as u16,
-                height: height.min(u32::from(u16::MAX)) as u16,
-                fps_num: shared.target_fps.min(u32::from(u16::MAX)) as u16,
-            };
-
-            match transport.open_gop_stream(gop_header).await {
-                Ok(sender) => {
-                    active_gop = Some(sender);
-                    shared.keyframes_sent.fetch_add(1, Ordering::Relaxed);
+            GopAction::Reuse => {}
+            GopAction::Open => {
+                if let Some(prev) = active_gop.take() {
+                    prev.finish();
                 }
-                Err(e) => {
-                    debug!(
-                        track_id = shared.track_id,
-                        gop_id,
-                        error = %e,
-                        "failed to open outgoing video GOP stream"
-                    );
-                    shared.pli_requested.store(true, Ordering::Release);
-                    continue;
+                let gop_id = next_gop_id;
+                next_gop_id = next_gop_id.wrapping_add(1).max(1);
+                frame_idx = 0;
+
+                let gop_header = VideoGopHeader {
+                    codec: shared.codec,
+                    layer_id: 0,
+                    flags: gop_flags,
+                    track_id: shared.track_id,
+                    gop_id,
+                    width: width.min(u32::from(u16::MAX)) as u16,
+                    height: height.min(u32::from(u16::MAX)) as u16,
+                    fps_num: shared.target_fps.min(u32::from(u16::MAX)) as u16,
+                };
+
+                match transport.open_gop_stream(gop_header).await {
+                    Ok(sender) => {
+                        active_gop = Some(sender);
+                        shared.keyframes_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        debug!(
+                            track_id = shared.track_id,
+                            gop_id,
+                            error = %e,
+                            "failed to open outgoing video GOP stream"
+                        );
+                        shared.pli_requested.store(true, Ordering::Release);
+                        continue;
+                    }
                 }
             }
         }
@@ -1311,6 +1339,14 @@ mod tests {
                 .all(|p| (p.width, p.height) == (64, 32)),
             "packets before the resize must keep the old size"
         );
+    }
+
+    #[test]
+    fn delta_frames_without_active_gop_are_dropped() {
+        assert_eq!(decide_gop_action(false, false), GopAction::Drop);
+        assert_eq!(decide_gop_action(true, false), GopAction::Open);
+        assert_eq!(decide_gop_action(true, true), GopAction::Open);
+        assert_eq!(decide_gop_action(false, true), GopAction::Reuse);
     }
 
     #[test]
