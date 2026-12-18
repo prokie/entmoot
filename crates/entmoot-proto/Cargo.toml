@@ -12,7 +12,6 @@ bytes.workspace = true
 prost.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-url.workspace = true
 
 [dev-dependencies]
 toml.workspace = true

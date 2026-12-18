@@ -4,7 +4,6 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use url::Url;
 
 use crate::DEFAULT_PORT;
 use crate::cert::{CertFingerprint, InvalidCertFingerprint};
@@ -69,22 +68,26 @@ impl From<InvalidCertFingerprint> for InviteUriError {
 }
 
 fn normalize_and_validate_host(host: impl Into<String>) -> Result<String, InviteUriError> {
-    let mut host = host.into();
+    let host = host.into();
     if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        inner
+        if inner.is_empty() {
+            return Err(InviteUriError::MissingHost);
+        }
+        let addr = inner
             .parse::<Ipv6Addr>()
             .map_err(|_| InviteUriError::Parse(format!("invalid IPv6 host '{inner}'")))?;
-        host.pop();
-        host.remove(0);
-        return Ok(host);
+        return Ok(addr.to_string());
     }
     if host.is_empty() {
         return Err(InviteUriError::MissingHost);
     }
     if host.contains(':') {
-        host.parse::<Ipv6Addr>()
+        let addr = host
+            .parse::<Ipv6Addr>()
             .map_err(|_| InviteUriError::Parse(format!("invalid IPv6 host '{host}'")))?;
-    } else if host.chars().any(|c| {
+        return Ok(addr.to_string());
+    }
+    if host.chars().any(|c| {
         c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '?' | '#' | '[' | ']' | '%')
     }) {
         return Err(InviteUriError::Parse(format!("invalid host '{host}'")));
@@ -155,16 +158,14 @@ impl fmt::Display for InviteUri {
             write!(f, ":{}", self.port)?;
         }
 
-        let mut fragment = url::form_urlencoded::Serializer::new(String::new());
+        let mut wrote_frag = false;
         if let Some(fp) = &self.fingerprint {
-            fragment.append_pair("fp", &fp.to_base64_url());
+            write!(f, "#fp={fp}")?;
+            wrote_frag = true;
         }
         if let Some(code) = &self.invite_code {
-            fragment.append_pair("invite", code);
-        }
-        let fragment = fragment.finish();
-        if !fragment.is_empty() {
-            write!(f, "#{fragment}")?;
+            f.write_str(if wrote_frag { "&invite=" } else { "#invite=" })?;
+            write_percent_encoded(f, code)?;
         }
         Ok(())
     }
@@ -174,57 +175,177 @@ impl FromStr for InviteUri {
     type Err = InviteUriError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let parsed = Url::parse(s.trim()).map_err(|e| InviteUriError::Parse(e.to_string()))?;
-        if parsed.scheme() != "entmoot" {
+        let trimmed = s.trim();
+        let (scheme, after_colon) = trimmed
+            .split_once(':')
+            .ok_or_else(|| InviteUriError::Parse("missing URI scheme".into()))?;
+        if !scheme.eq_ignore_ascii_case("entmoot") {
             return Err(InviteUriError::InvalidScheme);
         }
 
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(InviteUriError::UnexpectedComponent("userinfo"));
-        }
-        if !matches!(parsed.path(), "" | "/") {
-            return Err(InviteUriError::UnexpectedComponent("path"));
-        }
-        if parsed.query().is_some() {
+        let rest = after_colon
+            .strip_prefix("//")
+            .ok_or(InviteUriError::MissingHost)?;
+        let (before_frag, fragment) = match rest.split_once('#') {
+            Some((before, frag)) => (before, Some(frag)),
+            None => (rest, None),
+        };
+        if before_frag.contains('?') {
             return Err(InviteUriError::UnexpectedComponent("query"));
         }
-
-        let host_raw = parsed
-            .host_str()
-            .filter(|h| !h.is_empty())
-            .ok_or(InviteUriError::MissingHost)?;
-        let port = parsed.port().unwrap_or(DEFAULT_PORT);
-        if port == 0 {
-            return Err(InviteUriError::InvalidPort);
+        let (authority, path) = match before_frag.split_once('/') {
+            Some((auth, p)) => (auth, Some(p)),
+            None => (before_frag, None),
+        };
+        if matches!(path, Some(p) if !p.is_empty()) {
+            return Err(InviteUriError::UnexpectedComponent("path"));
         }
+        if authority.contains('@') {
+            return Err(InviteUriError::UnexpectedComponent("userinfo"));
+        }
+
+        let (host, port) = parse_authority(authority)?;
 
         let mut fingerprint = None;
         let mut invite_code = None;
 
-        if let Some(fragment) = parsed.fragment() {
-            for (k, v) in url::form_urlencoded::parse(fragment.as_bytes()) {
-                match k.as_ref() {
+        if let Some(fragment) = fragment
+            && !fragment.is_empty()
+        {
+            for pair in fragment.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
+                let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+                let key = percent_decode(raw_k)?;
+                let val = percent_decode(raw_v)?;
+                match key.as_str() {
                     "fp" => {
                         if fingerprint.is_some() {
                             return Err(InviteUriError::DuplicateParam("fp"));
                         }
-                        fingerprint = Some(CertFingerprint::from_base64_url(&v)?);
+                        fingerprint = Some(CertFingerprint::from_base64_url(&val)?);
                     }
                     "invite" => {
                         if invite_code.is_some() {
                             return Err(InviteUriError::DuplicateParam("invite"));
                         }
-                        if v.is_empty() {
+                        if val.is_empty() {
                             return Err(InviteUriError::EmptyInviteCode);
                         }
-                        invite_code = Some(v.into_owned());
+                        invite_code = Some(val);
                     }
-                    other => return Err(InviteUriError::UnknownParam(other.to_owned())),
+                    _ => return Err(InviteUriError::UnknownParam(key)),
                 }
             }
         }
 
-        Self::try_new(host_raw, port, fingerprint, invite_code)
+        Self::try_new(host, port, fingerprint, invite_code)
+    }
+}
+
+fn parse_authority(authority: &str) -> Result<(String, u16), InviteUriError> {
+    if authority.is_empty() {
+        return Err(InviteUriError::MissingHost);
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (ipv6_str, after_close) = after_open
+            .split_once(']')
+            .ok_or_else(|| InviteUriError::Parse("unclosed IPv6 bracket".into()))?;
+        if ipv6_str.is_empty() {
+            return Err(InviteUriError::MissingHost);
+        }
+        let addr = ipv6_str
+            .parse::<Ipv6Addr>()
+            .map_err(|_| InviteUriError::Parse(format!("invalid IPv6 host '{ipv6_str}'")))?;
+        let port =
+            match after_close {
+                "" => DEFAULT_PORT,
+                rest => parse_port(rest.strip_prefix(':').ok_or_else(|| {
+                    InviteUriError::Parse("unexpected text after IPv6 host".into())
+                })?)?,
+            };
+        return Ok((addr.to_string(), port));
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return Err(InviteUriError::Parse("unexpected bracket in host".into()));
+    }
+    match authority.split_once(':') {
+        Some((host, port_str)) => {
+            if port_str.contains(':') {
+                return Err(InviteUriError::Parse(
+                    "IPv6 literal host must be enclosed in brackets".into(),
+                ));
+            }
+            if host.is_empty() {
+                return Err(InviteUriError::MissingHost);
+            }
+            Ok((host.to_string(), parse_port(port_str)?))
+        }
+        None => Ok((authority.to_string(), DEFAULT_PORT)),
+    }
+}
+
+fn parse_port(port_str: &str) -> Result<u16, InviteUriError> {
+    if port_str.is_empty() {
+        return Err(InviteUriError::Parse("empty port".into()));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| InviteUriError::Parse(format!("invalid port '{port_str}'")))?;
+    if port == 0 {
+        return Err(InviteUriError::InvalidPort);
+    }
+    Ok(port)
+}
+
+fn write_percent_encoded(f: &mut fmt::Formatter<'_>, input: &str) -> fmt::Result {
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            write!(f, "{}", byte as char)?;
+        } else {
+            write!(f, "%{byte:02X}")?;
+        }
+    }
+    Ok(())
+}
+
+fn percent_decode(input: &str) -> Result<String, InviteUriError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' => {
+                let hi = *bytes
+                    .get(i + 1)
+                    .ok_or_else(|| InviteUriError::Parse("truncated percent-encoding".into()))?;
+                let lo = *bytes
+                    .get(i + 2)
+                    .ok_or_else(|| InviteUriError::Parse("truncated percent-encoding".into()))?;
+                let val = (hex_nibble(hi)? << 4) | hex_nibble(lo)?;
+                out.push(val);
+                i += 3;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| InviteUriError::Parse("invalid UTF-8 in fragment".into()))
+}
+
+fn hex_nibble(b: u8) -> Result<u8, InviteUriError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(InviteUriError::Parse("invalid hex escape".into())),
     }
 }
 
@@ -360,6 +481,41 @@ mod tests {
         assert_eq!(
             "entmoot://example.com#fingerprint=abc".parse::<InviteUri>(),
             Err(InviteUriError::UnknownParam("fingerprint".to_string()))
+        );
+    }
+
+    #[test]
+    fn parses_case_insensitive_scheme_canonical_ipv6_and_legacy_plus_escapes() {
+        let uri: InviteUri = "ENTMOOT://[::0:1]:5500#invite=hello+world%21"
+            .parse()
+            .unwrap();
+        assert_eq!(uri.host(), "::1");
+        assert_eq!(uri.port(), 5500);
+        assert_eq!(uri.invite_code(), Some("hello world!"));
+    }
+
+    #[test]
+    fn rejects_malformed_authority_ports_and_escapes() {
+        for bad in [
+            "entmoot",
+            "entmoot://[::1",
+            "entmoot://[::1]extra",
+            "entmoot://[not-ipv6]",
+            "entmoot://example.com:",
+            "entmoot://example.com:abc",
+            "entmoot://example.com:70000",
+            "entmoot://::1:4433",
+            "entmoot://example.com#invite=%",
+            "entmoot://example.com#invite=%ZZ",
+        ] {
+            assert!(
+                matches!(bad.parse::<InviteUri>(), Err(InviteUriError::Parse(_))),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            "entmoot://[]".parse::<InviteUri>(),
+            Err(InviteUriError::MissingHost)
         );
     }
 }
