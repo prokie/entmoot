@@ -124,6 +124,26 @@ pub struct GlobalPttListener {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+impl fmt::Debug for GlobalPttListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        #[cfg(all(feature = "global-ptt", target_os = "linux"))]
+        let backend = match &self.linux {
+            LinuxPtt::Portal { .. } => "wayland-portal",
+            LinuxPtt::X11 { .. } => "x11",
+        };
+        #[cfg(all(feature = "global-ptt", target_os = "windows"))]
+        let backend = "win32";
+        #[cfg(not(all(
+            feature = "global-ptt",
+            any(target_os = "linux", target_os = "windows")
+        )))]
+        let backend = "disabled";
+        f.debug_struct("GlobalPttListener")
+            .field("backend", &backend)
+            .finish()
+    }
+}
+
 impl GlobalPttListener {
     /// Attempts to register a global OS Push-to-Talk hotkey for `key`, invoking `on_state(true)`
     /// on key down and `on_state(false)` on key up.

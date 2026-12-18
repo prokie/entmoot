@@ -1,5 +1,6 @@
 //! Latest-frame handoff from video decode (or preview) threads to the UI renderer.
 
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -9,7 +10,7 @@ use entmoot_video::VideoFrame;
 use super::timing::WorstGap;
 
 /// Decoded NV12 video frame snapshot shared between the viewer decode thread and the UI GPU shader.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DecodedVideoFrame {
     /// Monotonically increasing frame counter so the GPU renderer skips redundant uploads.
     pub generation: u64,
@@ -23,7 +24,22 @@ pub struct DecodedVideoFrame {
     pub frame: VideoFrame,
 }
 
-#[derive(Debug, Default)]
+impl fmt::Debug for DecodedVideoFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let bytes: usize = self.frame.planes.iter().map(Vec::len).sum();
+        f.debug_struct("DecodedVideoFrame")
+            .field("generation", &self.generation)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("pts_us", &self.pts_us)
+            .field("format", &self.frame.format)
+            .field("planes", &self.frame.planes.len())
+            .field("bytes", &bytes)
+            .finish()
+    }
+}
+
+#[derive(Default)]
 struct VideoFrameSlotInner {
     frame: RwLock<Option<Arc<DecodedVideoFrame>>>,
     generation: AtomicU64,
@@ -37,9 +53,18 @@ struct VideoFrameSlotInner {
 /// Decoded NV12 frames are published directly by the viewer decode thread without copying raw
 /// pixel planes through Elm message channels; the `wgpu` shader widget polls [`Self::generation`]
 /// and reads [`Self::latest`] on redraw.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct VideoFrameSlot {
     inner: Arc<VideoFrameSlotInner>,
+}
+
+impl fmt::Debug for VideoFrameSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VideoFrameSlot")
+            .field("generation", &self.inner.generation.load(Ordering::Acquire))
+            .field("reads", &self.inner.reads.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 /// What the renderer has drawn from a [`VideoFrameSlot`].

@@ -88,6 +88,15 @@ pub struct ImageFrame {
     pub delay: Duration,
 }
 
+impl fmt::Debug for ImageFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImageFrame")
+            .field("rgba_bytes", &self.rgba.len())
+            .field("delay", &self.delay)
+            .finish()
+    }
+}
+
 impl fmt::Debug for DecodedImage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecodedImage")
