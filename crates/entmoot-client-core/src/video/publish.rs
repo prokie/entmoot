@@ -902,6 +902,13 @@ fn run_screen_audio_tx_loop(
 
     while !shared.stop_flag.load(Ordering::Acquire) {
         if !capture.try_read_frame(&mut pcm) {
+            if capture.is_disconnected() {
+                debug!(
+                    track_id = shared.track_id,
+                    "screen audio capture disconnected; stopping worker"
+                );
+                break;
+            }
             thread::sleep(Duration::from_millis(2));
             continue;
         }
