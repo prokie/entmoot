@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use directories::ProjectDirs;
 use entmoot_audio::{InputMode, VoiceDspConfig};
 use entmoot_proto::cert::CertFingerprint;
-use entmoot_proto::invite::InviteUri;
+use entmoot_proto::invite::{InviteUri, InviteUriError};
 use serde::de::{self, IgnoredAny, SeqAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
@@ -57,8 +57,8 @@ pub struct SavedServer {
 
 impl SavedServer {
     /// Builds an invite-free [`InviteUri`] for reconnecting with this client's Ed25519 identity.
-    pub fn to_reconnect_uri(&self) -> InviteUri {
-        InviteUri::new(self.host.clone(), self.port, self.fingerprint, None)
+    pub fn to_reconnect_uri(&self) -> Result<InviteUri, InviteUriError> {
+        InviteUri::try_new(self.host.clone(), self.port, self.fingerprint, None)
     }
 }
 
@@ -543,9 +543,9 @@ mod tests {
         let reloaded = store.load_config().unwrap();
         assert_eq!(reloaded.servers.len(), 1);
         assert_eq!(reloaded.servers[0].fingerprint, None);
-        let reconnect_uri = reloaded.servers[0].to_reconnect_uri();
-        assert_eq!(reconnect_uri.fingerprint, None);
-        assert_eq!(reconnect_uri.host, "chat.example.com");
+        let reconnect_uri = reloaded.servers[0].to_reconnect_uri().unwrap();
+        assert_eq!(reconnect_uri.fingerprint(), None);
+        assert_eq!(reconnect_uri.host(), "chat.example.com");
     }
 
     #[test]

@@ -33,19 +33,21 @@ async fn two_clients_tofu_invite_auth_and_reconnect() {
         .bootstrap_invite_uri()
         .expect("fresh server must mint bootstrap owner invite")
         .clone();
-    let server_uri_no_invite = InviteUri::new("127.0.0.1", port, Some(server.fingerprint()), None);
+    let server_uri_no_invite =
+        InviteUri::try_new("127.0.0.1", port, Some(server.fingerprint()), None).unwrap();
 
     let alice_id = ClientIdentity::generate();
     let bob_id = ClientIdentity::generate();
     let charlie_id = ClientIdentity::generate();
 
     // 1. Mismatched TOFU fingerprint must fail before authentication.
-    let bad_fp_uri = InviteUri::new(
+    let bad_fp_uri = InviteUri::try_new(
         "127.0.0.1",
         port,
         Some(CertFingerprint::from_bytes([0xDE; 32])),
-        owner_uri.invite_code.clone(),
-    );
+        owner_uri.invite_code().map(str::to_string),
+    )
+    .unwrap();
     let bad_res =
         ClientSession::connect(&bad_fp_uri, &alice_id, "Alice", test_capabilities()).await;
     assert!(
@@ -72,12 +74,13 @@ async fn two_clients_tofu_invite_auth_and_reconnect() {
     assert_eq!(gaming_ch.name, "Gaming 4K");
 
     let member_invite = alice.create_invite(Role::Member, 1, 3600).await.unwrap();
-    let bob_uri = InviteUri::new(
+    let bob_uri = InviteUri::try_new(
         "127.0.0.1",
         port,
         Some(server.fingerprint()),
         Some(member_invite.code.clone()),
-    );
+    )
+    .unwrap();
 
     // 3. Unknown client without an invite code is rejected.
     let no_invite_err =
@@ -167,7 +170,11 @@ async fn two_clients_tofu_invite_auth_and_reconnect() {
 #[tokio::test]
 async fn rejects_corrupted_ed25519_challenge_signature() {
     let server = TestServer::start("SigCheck").await;
-    let owner_code = server.bootstrap_invite_uri().unwrap().invite_code.clone();
+    let owner_code = server
+        .bootstrap_invite_uri()
+        .unwrap()
+        .invite_code()
+        .map(str::to_string);
 
     let ep = create_client_endpoint("127.0.0.1:0".parse().unwrap()).unwrap();
     let client_cfg = build_client_config(TlsTrustMode::Pinned(server.fingerprint())).unwrap();

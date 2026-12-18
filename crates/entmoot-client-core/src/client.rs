@@ -233,7 +233,7 @@ impl ClientSession {
             IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
         };
 
-        let trust = match uri.fingerprint {
+        let trust = match uri.fingerprint() {
             Some(fp) => TlsTrustMode::Pinned(fp),
             None => TlsTrustMode::WebPki,
         };
@@ -241,7 +241,7 @@ impl ClientSession {
         let endpoint = create_client_endpoint(local_bind)?;
 
         let connection = endpoint
-            .connect_with(client_cfg, remote_addr, &uri.host)?
+            .connect_with(client_cfg, remote_addr, uri.host())?
             .await?;
 
         let server_fingerprint =
@@ -277,7 +277,7 @@ impl ClientSession {
                 public_key: identity.public_key_bytes().to_vec(),
                 signature: signature.to_vec(),
                 display_name: display_name.to_string(),
-                invite_code: uri.invite_code.clone(),
+                invite_code: uri.invite_code().map(str::to_string),
             },
         )
         .await?;
@@ -296,7 +296,7 @@ impl ClientSession {
                             &endpoint,
                             trust,
                             remote_addr,
-                            &uri.host,
+                            uri.host(),
                             token,
                         )
                         .await

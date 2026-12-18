@@ -4,9 +4,10 @@ use std::path::PathBuf;
 
 use entmoot_audio::SoundEffect;
 use entmoot_proto::blob::BlobHash;
+use entmoot_proto::cert::CertFingerprint;
 use entmoot_proto::invite::InviteUri;
 use entmoot_proto::wire::{ChannelKind, ChatEvent, NewAttachment, Role, chat_event};
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::attachments::UploadId;
 use crate::client::{ChannelChanges, ClientError, MessagePage};
@@ -45,12 +46,18 @@ impl ActorState {
             .await
         {
             Ok(resp) => {
-                let (host, port) =
-                    invite_address(&resp.public_host, resp.public_port, &conn.host, conn.port);
-                let uri = InviteUri::new(host, port, conn.pinned_fingerprint, Some(resp.code));
-                self.update_tx
-                    .emit(ClientUpdate::InviteCreated { uri })
-                    .await;
+                if let Some(uri) = build_invite_uri(
+                    &resp.public_host,
+                    resp.public_port,
+                    &conn.host,
+                    conn.port,
+                    conn.pinned_fingerprint,
+                    resp.code,
+                ) {
+                    self.update_tx
+                        .emit(ClientUpdate::InviteCreated { uri })
+                        .await;
+                }
             }
             Err(e) => {
                 self.update_tx
@@ -320,6 +327,37 @@ pub(super) fn invite_address(
     match u16::try_from(public_port) {
         Ok(port) if port != 0 && !unusable => (host.to_string(), port),
         _ => (connected_host.to_string(), connected_port),
+    }
+}
+
+/// Builds an [`InviteUri`] using `invite_address`, falling back to `connected_host:connected_port`
+/// if the server's advertised `public_host` is not a valid URI host.
+pub(super) fn build_invite_uri(
+    public_host: &str,
+    public_port: u32,
+    connected_host: &str,
+    connected_port: u16,
+    fingerprint: Option<CertFingerprint>,
+    invite_code: String,
+) -> Option<InviteUri> {
+    let (host, port) = invite_address(public_host, public_port, connected_host, connected_port);
+    match InviteUri::try_new(host, port, fingerprint, Some(invite_code.clone())) {
+        Ok(uri) => Some(uri),
+        Err(e) => {
+            warn!(error = %e, "server advertised invalid public_host; falling back to connected address");
+            match InviteUri::try_new(
+                connected_host,
+                connected_port,
+                fingerprint,
+                Some(invite_code),
+            ) {
+                Ok(uri) => Some(uri),
+                Err(e2) => {
+                    error!(error = %e2, "connected server address cannot form an InviteUri");
+                    None
+                }
+            }
+        }
     }
 }
 

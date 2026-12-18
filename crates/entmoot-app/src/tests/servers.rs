@@ -281,7 +281,7 @@ fn a_voice_call_continues_while_another_server_is_viewed() {
     let _ = app.update(Message::ShowVoiceStage);
     let sent = sent_commands(&mut rx);
     assert!(
-        matches!(sent.as_slice(), [ClientCommand::Connect { uri, .. }] if uri.host == "10.0.0.1"),
+        matches!(sent.as_slice(), [ClientCommand::Connect { uri, .. }] if uri.host() == "10.0.0.1"),
         "{sent:?}"
     );
     let _ = app.update(connected_to("10.0.0.1"));
@@ -426,12 +426,13 @@ fn dropping_a_dragged_channel_moves_it() {
 fn invite_card_closes_on_copy_or_dismiss() {
     let (mut app, _) = EntmootApp::boot();
     let _ = app.update(connected_to("10.0.0.1"));
-    let uri = InviteUri::new(
+    let uri = InviteUri::try_new(
         "10.0.0.1",
         4433,
         Some(CertFingerprint::from_bytes([7u8; 32])),
         Some("inv_abc".into()),
-    );
+    )
+    .unwrap();
     let latest = |app: &EntmootApp| app.connected.as_ref().unwrap().latest_invite.clone();
 
     let _ = app.update(core_update(ClientUpdate::InviteCreated {
@@ -555,7 +556,7 @@ fn a_dropped_server_stays_shown_while_it_reconnects() {
     let _ = app.update(Message::RetryReconnect);
     let sent = sent_commands(&mut rx);
     assert!(
-        matches!(sent.as_slice(), [ClientCommand::Connect { uri, .. }] if uri.host == "10.0.0.1"),
+        matches!(sent.as_slice(), [ClientCommand::Connect { uri, .. }] if uri.host() == "10.0.0.1"),
         "{sent:?}"
     );
 
@@ -926,7 +927,7 @@ fn clicking_an_offline_server_connects_and_shows_its_status_card() {
     let _ = app.update(Message::ConnectSavedServer(1));
     let sent = sent_commands(&mut rx);
     assert!(
-        matches!(sent.as_slice(), [ClientCommand::Connect { uri, .. }] if uri.host == "10.0.0.2"),
+        matches!(sent.as_slice(), [ClientCommand::Connect { uri, .. }] if uri.host() == "10.0.0.2"),
         "{sent:?}"
     );
     assert_eq!(shown_offline(&app), Some("10.0.0.2"));
@@ -1118,7 +1119,7 @@ fn clicking_a_reconnecting_server_retries_at_once() {
     assert!(!app.show_join_panel);
     let sent = sent_commands(&mut rx);
     assert!(
-        matches!(sent.as_slice(), [ClientCommand::Connect { uri, .. }] if uri.host == "10.0.0.1"),
+        matches!(sent.as_slice(), [ClientCommand::Connect { uri, .. }] if uri.host() == "10.0.0.1"),
         "{sent:?}"
     );
     assert_eq!(status_of(&app, "10.0.0.1"), ServerStatus::Reconnecting);

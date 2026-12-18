@@ -73,12 +73,13 @@ impl TestServer {
     /// The server's address, pinned to its certificate: with `invite_code` for joining, or
     /// without one for members who already joined.
     pub fn uri(&self, invite_code: Option<String>) -> InviteUri {
-        InviteUri::new(
+        InviteUri::try_new(
             "127.0.0.1",
             self.port(),
             Some(self.server.fingerprint()),
             invite_code,
         )
+        .unwrap()
     }
 
     /// An invite to join as a member, created by `inviter` and usable `uses` times within an

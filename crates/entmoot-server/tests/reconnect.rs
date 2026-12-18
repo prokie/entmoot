@@ -236,7 +236,7 @@ async fn connecting_to_a_silent_server_can_be_cancelled_or_replaced() {
     let client_dir = tempdir().unwrap();
     let (commands, mut updates) = start_client(client_dir.path());
     let connect = |port| ClientCommand::Connect {
-        uri: InviteUri::new("127.0.0.1", port, None, None),
+        uri: InviteUri::try_new("127.0.0.1", port, None, None).unwrap(),
         display_name: "Alice".into(),
     };
 

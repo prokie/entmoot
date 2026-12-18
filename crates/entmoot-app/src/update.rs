@@ -188,7 +188,13 @@ impl EntmootApp {
                 let Some(srv) = self.saved_servers.get(idx) else {
                     return Task::none();
                 };
-                let uri = srv.to_reconnect_uri();
+                let uri = match srv.to_reconnect_uri() {
+                    Ok(uri) => uri,
+                    Err(e) => {
+                        self.error_banner = Some(format!("Invalid saved server address: {e}"));
+                        return Task::none();
+                    }
+                };
                 if let Some(conn) = self
                     .connected
                     .as_ref()
@@ -251,8 +257,15 @@ impl EntmootApp {
                         .iter()
                         .find(|s| s.host == conn.host && s.port == conn.port)
                 {
+                    let uri = match srv.to_reconnect_uri() {
+                        Ok(uri) => uri,
+                        Err(e) => {
+                            self.error_banner = Some(format!("Invalid saved server address: {e}"));
+                            return Task::none();
+                        }
+                    };
                     self.send_cmd(ClientCommand::Connect {
-                        uri: srv.to_reconnect_uri(),
+                        uri,
                         display_name: self.display_name_input.clone(),
                     });
                 }

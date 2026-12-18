@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::Ipv6Addr;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -14,11 +15,28 @@ use crate::cert::{CertFingerprint, InvalidCertFingerprint};
 /// The TLS fingerprint and invite token live in the URL fragment (`#...`) so they are
 /// never leaked to HTTP proxies or referrer headers if pasted into chat/web links.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawInviteUri")]
 pub struct InviteUri {
-    pub host: String,
-    pub port: u16,
-    pub fingerprint: Option<CertFingerprint>,
-    pub invite_code: Option<String>,
+    host: String,
+    port: u16,
+    fingerprint: Option<CertFingerprint>,
+    invite_code: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawInviteUri {
+    host: String,
+    port: u16,
+    fingerprint: Option<CertFingerprint>,
+    invite_code: Option<String>,
+}
+
+impl TryFrom<RawInviteUri> for InviteUri {
+    type Error = InviteUriError;
+
+    fn try_from(raw: RawInviteUri) -> Result<Self, Self::Error> {
+        Self::try_new(raw.host, raw.port, raw.fingerprint, raw.invite_code)
+    }
 }
 
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
@@ -50,34 +68,75 @@ impl From<InvalidCertFingerprint> for InviteUriError {
     }
 }
 
-/// Strips the brackets around an IPv6 literal host, if present.
-fn strip_ipv6_brackets(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host)
+fn normalize_and_validate_host(host: impl Into<String>) -> Result<String, InviteUriError> {
+    let mut host = host.into();
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        inner
+            .parse::<Ipv6Addr>()
+            .map_err(|_| InviteUriError::Parse(format!("invalid IPv6 host '{inner}'")))?;
+        host.pop();
+        host.remove(0);
+        return Ok(host);
+    }
+    if host.is_empty() {
+        return Err(InviteUriError::MissingHost);
+    }
+    if host.contains(':') {
+        host.parse::<Ipv6Addr>()
+            .map_err(|_| InviteUriError::Parse(format!("invalid IPv6 host '{host}'")))?;
+    } else if host.chars().any(|c| {
+        c.is_whitespace() || c.is_control() || matches!(c, '@' | '/' | '?' | '#' | '[' | ']' | '%')
+    }) {
+        return Err(InviteUriError::Parse(format!("invalid host '{host}'")));
+    }
+    Ok(host)
 }
 
 impl InviteUri {
-    /// Builds an invite URI, normalized the way [`FromStr`] would parse its
+    /// Builds and validates an invite URI, normalized the way [`FromStr`] would parse its
     /// [`Display`](fmt::Display) output: brackets around an IPv6 host are stripped and an
     /// empty invite code becomes `None`.
-    pub fn new(
+    pub fn try_new(
         host: impl Into<String>,
         port: u16,
         fingerprint: Option<CertFingerprint>,
         invite_code: Option<String>,
-    ) -> Self {
-        Self {
-            host: strip_ipv6_brackets(&host.into()).to_string(),
+    ) -> Result<Self, InviteUriError> {
+        let host = normalize_and_validate_host(host)?;
+        if port == 0 {
+            return Err(InviteUriError::InvalidPort);
+        }
+        Ok(Self {
+            host,
             port,
             fingerprint,
             invite_code: invite_code.filter(|code| !code.is_empty()),
-        }
+        })
+    }
+
+    /// Server hostname or unbracketed IP literal.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// QUIC UDP port (`1..=65535`).
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Pinned SHA-256 leaf TLS fingerprint, or `None` for WebPKI trust.
+    pub const fn fingerprint(&self) -> Option<CertFingerprint> {
+        self.fingerprint
+    }
+
+    /// Optional invite redemption code.
+    pub fn invite_code(&self) -> Option<&str> {
+        self.invite_code.as_deref()
     }
 
     /// Returns `host:port` formatted properly for both IPv4/hostnames and IPv6 literals.
     pub fn socket_host_port(&self) -> String {
-        if self.host.contains(':') && !self.host.starts_with('[') {
+        if self.host.contains(':') {
             format!("[{}]:{}", self.host, self.port)
         } else {
             format!("{}:{}", self.host, self.port)
@@ -87,13 +146,11 @@ impl InviteUri {
 
 impl fmt::Display for InviteUri {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let host_display = if self.host.contains(':') && !self.host.starts_with('[') {
-            format!("[{}]", self.host)
+        if self.host.contains(':') {
+            write!(f, "entmoot://[{}]", self.host)?;
         } else {
-            self.host.clone()
-        };
-
-        write!(f, "entmoot://{host_display}")?;
+            write!(f, "entmoot://{}", self.host)?;
+        }
         if self.port != DEFAULT_PORT {
             write!(f, ":{}", self.port)?;
         }
@@ -136,9 +193,6 @@ impl FromStr for InviteUri {
             .host_str()
             .filter(|h| !h.is_empty())
             .ok_or(InviteUriError::MissingHost)?;
-        // Strip brackets around IPv6 hosts so callers get the canonical address string.
-        let host = strip_ipv6_brackets(host_raw).to_string();
-
         let port = parsed.port().unwrap_or(DEFAULT_PORT);
         if port == 0 {
             return Err(InviteUriError::InvalidPort);
@@ -170,12 +224,7 @@ impl FromStr for InviteUri {
             }
         }
 
-        Ok(Self {
-            host,
-            port,
-            fingerprint,
-            invite_code,
-        })
+        Self::try_new(host_raw, port, fingerprint, invite_code)
     }
 }
 
@@ -186,12 +235,13 @@ mod tests {
     #[test]
     fn roundtrip_full_invite_uri() {
         let fp = CertFingerprint::from_bytes([7u8; 32]);
-        let uri = InviteUri::new(
+        let uri = InviteUri::try_new(
             "home.example.com",
             4433,
             Some(fp),
             Some("inv_abc123".to_string()),
-        );
+        )
+        .unwrap();
         let serialized = uri.to_string();
         assert!(serialized.starts_with("entmoot://home.example.com#fp="));
         assert!(serialized.ends_with("&invite=inv_abc123"));
@@ -203,7 +253,7 @@ mod tests {
     #[test]
     fn roundtrip_ipv6_and_custom_port() {
         let fp = CertFingerprint::from_bytes([42u8; 32]);
-        let uri = InviteUri::new("::1", 5500, Some(fp), None);
+        let uri = InviteUri::try_new("::1", 5500, Some(fp), None).unwrap();
         let s = uri.to_string();
         assert!(s.starts_with("entmoot://[::1]:5500#fp="));
         let parsed: InviteUri = s.parse().unwrap();
@@ -244,18 +294,31 @@ mod tests {
 
     #[test]
     fn invite_code_with_reserved_characters_roundtrips() {
-        let uri = InviteUri::new("example.com", 4433, None, Some("a&b=c+d %#".to_string()));
+        let uri =
+            InviteUri::try_new("example.com", 4433, None, Some("a&b=c+d %#".to_string())).unwrap();
         let parsed: InviteUri = uri.to_string().parse().unwrap();
         assert_eq!(parsed, uri);
     }
 
     #[test]
-    fn new_normalizes_like_from_str() {
-        let uri = InviteUri::new("[::1]", 4433, None, Some(String::new()));
-        assert_eq!(uri.host, "::1");
-        assert_eq!(uri.invite_code, None);
+    fn try_new_normalizes_and_validates() {
+        let uri = InviteUri::try_new("[::1]", 4433, None, Some(String::new())).unwrap();
+        assert_eq!(uri.host(), "::1");
+        assert_eq!(uri.invite_code(), None);
         let parsed: InviteUri = uri.to_string().parse().unwrap();
         assert_eq!(parsed, uri);
+
+        assert_eq!(
+            InviteUri::try_new("", 4433, None, None),
+            Err(InviteUriError::MissingHost)
+        );
+        assert_eq!(
+            InviteUri::try_new("example.com", 0, None, None),
+            Err(InviteUriError::InvalidPort)
+        );
+        assert!(InviteUri::try_new("user@evil.com", 4433, None, None).is_err());
+        assert!(InviteUri::try_new("evil.com/path", 4433, None, None).is_err());
+        assert!(InviteUri::try_new("[not-ipv6]", 4433, None, None).is_err());
     }
 
     #[test]

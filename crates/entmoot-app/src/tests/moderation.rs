@@ -363,7 +363,7 @@ fn invites_and_bans_lists_both_and_hides_when_we_are_demoted() {
             created_by_user_id: Some("me".into()),
             ..InviteInfo::default()
         },
-        uri: InviteUri::new("10.0.0.1", 4433, None, Some("abcdefghijkl".into())),
+        uri: InviteUri::try_new("10.0.0.1", 4433, None, Some("abcdefghijkl".into())).unwrap(),
     };
     let _ = app.update(core_update(ClientUpdate::InvitesListed(vec![invite])));
     let _ = app.update(core_update(ClientUpdate::BansListed(vec![BanInfo {
@@ -430,7 +430,7 @@ fn an_invite_made_in_invites_and_bans_joins_its_list() {
         }]
     ));
     let _ = app.update(core_update(ClientUpdate::InviteCreated {
-        uri: InviteUri::new("10.0.0.1", 4433, None, Some("inv_abc".into())),
+        uri: InviteUri::try_new("10.0.0.1", 4433, None, Some("inv_abc".into())).unwrap(),
     }));
     // The list is fetched again instead of the invite card showing above the page.
     assert!(matches!(

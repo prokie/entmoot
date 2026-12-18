@@ -1,10 +1,9 @@
 //! Admin actions on the viewed server: removing and banning members, changing roles, and
 //! managing invites and bans.
 
-use entmoot_proto::invite::InviteUri;
 use entmoot_proto::wire::Role;
 
-use super::chat::invite_address;
+use super::chat::build_invite_uri;
 use super::{ActorState, ClientUpdate, ListedInvite};
 
 impl ActorState {
@@ -39,19 +38,19 @@ impl ActorState {
         };
         match conn.session.list_invites().await {
             Ok(resp) => {
-                let (host, port) =
-                    invite_address(&resp.public_host, resp.public_port, &conn.host, conn.port);
                 let invites = resp
                     .invites
                     .into_iter()
-                    .map(|info| ListedInvite {
-                        uri: InviteUri::new(
-                            host.clone(),
-                            port,
+                    .filter_map(|info| {
+                        let uri = build_invite_uri(
+                            &resp.public_host,
+                            resp.public_port,
+                            &conn.host,
+                            conn.port,
                             conn.pinned_fingerprint,
-                            Some(info.code.clone()),
-                        ),
-                        info,
+                            info.code.clone(),
+                        )?;
+                        Some(ListedInvite { uri, info })
                     })
                     .collect();
                 self.update_tx

@@ -98,14 +98,16 @@ pub async fn start(config: ServerConfig) -> anyhow::Result<RunningServer> {
     let endpoint = bind_server_endpoint(config.bind_addr, &tls)?;
     let local_addr = endpoint.local_addr()?;
 
-    let bootstrap_invite_uri = bootstrap_invite.map(|inv| {
-        InviteUri::new(
-            config.public_host.clone(),
-            local_addr.port(),
-            Some(fingerprint),
-            Some(inv.code),
-        )
-    });
+    let bootstrap_invite_uri = bootstrap_invite
+        .map(|inv| {
+            InviteUri::try_new(
+                config.public_host.clone(),
+                local_addr.port(),
+                Some(fingerprint),
+                Some(inv.code),
+            )
+        })
+        .transpose()?;
 
     info!(
         %local_addr,

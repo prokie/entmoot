@@ -107,12 +107,12 @@ async fn main() -> anyhow::Result<()> {
             let invite = db
                 .create_invite(role.into(), None, max_uses, expires_hours * 3600)
                 .await?;
-            let uri = InviteUri::new(
+            let uri = InviteUri::try_new(
                 config.public_host,
                 config.bind_addr.port(),
                 Some(tls.fingerprint),
                 Some(invite.code),
-            );
+            )?;
             println!("{uri}");
         }
         Commands::Fingerprint => {

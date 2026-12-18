@@ -212,7 +212,7 @@ pub(super) struct Reconnect {
 
 impl Reconnect {
     pub(super) fn is(&self, host: &str, port: u16) -> bool {
-        self.uri.host == host && self.uri.port == port
+        self.uri.host() == host && self.uri.port() == port
     }
 }
 
@@ -240,7 +240,7 @@ pub(super) struct PendingConnect {
 
 impl PendingConnect {
     fn is(&self, host: &str, port: u16) -> bool {
-        self.uri.host == host && self.uri.port == port
+        self.uri.host() == host && self.uri.port() == port
     }
 }
 
@@ -311,8 +311,8 @@ async fn reconnect_task(
         attempt += 1;
         update_tx
             .emit(ClientUpdate::Reconnecting {
-                host: uri.host.clone(),
-                port: uri.port,
+                host: uri.host().to_string(),
+                port: uri.port(),
                 attempt,
             })
             .await;
@@ -408,11 +408,15 @@ impl ActorState {
                 .await;
         }
         // A server we are reconnecting to: try again now.
-        if let Some(slot) = self.servers.reconnect_slot(|r| r.is(&uri.host, uri.port)) {
+        if let Some(slot) = self
+            .servers
+            .reconnect_slot(|r| r.is(uri.host(), uri.port()))
+        {
             self.retry_reconnect_now(slot);
             return;
         }
-        let is_target = |conn: &ActiveConnection| conn.host == uri.host && conn.port == uri.port;
+        let is_target =
+            |conn: &ActiveConnection| conn.host == uri.host() && conn.port == uri.port();
         if self.servers.background.as_ref().is_some_and(is_target) {
             self.view_background().await;
             return;
@@ -427,8 +431,8 @@ impl ActorState {
         info!(%target, "connecting to server");
         self.update_tx
             .emit(ClientUpdate::Connecting {
-                host: uri.host.clone(),
-                port: uri.port,
+                host: uri.host().to_string(),
+                port: uri.port(),
             })
             .await;
 
@@ -466,8 +470,8 @@ impl ActorState {
         info!(%target, why, "stopped connecting to the server");
         self.update_tx
             .emit(ClientUpdate::ConnectCancelled {
-                host: pending.uri.host.clone(),
-                port: pending.uri.port,
+                host: pending.uri.host().to_string(),
+                port: pending.uri.port(),
             })
             .await;
     }
@@ -497,12 +501,14 @@ impl ActorState {
                 }
                 // Preserve WebPKI trust (`None`) for CA-signed domains so certificate
                 // renewals do not break reconnect; pin SHA-256 only for TOFU URIs.
-                let pinned_fingerprint = uri.fingerprint.map(|_| server_fingerprint);
+                let pinned_fingerprint = uri.fingerprint().map(|_| server_fingerprint);
                 let server_avatar_hash = session.server_avatar_hash().map(str::to_string);
+                let host = uri.host().to_string();
+                let port = uri.port();
                 self.config.upsert_server(SavedServer {
                     name: server_name.clone(),
-                    host: uri.host.clone(),
-                    port: uri.port,
+                    host: host.clone(),
+                    port,
                     fingerprint: pinned_fingerprint,
                     avatar_hash: server_avatar_hash,
                 });
@@ -510,7 +516,7 @@ impl ActorState {
                     warn!(error = %e, "failed to persist client config");
                 }
 
-                let conn = self.open_connection(session, uri.host, uri.port, pinned_fingerprint);
+                let conn = self.open_connection(session, host, port, pinned_fingerprint);
                 let connected = self.connected_update(&conn, conn.session.initial_users().to_vec());
                 if let Some(prev) = self.servers.viewed.replace(conn) {
                     self.set_aside(prev).await;
@@ -525,8 +531,8 @@ impl ActorState {
                 warn!(%target, error = %e, "failed to connect to server");
                 self.update_tx
                     .emit(ClientUpdate::ConnectFailed {
-                        host: uri.host,
-                        port: uri.port,
+                        host: uri.host().to_string(),
+                        port: uri.port(),
                         reason: failure_reason(&e),
                     })
                     .await;
@@ -855,7 +861,21 @@ impl ActorState {
     async fn connection_lost(&mut self, slot: Slot, conn: ActiveConnection) {
         let server_name = conn.session.server_name().to_string();
         let voice_channel_id = conn.voice.as_ref().map(|v| v.channel_id.clone());
-        let uri = InviteUri::new(conn.host.clone(), conn.port, conn.pinned_fingerprint, None);
+        let uri =
+            match InviteUri::try_new(conn.host.clone(), conn.port, conn.pinned_fingerprint, None) {
+                Ok(uri) => uri,
+                Err(e) => {
+                    error!(
+                        server = %server_name,
+                        host = %conn.host,
+                        port = conn.port,
+                        error = %e,
+                        "cannot build reconnect InviteUri for lost connection"
+                    );
+                    conn.session.close().await;
+                    return;
+                }
+            };
         if slot == Slot::Background && voice_channel_id.is_none() {
             // Kept only for a call that has ended.
             debug!(server = %server_name, "background server without a call closed");
@@ -877,8 +897,8 @@ impl ActorState {
         conn.session.close().await;
         self.update_tx
             .emit(ClientUpdate::ConnectionLost {
-                host: uri.host.clone(),
-                port: uri.port,
+                host: uri.host().to_string(),
+                port: uri.port(),
             })
             .await;
         let reconnect = self.spawn_reconnect(uri, server_name, voice_channel_id, false);
@@ -972,8 +992,8 @@ impl ActorState {
                 // failed one.
                 self.update_tx
                     .emit(ClientUpdate::ConnectFailed {
-                        host: reconnect.uri.host.clone(),
-                        port: reconnect.uri.port,
+                        host: reconnect.uri.host().to_string(),
+                        port: reconnect.uri.port(),
                         reason: failure_reason(&e),
                     })
                     .await;
@@ -989,10 +1009,15 @@ impl ActorState {
         };
         info!(server = %session.server_name(), ?slot, "reconnected to the server");
         let uri = &reconnect.uri;
-        let conn = self.open_connection(session, uri.host.clone(), uri.port, uri.fingerprint);
+        let conn = self.open_connection(
+            session,
+            uri.host().to_string(),
+            uri.port(),
+            uri.fingerprint(),
+        );
         if self
             .config
-            .set_server_avatar(&uri.host, uri.port, conn.server_avatar_hash.clone())
+            .set_server_avatar(uri.host(), uri.port(), conn.server_avatar_hash.clone())
             && let Err(e) = self.save_config().await
         {
             warn!(error = %e, "failed to persist client config");
