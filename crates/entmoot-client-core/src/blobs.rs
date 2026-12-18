@@ -118,17 +118,25 @@ impl BlobTransport {
             }
             blob_stream_response::Result::UploadReady(_) => {}
             other => {
+                let _ = send.reset(0u32.into());
                 return Err(ClientError::UnexpectedResponse(format!(
                     "expected BlobUploadReady, got {other:?}"
                 )));
             }
         }
 
-        let mut buf = vec![0u8; BLOB_CHUNK_BYTES];
+        let buf_len = size.min(BLOB_CHUNK_BYTES as u64).max(1) as usize;
+        let mut buf = vec![0u8; buf_len];
         let mut sent = 0u64;
         while sent < size {
             let want = (size - sent).min(buf.len() as u64) as usize;
-            let n = reader.read(&mut buf[..want]).await?;
+            let n = match reader.read(&mut buf[..want]).await {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = send.reset(0u32.into());
+                    return Err(e.into());
+                }
+            };
             if n == 0 {
                 let _ = send.reset(0u32.into());
                 return Err(ClientError::Io(io::Error::new(
@@ -136,14 +144,21 @@ impl BlobTransport {
                     "the file is shorter than its announced size",
                 )));
             }
-            if let Err(e) = send.write_all(&buf[..n]).await {
-                // A server that refuses mid-upload stops the stream and says why.
-                return Err(
-                    match Self::read_response(&mut recv, RESPONSE_TIMEOUT).await {
-                        Err(rejected @ ClientError::ServerRejected { .. }) => rejected,
-                        _ => e.into(),
-                    },
-                );
+            match timeout(IDLE_TIMEOUT, send.write_all(&buf[..n])).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    // A server that refuses mid-upload stops the stream and says why.
+                    return Err(
+                        match Self::read_response(&mut recv, RESPONSE_TIMEOUT).await {
+                            Err(rejected @ ClientError::ServerRejected { .. }) => rejected,
+                            _ => e.into(),
+                        },
+                    );
+                }
+                Err(_) => {
+                    let _ = send.reset(0u32.into());
+                    return Err(ClientError::Timeout("blob upload write"));
+                }
             }
             sent += n as u64;
             on_progress(sent);
