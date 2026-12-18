@@ -20,6 +20,7 @@ pipewire.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+tokio.workspace = true
 windows = { version = "0.101.0", features = [
     "Foundation",
     "Graphics_Capture",

@@ -48,6 +48,9 @@ use crate::{PixelFormat, VideoFrame};
 const PW_DEVICE_PREFIX: &str = "pw:";
 const V4L2_DEVICE_PREFIX: &str = "v4l2:";
 
+/// How long [`enumerate_pipewire_cameras`] waits for the PipeWire daemon to list its nodes.
+const ENUMERATION_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Enumerates webcam devices via PipeWire (`Video/Source`), falling back to V4L2 `/dev/video*`.
 pub fn list_webcam_devices() -> Result<Vec<WebcamDeviceInfo>, CaptureError> {
     if let Ok(pw_cams) = list_pipewire_cameras()
@@ -167,24 +170,52 @@ fn enumerate_pipewire_cameras() -> Result<Vec<WebcamDeviceInfo>, CaptureError> {
         .get_registry()
         .map_err(|e| CaptureError::Backend(format!("PipeWire get_registry failed: {e}")))?;
 
-    let done = Rc::new(Cell::new(false));
+    let progress = Rc::new(Cell::new(Enumeration::Running));
     let devices: Rc<RefCell<Vec<WebcamDeviceInfo>>> = Rc::new(RefCell::new(Vec::new()));
 
     let pending = core
         .sync(0)
         .map_err(|e| CaptureError::Backend(format!("PipeWire core.sync failed: {e}")))?;
 
-    let done_clone = Rc::clone(&done);
-    let loop_clone = mainloop.clone();
+    let on_done = Rc::clone(&progress);
+    let quit_on_done = mainloop.clone();
+    let on_error = Rc::clone(&progress);
+    let quit_on_error = mainloop.clone();
     let _core_listener = core
         .add_listener_local()
         .done(move |id, seq| {
             if id == pw::core::PW_ID_CORE && seq == pending {
-                done_clone.set(true);
-                loop_clone.quit();
+                on_done.set(Enumeration::Done);
+                quit_on_done.quit();
+            }
+        })
+        .error(move |id, _seq, res, message| {
+            // An error on the core itself means the connection is gone, and `done` never comes.
+            if id == pw::core::PW_ID_CORE {
+                warn!(
+                    code = res,
+                    error = message,
+                    "PipeWire daemon failed while listing cameras"
+                );
+                on_error.set(Enumeration::Failed);
+                quit_on_error.quit();
             }
         })
         .register();
+
+    // Without this, a daemon that never answers would hang every caller listing devices.
+    let on_timeout = Rc::clone(&progress);
+    let quit_on_timeout = mainloop.clone();
+    let timeout = mainloop.loop_().add_timer(move |_expirations| {
+        if on_timeout.get() == Enumeration::Running {
+            on_timeout.set(Enumeration::TimedOut);
+        }
+        quit_on_timeout.quit();
+    });
+    timeout
+        .update_timer(Some(ENUMERATION_TIMEOUT), None)
+        .into_result()
+        .map_err(|e| CaptureError::Backend(format!("PipeWire timer setup failed: {e}")))?;
 
     let devices_clone = Rc::clone(&devices);
     let _reg_listener = registry
@@ -217,8 +248,25 @@ fn enumerate_pipewire_cameras() -> Result<Vec<WebcamDeviceInfo>, CaptureError> {
         })
         .register();
 
-    while !done.get() {
+    while progress.get() == Enumeration::Running {
         mainloop.run();
+    }
+    match progress.get() {
+        Enumeration::Running | Enumeration::Done => {}
+        Enumeration::Failed => {
+            return Err(CaptureError::Backend(
+                "PipeWire daemon failed while listing cameras".into(),
+            ));
+        }
+        Enumeration::TimedOut => {
+            warn!(
+                timeout = ?ENUMERATION_TIMEOUT,
+                "PipeWire daemon didn't list its cameras in time"
+            );
+            return Err(CaptureError::Backend(
+                "timed out listing PipeWire cameras".into(),
+            ));
+        }
     }
 
     let mut result = devices.borrow().clone();
@@ -226,11 +274,21 @@ fn enumerate_pipewire_cameras() -> Result<Vec<WebcamDeviceInfo>, CaptureError> {
     Ok(result)
 }
 
+/// How far [`enumerate_pipewire_cameras`] has got.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Enumeration {
+    Running,
+    Done,
+    Failed,
+    TimedOut,
+}
+
 enum PwCamCommand {
     Quit,
 }
 
-type PwCamReady = Result<(pw::channel::Sender<PwCamCommand>, u32, u32), String>;
+/// The negotiated size, or why the stream didn't start.
+type PwCamReady = Result<(u32, u32), String>;
 
 struct PwCameraStopHandle {
     cmd_tx: pw::channel::Sender<PwCamCommand>,
@@ -268,19 +326,19 @@ async fn start_pipewire_camera(
         .unwrap_or_else(|| "PipeWire Camera".to_string());
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<PwCamReady>(1);
+    // Made here rather than on the capture thread so a startup that times out can still stop it.
+    let (cmd_tx, cmd_rx) = pw::channel::channel::<PwCamCommand>();
 
     let thread = thread::Builder::new()
         .name("entmoot-pw-webcam".to_string())
         .spawn(move || {
-            run_pipewire_camera_loop(
-                pw_fd,
-                target_node,
-                target_w,
-                target_h,
-                target_fps,
-                thread_slot,
-                ready_tx,
-            );
+            let request = PwCamRequest {
+                node: target_node,
+                width: target_w,
+                height: target_h,
+                fps: target_fps,
+            };
+            run_pipewire_camera_loop(pw_fd, request, thread_slot, ready_tx, cmd_rx);
         })
         .map_err(|e| {
             CaptureError::Backend(format!("failed to spawn PipeWire webcam thread: {e}"))
@@ -290,7 +348,7 @@ async fn start_pipewire_camera(
         .await
         .map_err(|_| CaptureError::Backend("PipeWire webcam startup join failed".into()))?;
 
-    let (cmd_tx, width, height) = match ready {
+    let (width, height) = match ready {
         Ok(Ok(v)) => v,
         Ok(Err(msg)) => {
             let _ = thread.join();
@@ -298,6 +356,9 @@ async fn start_pipewire_camera(
         }
         Err(_) => {
             slot.close();
+            // The thread may still be running its main loop: stop it rather than leak it, along
+            // with the camera. It exits on its own; joining here could block.
+            let _ = cmd_tx.send(PwCamCommand::Quit);
             return Err(CaptureError::Backend(
                 "timed out waiting for PipeWire webcam format negotiation".into(),
             ));
@@ -338,19 +399,31 @@ struct PwCamState {
     height: u32,
     started_at: Instant,
     ready_tx: Option<mpsc::SyncSender<PwCamReady>>,
-    cmd_tx: Option<pw::channel::Sender<PwCamCommand>>,
     unsupported_warned: bool,
+}
+
+/// The camera and format [`run_pipewire_camera_loop`] asks PipeWire for.
+struct PwCamRequest {
+    /// The node to connect to, or `None` for the default camera.
+    node: Option<String>,
+    width: u32,
+    height: u32,
+    fps: u32,
 }
 
 fn run_pipewire_camera_loop(
     pw_fd: Option<OwnedFd>,
-    target_node: Option<String>,
-    target_w: u32,
-    target_h: u32,
-    target_fps: u32,
+    request: PwCamRequest,
     slot: LatestCaptureSlot,
     ready_tx: mpsc::SyncSender<PwCamReady>,
+    cmd_rx: pw::channel::Receiver<PwCamCommand>,
 ) {
+    let PwCamRequest {
+        node: target_node,
+        width: target_w,
+        height: target_h,
+        fps: target_fps,
+    } = request;
     let mainloop = match pw::main_loop::MainLoopRc::new(None) {
         Ok(m) => m,
         Err(e) => {
@@ -377,7 +450,6 @@ fn run_pipewire_camera_loop(
         }
     };
 
-    let (cmd_tx, cmd_rx) = pw::channel::channel::<PwCamCommand>();
     let quit_loop = mainloop.clone();
     let _cmd_attach = cmd_rx.attach(mainloop.loop_(), move |cmd| match cmd {
         PwCamCommand::Quit => quit_loop.quit(),
@@ -408,7 +480,6 @@ fn run_pipewire_camera_loop(
         height: target_h,
         started_at: Instant::now(),
         ready_tx: Some(ready_tx),
-        cmd_tx: Some(cmd_tx),
         unsupported_warned: false,
     };
 
@@ -463,8 +534,8 @@ fn run_pipewire_camera_loop(
                 }
             }
 
-            if let (Some(tx), Some(cmd_tx)) = (state.ready_tx.take(), state.cmd_tx.take()) {
-                let _ = tx.send(Ok((cmd_tx, state.width, state.height)));
+            if let Some(tx) = state.ready_tx.take() {
+                let _ = tx.send(Ok((state.width, state.height)));
             }
         })
         .process(|stream, state| {

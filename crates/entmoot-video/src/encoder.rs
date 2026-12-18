@@ -34,7 +34,7 @@ pub struct VideoEncoderConfig {
     pub fps_num: u32,
     /// Target average bitrate in kbps (e.g. `12_000` for 1080p60, `22_000` for 1440p60).
     pub bitrate_kbps: u32,
-    /// Keyframe interval in seconds (default `2` seconds).
+    /// Keyframe interval in seconds (`1..=60`, default `2` seconds).
     pub gop_secs: u32,
     /// Request 4:4:4 chroma subsampling for razor-sharp desktop text where supported.
     pub chroma_444: bool,
@@ -117,6 +117,10 @@ impl VideoEncoderConfig {
             return Err(VideoError::InvalidConfig(
                 "bitrate_kbps must be 200..=150_000",
             ));
+        }
+        // Also keeps the keyframe interval in frames (`fps_num * gop_secs`) within `c_int`.
+        if !(1..=60).contains(&self.gop_secs) {
+            return Err(VideoError::InvalidConfig("gop_secs must be 1..=60"));
         }
         Ok(())
     }
@@ -515,7 +519,7 @@ impl FfmpegVideoEncoder {
         }
 
         let mut ctx = AvCodecContext::alloc(codec_ptr)?;
-        let gop_frames = (cfg.fps_num * cfg.gop_secs.max(1)) as c_int;
+        let gop_frames = (cfg.fps_num * cfg.gop_secs) as c_int;
         let bit_rate = i64::from(cfg.bitrate_kbps) * 1_000;
 
         {
@@ -1265,6 +1269,28 @@ mod tests {
         assert!(pending.is_empty());
         // Unknown frame: derived from the codec pts (frame 60 at 60 fps is 1 s).
         assert_eq!(packet_capture_pts_us(&mut pending, 60, 60), 1_000_000);
+    }
+
+    #[test]
+    fn keyframe_intervals_outside_one_to_sixty_seconds_are_refused() {
+        for gop_secs in [0, 61, u32::MAX] {
+            let cfg = VideoEncoderConfig {
+                gop_secs,
+                ..VideoEncoderConfig::preset_1440p120(VideoCodecId::H264)
+            };
+            assert!(
+                matches!(
+                    FfmpegVideoEncoder::open(cfg),
+                    Err(VideoError::InvalidConfig(_))
+                ),
+                "gop_secs {gop_secs}"
+            );
+        }
+        let longest = VideoEncoderConfig {
+            gop_secs: 60,
+            ..VideoEncoderConfig::preset_1440p120(VideoCodecId::H264)
+        };
+        assert!(longest.validate().is_ok());
     }
 }
 

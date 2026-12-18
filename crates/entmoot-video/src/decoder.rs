@@ -16,6 +16,14 @@ use crate::probe::DecoderBackendKind;
 use crate::swscale::{SwsConverter, SwsPlanes, SwsPlanesMut};
 use crate::{PixelFormat, VideoError, VideoFrame};
 
+/// Largest picture, in pixels, that a decoder accepts: the encoder's 7680×4320 limit, with room
+/// for the rows and columns hardware encoders pad it with (AV1 on AMD rounds heights up to a
+/// multiple of 64).
+///
+/// The SFU forwards streams without looking inside them, so without a limit a publisher could
+/// make every viewer allocate frames of any size the codec allows, up to about 16k × 16k.
+const MAX_DECODED_PIXELS: i64 = 8192 * 4352;
+
 /// Abstract low-latency video decoder seam (Stage 1: FFmpeg `libavcodec`; Stage 2: Vulkan Video).
 ///
 /// Implementations always emit tightly packed [`PixelFormat::Nv12`] frames so the UI's `wgpu`
@@ -221,6 +229,7 @@ impl FfmpegVideoDecoder {
     ) -> Result<Self, VideoError> {
         let mut ctx = AvCodecContext::alloc(codec_ptr)?;
         ctx.as_mut().hw_device_ctx = dev.clone_raw_ref()?;
+        ctx.as_mut().max_pixels = MAX_DECODED_PIXELS;
         // Use single-threaded low-delay mode for hardware decode to keep frame latency at 0.
         ctx.as_mut().thread_count = 1;
         ctx.as_mut().flags |= raw::AV_CODEC_FLAG_LOW_DELAY as c_int;
@@ -299,6 +308,8 @@ impl FfmpegVideoDecoder {
         }
 
         let mut ctx = AvCodecContext::alloc(codec_ptr)?;
+        // `libdav1d` takes this as its frame size limit too.
+        ctx.as_mut().max_pixels = MAX_DECODED_PIXELS;
         // Slice-only threading + low-delay flag avoids the 2-3 frame buffering lag introduced
         // by FFmpeg's default frame-level threading on live zero-B-frame streams.
         ctx.as_mut().thread_count = 4;
@@ -338,6 +349,25 @@ impl FfmpegVideoDecoder {
             pending_reopen: false,
             unrecognized_options,
         })
+    }
+
+    /// Opens a fresh decoder to continue `self`'s stream at a new resolution: in hardware again
+    /// if possible, else in software.
+    ///
+    /// Falling back matters: the viewer keeps its decoder for as long as the codec stays the
+    /// same, so a hardware decoder that can't be reopened would fail every later keyframe, and
+    /// each failure asks the publisher for yet another one.
+    fn reopen(&self) -> Result<Self, VideoError> {
+        let mut fresh = Self::try_open_hw(self.codec).or_else(|e| {
+            warn!(
+                codec = ?self.codec,
+                error = %e,
+                "failed to reopen hardware video decoder; decoding in software"
+            );
+            Self::open_software(self.codec)
+        })?;
+        fresh.display_override = self.display_override;
+        Ok(fresh)
     }
 
     /// Appends every frame the decoder has ready to `out`.
@@ -449,17 +479,14 @@ impl VideoDecoder for FfmpegVideoDecoder {
             // Reopen the hardware decoder BEFORE feeding a keyframe at a new resolution.
             // Reusing an open VA-API / D3D11VA context across a resolution change can decode into
             // a stale smaller surface pool or corrupt reference surfaces / GPU VCN state.
-            let display_override = self.display_override;
             self.raw_frame.unref();
             self.sw_frame.unref();
-            let mut fresh = Self::try_open_hw(self.codec)?;
-            fresh.display_override = display_override;
-            *self = fresh;
+            *self = self.reopen()?;
             info!(
                 codec = ?self.codec,
                 backend = %self.backend,
                 size = ?self.display_override,
-                "reopened hardware decoder for resolution change"
+                "reopened video decoder for resolution change"
             );
         }
 
@@ -488,9 +515,7 @@ impl VideoDecoder for FfmpegVideoDecoder {
                 backend = %self.backend,
                 "hardware decoder kept its frame pool across a resolution change; reopening"
             );
-            let display_override = self.display_override;
-            let mut fresh = Self::try_open_hw(self.codec)?;
-            fresh.display_override = display_override;
+            let fresh = self.reopen()?;
             // SAFETY: Valid open decoder context; `self.packet` still holds this packet.
             let rc = unsafe { raw::avcodec_send_packet(fresh.ctx.as_ptr(), self.packet.as_ptr()) };
             self.packet.unref();
@@ -640,6 +665,39 @@ fn hw_av1_cache(backend: DecoderBackendKind) -> Option<&'static OnceLock<bool>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{FfmpegVideoEncoder, VideoEncoder, VideoEncoderConfig};
+
+    /// The encoder can't make a stream over the limit, so the test lowers a decoder's limit
+    /// below a small stream's size instead: FFmpeg checks it as the stream sets its size.
+    #[test]
+    fn decoder_refuses_pictures_over_its_pixel_limit() {
+        let cfg = VideoEncoderConfig {
+            width: 320,
+            height: 180,
+            prefer_hardware: false,
+            ..VideoEncoderConfig::preset_1080p60(VideoCodecId::H264)
+        };
+        let Ok(mut enc) = FfmpegVideoEncoder::open(cfg) else {
+            return;
+        };
+        let mut packets = Vec::new();
+        enc.encode(&VideoFrame::new_bgra(320, 180, 0), &mut packets)
+            .expect("encode");
+        let keyframe = packets.first().expect("a keyframe");
+
+        let decoded_frames = |max_pixels: Option<i64>| {
+            let mut dec = FfmpegVideoDecoder::open(VideoCodecId::H264, false).expect("decoder");
+            assert_eq!(dec.ctx.as_mut().max_pixels, MAX_DECODED_PIXELS);
+            if let Some(max_pixels) = max_pixels {
+                dec.ctx.as_mut().max_pixels = max_pixels;
+            }
+            let mut out = Vec::new();
+            let _ = dec.decode(&keyframe.data, keyframe.pts_us, &mut out);
+            out.len()
+        };
+        assert_eq!(decoded_frames(None), 1);
+        assert_eq!(decoded_frames(Some(320 * 180 - 1)), 0);
+    }
 
     #[test]
     fn av1_decoder_with_prefer_hardware_decodes_keyframe_or_falls_back_to_software() {

@@ -484,6 +484,8 @@ pub fn capture_target_thumbnails(
 }
 
 /// Starts a native OS screen or window capture session.
+///
+/// Must be called from within a Tokio runtime.
 pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<VideoCaptureStream, CaptureError> {
     #[cfg(target_os = "linux")]
     {
@@ -491,7 +493,13 @@ pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<VideoCaptureStre
     }
     #[cfg(target_os = "windows")]
     {
-        windows_wgc::start_screen_capture(cfg)
+        // Starting waits up to seconds for the capture thread, which mustn't hold up a runtime
+        // worker.
+        tokio::task::spawn_blocking(move || windows_wgc::start_screen_capture(cfg))
+            .await
+            .map_err(|e| {
+                CaptureError::Backend(format!("screen capture startup task failed: {e}"))
+            })?
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
@@ -525,6 +533,8 @@ pub fn list_webcam_devices() -> Result<Vec<WebcamDeviceInfo>, CaptureError> {
 /// - **Windows**: Opens the selected (or first) camera with Media Foundation `IMFSourceReader`.
 /// - **Linux**: Uses the XDG Desktop Portal `Camera` interface + PipeWire stream, falling back
 ///   to direct PipeWire or V4L2 when no camera portal is present (user cancellation is respected).
+///
+/// Must be called from within a Tokio runtime.
 pub async fn start_webcam_capture(cfg: WebcamConfig) -> Result<VideoCaptureStream, CaptureError> {
     #[cfg(target_os = "linux")]
     {
@@ -532,7 +542,10 @@ pub async fn start_webcam_capture(cfg: WebcamConfig) -> Result<VideoCaptureStrea
     }
     #[cfg(target_os = "windows")]
     {
-        windows_mf::start_webcam_capture(cfg)
+        // As for screen capture: starting waits up to seconds for the camera.
+        tokio::task::spawn_blocking(move || windows_mf::start_webcam_capture(cfg))
+            .await
+            .map_err(|e| CaptureError::Backend(format!("webcam startup task failed: {e}")))?
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {

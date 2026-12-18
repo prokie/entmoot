@@ -44,7 +44,8 @@ enum PwVideoCommand {
     Quit,
 }
 
-type PwReadyResult = Result<(pw::channel::Sender<PwVideoCommand>, u32, u32), String>;
+/// The negotiated size, or why the stream didn't start.
+type PwReadyResult = Result<(u32, u32), String>;
 
 struct LinuxPortalStopHandle {
     cmd_tx: pw::channel::Sender<PwVideoCommand>,
@@ -157,6 +158,8 @@ pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStr
     let target_fps = cfg.target_fps.clamp(1, 240);
 
     let (ready_tx, ready_rx) = mpsc::sync_channel::<PwReadyResult>(1);
+    // Made here rather than on the capture thread so a startup that times out can still stop it.
+    let (cmd_tx, cmd_rx) = pw::channel::channel::<PwVideoCommand>();
 
     let thread = thread::Builder::new()
         .name("entmoot-pw-video-cap".to_string())
@@ -168,6 +171,7 @@ pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStr
                 portal_size,
                 thread_slot,
                 ready_tx,
+                cmd_rx,
             );
         })
         .map_err(|e| {
@@ -181,7 +185,7 @@ pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStr
         .await
         .map_err(|_| CaptureError::Backend("PipeWire video startup join failed".into()))?;
 
-    let (cmd_tx, width, height) = match ready {
+    let (width, height) = match ready {
         Ok(Ok(v)) => v,
         Ok(Err(msg)) => {
             let _ = session.close().await;
@@ -190,6 +194,9 @@ pub async fn start_screen_capture(cfg: CaptureConfig) -> Result<ScreenCaptureStr
         }
         Err(_) => {
             slot.close();
+            // The thread may still be running its main loop: stop it rather than leak it, along
+            // with its PipeWire connection. It exits on its own; joining here could block.
+            let _ = cmd_tx.send(PwVideoCommand::Quit);
             let _ = session.close().await;
             return Err(CaptureError::Backend(
                 "timed out waiting for PipeWire screencast format negotiation".into(),
@@ -243,7 +250,6 @@ struct PwVideoState {
     height: u32,
     started_at: Instant,
     ready_tx: Option<mpsc::SyncSender<PwReadyResult>>,
-    cmd_tx: Option<pw::channel::Sender<PwVideoCommand>>,
     unsupported_warned: bool,
 }
 
@@ -254,6 +260,7 @@ fn run_pipewire_video_loop(
     portal_size: Option<(i32, i32)>,
     slot: LatestCaptureSlot,
     ready_tx: mpsc::SyncSender<PwReadyResult>,
+    cmd_rx: pw::channel::Receiver<PwVideoCommand>,
 ) {
     let mainloop = match pw::main_loop::MainLoopRc::new(None) {
         Ok(m) => m,
@@ -277,7 +284,6 @@ fn run_pipewire_video_loop(
         }
     };
 
-    let (cmd_tx, cmd_rx) = pw::channel::channel::<PwVideoCommand>();
     let quit_loop = mainloop.clone();
     let _cmd_attach = cmd_rx.attach(mainloop.loop_(), move |cmd| match cmd {
         PwVideoCommand::Quit => quit_loop.quit(),
@@ -315,7 +321,6 @@ fn run_pipewire_video_loop(
         height: init_h,
         started_at: Instant::now(),
         ready_tx: Some(ready_tx),
-        cmd_tx: Some(cmd_tx),
         unsupported_warned: false,
     };
 
@@ -374,8 +379,8 @@ fn run_pipewire_video_loop(
                 }
             }
 
-            if let (Some(tx), Some(cmd_tx)) = (state.ready_tx.take(), state.cmd_tx.take()) {
-                let _ = tx.send(Ok((cmd_tx, state.width, state.height)));
+            if let Some(tx) = state.ready_tx.take() {
+                let _ = tx.send(Ok((state.width, state.height)));
             }
         })
         .process(|stream, state| {

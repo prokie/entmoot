@@ -13,22 +13,22 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFMediaType,
-    IMFSample, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+    IMF2DBuffer, IMF2DBuffer2, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource,
+    IMFMediaType, IMFSample, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_MT_DEFAULT_STRIDE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
     MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-    MF_SOURCE_READERF_ERROR, MF_VERSION, MFCreateAttributes, MFCreateMediaType,
-    MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video, MFSTARTUP_LITE,
-    MFShutdown, MFStartup, MFVideoFormat_I420, MFVideoFormat_MJPG, MFVideoFormat_NV12,
-    MFVideoFormat_RGB32, MFVideoFormat_YUY2,
+    MF_SOURCE_READERF_ERROR, MF_VERSION, MF2DBuffer_LockFlags_Read, MFCreateAttributes,
+    MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources, MFMediaType_Video,
+    MFSTARTUP_LITE, MFShutdown, MFStartup, MFVideoFormat_I420, MFVideoFormat_MJPG,
+    MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoFormat_YUY2,
 };
 use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
-use windows::core::{GUID, Interface, PWSTR};
+use windows::core::{AgileReference, GUID, Interface, PWSTR};
 
 use super::{
     CaptureError, CaptureSessionInfo, CaptureStopHandle, LatestCaptureSlot, VideoCaptureStream,
@@ -174,9 +174,16 @@ impl Drop for MfDeviceList {
     }
 }
 
+/// Longest wait for the capture thread to end when stopping. It normally ends within a frame.
+const STOP_TIMEOUT: Duration = Duration::from_secs(2);
+
 struct MfWebcamStopHandle {
     stop_flag: Arc<AtomicBool>,
     slot: LatestCaptureSlot,
+    /// The camera, which stopping shuts down: the capture thread may be blocked in `ReadSample`,
+    /// waiting for a frame that a camera that stopped delivering never sends. `None` if it
+    /// couldn't be shared with this thread.
+    camera: Option<AgileReference<IMFMediaSource>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -186,11 +193,53 @@ impl Drop for MfWebcamStopHandle {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         self.slot.close();
+        if let Some(camera) = self.camera.take() {
+            shut_down_camera(camera);
+        }
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            join_within_stop_timeout(handle);
         }
         info!("stopped Windows Media Foundation webcam capture");
     }
+}
+
+/// Shuts `camera` down from the calling thread, which makes a pending `ReadSample` return.
+fn shut_down_camera(camera: AgileReference<IMFMediaSource>) {
+    let Ok(_com) = ComGuard::init() else {
+        return;
+    };
+    match camera.resolve() {
+        Ok(source) => {
+            // SAFETY: `source` was resolved for this thread's apartment. The capture thread's
+            // own `Shutdown` afterwards fails harmlessly.
+            let _ = unsafe { source.Shutdown() };
+        }
+        Err(e) => debug!(error = %e, "can't reach the webcam to shut it down"),
+    }
+    // Released while COM is still initialized on this thread.
+    drop(camera);
+}
+
+/// Joins `handle` if its thread ends within [`STOP_TIMEOUT`]; otherwise leaves the thread to
+/// end on its own, so that stopping never hangs.
+fn join_within_stop_timeout(handle: JoinHandle<()>) {
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            warn!("webcam capture thread didn't stop in time; leaving it to end on its own");
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
+
+/// What the capture thread reports once the camera is set up.
+struct MfReady {
+    width: u32,
+    height: u32,
+    label: String,
+    camera: Option<AgileReference<IMFMediaSource>>,
 }
 
 /// Enumerates video capture (webcam) devices registered with Windows Media Foundation.
@@ -229,7 +278,7 @@ pub fn start_webcam_capture(cfg: WebcamConfig) -> Result<VideoCaptureStream, Cap
     let stop_flag = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop_flag);
 
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(u32, u32, String), CaptureError>>(1);
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<MfReady, CaptureError>>(1);
 
     let thread = thread::Builder::new()
         .name("entmoot-mf-webcam".to_string())
@@ -240,8 +289,13 @@ pub fn start_webcam_capture(cfg: WebcamConfig) -> Result<VideoCaptureStream, Cap
             CaptureError::Backend(format!("failed to spawn Media Foundation thread: {e}"))
         })?;
 
-    let (width, height, label) = match ready_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(info)) => info,
+    let MfReady {
+        width,
+        height,
+        label,
+        camera,
+    } = match ready_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(ready)) => ready,
         Ok(Err(e)) => {
             stop_flag.store(true, Ordering::Relaxed);
             slot.close();
@@ -279,6 +333,7 @@ pub fn start_webcam_capture(cfg: WebcamConfig) -> Result<VideoCaptureStream, Cap
         Box::new(MfWebcamStopHandle {
             stop_flag,
             slot,
+            camera,
             thread: Some(thread),
         }),
     ))
@@ -296,7 +351,7 @@ fn run_mf_webcam_loop(
     cfg: WebcamConfig,
     slot: LatestCaptureSlot,
     stop_flag: Arc<AtomicBool>,
-    ready_tx: mpsc::SyncSender<Result<(u32, u32, String), CaptureError>>,
+    ready_tx: mpsc::SyncSender<Result<MfReady, CaptureError>>,
 ) {
     let setup = (|| -> Result<_, CaptureError> {
         let com = ComGuard::init()?;
@@ -371,9 +426,17 @@ fn run_mf_webcam_loop(
         Ok((com, mf, source, reader, active_fmt, friendly_name))
     })();
 
-    let (_com, _mf, source, reader, mut active_fmt, friendly_name) = match setup {
+    let (_com, _mf, source, reader, active_fmt, friendly_name) = match setup {
         Ok(v) => {
-            let _ = ready_tx.send(Ok((v.4.raw_width, v.4.raw_height, v.5.clone())));
+            let camera = AgileReference::new(&v.2)
+                .inspect_err(|e| debug!(error = %e, "can't share the webcam for stopping it"))
+                .ok();
+            let _ = ready_tx.send(Ok(MfReady {
+                width: v.4.raw_width,
+                height: v.4.raw_height,
+                label: v.5.clone(),
+                camera,
+            }));
             v
         }
         Err(e) => {
@@ -393,6 +456,9 @@ fn run_mf_webcam_loop(
         "negotiated Media Foundation webcam format"
     );
 
+    // `None` while the camera's current format is unknown: its frames are then dropped, since
+    // reading them with a stale size or layout would misplace every row.
+    let mut active_fmt = Some(active_fmt);
     let started_at = Instant::now();
     while !stop_flag.load(Ordering::Relaxed) {
         let mut flags = 0u32;
@@ -408,20 +474,35 @@ fn run_mf_webcam_loop(
             )
         };
         if let Err(e) = hr {
-            warn!(camera = %friendly_name, error = %e, "Media Foundation ReadSample failed");
+            // Stopping shuts the camera down, which fails a pending `ReadSample`.
+            if !stop_flag.load(Ordering::Relaxed) {
+                warn!(camera = %friendly_name, error = %e, "Media Foundation ReadSample failed");
+            }
             break;
         }
-        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0
-            && let Ok(updated) = read_current_media_format(&reader)
-        {
-            debug!(
-                camera = %friendly_name,
-                width = updated.raw_width,
-                height = updated.raw_height,
-                format = ?updated.format,
-                "Media Foundation webcam format changed"
-            );
-            active_fmt = updated;
+        if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+            active_fmt = match read_current_media_format(&reader) {
+                Ok(updated) => {
+                    debug!(
+                        camera = %friendly_name,
+                        width = updated.raw_width,
+                        height = updated.raw_height,
+                        format = ?updated.format,
+                        "Media Foundation webcam format changed"
+                    );
+                    Some(updated)
+                }
+                Err(e) => {
+                    warn!(
+                        camera = %friendly_name,
+                        error = %e,
+                        "can't read the webcam's new format; dropping its frames until it can"
+                    );
+                    None
+                }
+            };
+        } else if active_fmt.is_none() {
+            active_fmt = read_current_media_format(&reader).ok();
         }
         if (flags & (MF_SOURCE_READERF_ERROR.0 as u32 | MF_SOURCE_READERF_ENDOFSTREAM.0 as u32))
             != 0
@@ -432,9 +513,9 @@ fn run_mf_webcam_loop(
         if stop_flag.load(Ordering::Relaxed) {
             break;
         }
-        if let Some(sample) = sample {
+        if let (Some(sample), Some(format)) = (sample, active_fmt) {
             let pts_us = started_at.elapsed().as_micros() as u64;
-            if let Some(frame) = extract_sample_frame(&sample, active_fmt, pts_us) {
+            if let Some(frame) = extract_sample_frame(&sample, format, pts_us) {
                 slot.push(frame);
             }
         }
@@ -661,22 +742,44 @@ fn extract_sample_frame(
     let buffer = unsafe { sample.ConvertToContiguousBuffer() }.ok()?;
     let (w, h) = normalize_even_dimensions(active.raw_width, active.raw_height)?;
 
-    if let Ok(buf2d) = buffer.cast::<IMF2DBuffer>() {
+    // A 2-D buffer reports its own row pitch, which can differ from the media type's, and how
+    // long it is, so that every read can be checked against it.
+    if let Ok(buf2d) = buffer.cast::<IMF2DBuffer2>() {
         let mut scanline0: *mut u8 = std::ptr::null_mut();
         let mut pitch: i32 = 0;
-        if unsafe { buf2d.Lock2D(&mut scanline0, &mut pitch) }.is_ok() {
+        let mut start: *mut u8 = std::ptr::null_mut();
+        let mut len = 0u32;
+        // SAFETY: All four are valid out-pointers. The buffer stays locked until `_guard` drops.
+        let locked = unsafe {
+            buf2d.Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut scanline0,
+                &mut pitch,
+                &mut start,
+                &mut len,
+            )
+        };
+        if locked.is_ok() {
             let _guard = Lock2dGuard { buf: &buf2d };
-            if !scanline0.is_null() && pitch != 0 {
-                return extract_2d_locked(
-                    scanline0,
-                    pitch,
-                    w,
-                    h,
-                    active.raw_height,
-                    active.format,
-                    pts_us,
-                );
+            if start.is_null() || len == 0 || pitch == 0 {
+                return None;
             }
+            // Only RGB images are stored bottom-up.
+            if pitch < 0 && active.format != MfOutputFormat::Rgb32 {
+                return None;
+            }
+            // SAFETY: `Lock2DSize` made `len` bytes from `start` readable until `Unlock2D`.
+            let locked = unsafe { std::slice::from_raw_parts(start, len as usize) };
+            let bytes = from_first_row(locked, scanline0, pitch, active.raw_height)?;
+            return extract_contiguous_bytes(
+                bytes,
+                pitch,
+                w,
+                h,
+                active.raw_height,
+                active.format,
+                pts_us,
+            );
         }
     }
 
@@ -700,128 +803,18 @@ fn extract_sample_frame(
     )
 }
 
-/// Copies a frame from an `IMF2DBuffer::Lock2D` mapping where `scanline0` already points to row 0
-/// and `pitch` may be negative for bottom-up RGB32 surfaces.
-fn extract_2d_locked(
-    scanline0: *const u8,
-    pitch: i32,
-    width: u32,
-    height: u32,
-    raw_height: u32,
-    format: MfOutputFormat,
-    pts_us: u64,
-) -> Option<VideoFrame> {
-    let w = width as usize;
-    let h = height as usize;
-    let raw_h = raw_height as usize;
-    let abs_pitch = pitch.unsigned_abs() as usize;
-
-    match format {
-        MfOutputFormat::Nv12 => {
-            if pitch < 0 || abs_pitch < w {
-                return None;
-            }
-            let pitch_u = abs_pitch;
-            let mut y_plane = vec![0u8; w * h];
-            let mut uv_plane = vec![0u8; w * (h / 2)];
-            for y in 0..h {
-                // SAFETY: `Lock2D` exposes `raw_h >= h` Y rows of `pitch_u >= w` bytes.
-                let row = unsafe { std::slice::from_raw_parts(scanline0.add(y * pitch_u), w) };
-                y_plane[y * w..(y + 1) * w].copy_from_slice(row);
-            }
-            let uv_base = unsafe { scanline0.add(raw_h * pitch_u) };
-            for y in 0..(h / 2) {
-                // SAFETY: UV plane follows Y plane in NV12 2D surfaces with the same row pitch.
-                let row = unsafe { std::slice::from_raw_parts(uv_base.add(y * pitch_u), w) };
-                uv_plane[y * w..(y + 1) * w].copy_from_slice(row);
-            }
-            Some(VideoFrame {
-                width,
-                height,
-                format: PixelFormat::Nv12,
-                pts_us,
-                planes: vec![y_plane, uv_plane],
-                strides: vec![w, w],
-            })
-        }
-        MfOutputFormat::I420 => {
-            if pitch < 0 || abs_pitch < w {
-                return None;
-            }
-            let y_stride = abs_pitch;
-            let uv_stride = y_stride / 2;
-            let uv_w = w / 2;
-            let uv_h = h / 2;
-            let mut y_plane = vec![0u8; w * h];
-            let mut u_plane = vec![0u8; uv_w * uv_h];
-            let mut v_plane = vec![0u8; uv_w * uv_h];
-            for y in 0..h {
-                let row = unsafe { std::slice::from_raw_parts(scanline0.add(y * y_stride), w) };
-                y_plane[y * w..(y + 1) * w].copy_from_slice(row);
-            }
-            let u_base = unsafe { scanline0.add(raw_h * y_stride) };
-            let v_base = unsafe { u_base.add((raw_h / 2) * uv_stride) };
-            for y in 0..uv_h {
-                let u_row = unsafe { std::slice::from_raw_parts(u_base.add(y * uv_stride), uv_w) };
-                let v_row = unsafe { std::slice::from_raw_parts(v_base.add(y * uv_stride), uv_w) };
-                u_plane[y * uv_w..(y + 1) * uv_w].copy_from_slice(u_row);
-                v_plane[y * uv_w..(y + 1) * uv_w].copy_from_slice(v_row);
-            }
-            Some(VideoFrame {
-                width,
-                height,
-                format: PixelFormat::Yuv420p,
-                pts_us,
-                planes: vec![y_plane, u_plane, v_plane],
-                strides: vec![w, uv_w, uv_w],
-            })
-        }
-        MfOutputFormat::Yuy2 => {
-            let row_bytes = w * 2;
-            if pitch < 0 || abs_pitch < row_bytes {
-                return None;
-            }
-            let mut dst = vec![0u8; row_bytes * h];
-            for y in 0..h {
-                let row =
-                    unsafe { std::slice::from_raw_parts(scanline0.add(y * abs_pitch), row_bytes) };
-                dst[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(row);
-            }
-            Some(VideoFrame {
-                width,
-                height,
-                format: PixelFormat::Yuyv,
-                pts_us,
-                planes: vec![dst],
-                strides: vec![row_bytes],
-            })
-        }
-        MfOutputFormat::Rgb32 => {
-            let row_bytes = w * 4;
-            if abs_pitch < row_bytes {
-                return None;
-            }
-            let mut dst = vec![0u8; row_bytes * h];
-            for y in 0..h {
-                let offset = (y as isize) * (pitch as isize);
-                // SAFETY: `Lock2D` places `scanline0` at top row; negative `pitch` walks down.
-                let row =
-                    unsafe { std::slice::from_raw_parts(scanline0.offset(offset), row_bytes) };
-                dst[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(row);
-            }
-            Some(VideoFrame {
-                width,
-                height,
-                format: PixelFormat::Bgra,
-                pts_us,
-                planes: vec![dst],
-                strides: vec![row_bytes],
-            })
-        }
-    }
+/// The part of a locked 2-D buffer from the image's first row in memory on: the top row
+/// (`scanline0`) for a positive `pitch`, the bottom one of `rows` for a negative one. `None` if
+/// that row isn't inside `locked`.
+fn from_first_row(locked: &[u8], scanline0: *const u8, pitch: i32, rows: u32) -> Option<&[u8]> {
+    let rows_above = if pitch < 0 { rows.checked_sub(1)? } else { 0 };
+    let back = (rows_above as usize).checked_mul(pitch.unsigned_abs() as usize)?;
+    let first_row = scanline0.addr().checked_sub(back)?;
+    locked.get(first_row.checked_sub(locked.as_ptr().addr())?..)
 }
 
-/// Copies a frame from a contiguous 1D `IMFMediaBuffer::Lock` byte slice.
+/// Copies a frame out of `bytes`, which start at the image's first row in memory: a 1-D
+/// `IMFMediaBuffer::Lock`, or a 2-D lock cut by [`from_first_row`].
 ///
 /// For negative `stride` (bottom-up RGB32), row 0 in the output corresponds to the last row in
 /// `bytes`.
@@ -1003,5 +996,24 @@ mod tests {
         assert_eq!(bgra.format, PixelFormat::Bgra);
         assert_eq!(&bgra.planes[0][0..8], &[200; 8]);
         assert_eq!(&bgra.planes[0][8..16], &[10; 8]);
+    }
+
+    #[test]
+    fn locked_2d_buffers_are_read_from_their_first_row_in_memory_and_never_past_it() {
+        // Three rows of 8 bytes after 4 bytes the lock doesn't start the image at.
+        let locked = [0u8; 4 + 3 * 8];
+        let top_down = locked[4..].as_ptr();
+        let first = |scanline0: *const u8, pitch| {
+            from_first_row(&locked, scanline0, pitch, 3).map(|rest| rest.len())
+        };
+        assert_eq!(first(top_down, 8), Some(24));
+        // Bottom-up: `scanline0` is the top row, the last of the three in memory.
+        assert_eq!(first(top_down.wrapping_add(16), -8), Some(24));
+        // A pitch or row count that puts the first row before the buffer.
+        assert_eq!(first(top_down.wrapping_add(16), -16), None);
+        assert_eq!(first(locked.as_ptr().wrapping_sub(1), 8), None);
+        // Past the end: an empty slice, which every format then refuses.
+        assert_eq!(first(top_down.wrapping_add(24), 8), Some(0));
+        assert_eq!(first(top_down.wrapping_add(25), 8), None);
     }
 }
