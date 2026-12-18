@@ -2,6 +2,7 @@ use std::fmt;
 use std::net::Ipv6Addr;
 use std::str::FromStr;
 
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -13,8 +14,9 @@ use crate::cert::{CertFingerprint, InvalidCertFingerprint};
 ///
 /// The TLS fingerprint and invite token live in the URL fragment (`#...`) so they are
 /// never leaked to HTTP proxies or referrer headers if pasted into chat/web links.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawInviteUri")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "RawInviteUri"))]
 pub struct InviteUri {
     host: String,
     port: u16,
@@ -22,6 +24,7 @@ pub struct InviteUri {
     invite_code: Option<String>,
 }
 
+#[cfg(feature = "serde")]
 #[derive(Deserialize)]
 struct RawInviteUri {
     host: String,
@@ -30,6 +33,7 @@ struct RawInviteUri {
     invite_code: Option<String>,
 }
 
+#[cfg(feature = "serde")]
 impl TryFrom<RawInviteUri> for InviteUri {
     type Error = InviteUriError;
 

@@ -6,11 +6,18 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["wire", "invite", "serde"]
+cert = ["dep:base64"]
+invite = ["cert"]
+wire = ["dep:prost"]
+serde = ["dep:serde"]
+
 [dependencies]
-base64.workspace = true
+base64 = { workspace = true, optional = true }
 bytes.workspace = true
-prost.workspace = true
-serde.workspace = true
+prost = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]

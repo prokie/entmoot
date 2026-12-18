@@ -12,7 +12,7 @@ bundled-opus = ["opusic-sys/bundled"]
 
 [dependencies]
 bytes.workspace = true
-entmoot-proto.workspace = true
+entmoot-proto = { workspace = true, default-features = false }
 nnnoiseless.workspace = true
 opusic-sys.workspace = true
 rtrb.workspace = true

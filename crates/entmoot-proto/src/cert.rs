@@ -5,7 +5,9 @@ use std::str::FromStr;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+#[cfg(feature = "serde")]
 use serde::de::{self, Unexpected, Visitor};
+#[cfg(feature = "serde")]
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
@@ -120,6 +122,7 @@ impl fmt::Debug for CertFingerprint {
     }
 }
 
+#[cfg(feature = "serde")]
 impl Serialize for CertFingerprint {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let buf = self.encode_base64_url();
@@ -129,14 +132,17 @@ impl Serialize for CertFingerprint {
     }
 }
 
+#[cfg(feature = "serde")]
 impl<'de> Deserialize<'de> for CertFingerprint {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_str(FingerprintVisitor)
     }
 }
 
+#[cfg(feature = "serde")]
 struct FingerprintVisitor;
 
+#[cfg(feature = "serde")]
 impl<'de> Visitor<'de> for FingerprintVisitor {
     type Value = CertFingerprint;
 
@@ -153,11 +159,13 @@ impl<'de> Visitor<'de> for FingerprintVisitor {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "serde")]
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     struct Saved {
         fingerprint: CertFingerprint,
     }
 
+    #[cfg(feature = "serde")]
     #[test]
     fn serializes_and_deserializes_as_base64_url() {
         let saved = Saved {

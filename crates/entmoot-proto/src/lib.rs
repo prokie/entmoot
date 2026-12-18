@@ -1,9 +1,13 @@
+#[cfg(feature = "cert")]
 pub mod auth;
 pub mod blob;
+#[cfg(feature = "cert")]
 pub mod cert;
+#[cfg(feature = "invite")]
 pub mod invite;
 pub mod media;
 
+#[cfg(feature = "wire")]
 pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/entmoot.v1.rs"));
 }

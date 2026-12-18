@@ -14,7 +14,7 @@ bytes.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 entmoot-net.workspace = true
-entmoot-proto.workspace = true
+entmoot-proto = { workspace = true, default-features = false, features = ["wire", "invite"] }
 entmoot-sfu.workspace = true
 image.workspace = true
 libwebp-sys.workspace = true

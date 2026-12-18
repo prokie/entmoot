@@ -3,6 +3,7 @@ use std::ops::{BitOr, BitOrAssign};
 use bytes::{Buf, BufMut};
 use thiserror::Error;
 
+#[cfg(feature = "wire")]
 use crate::wire;
 
 pub const MEDIA_HEADER_VERSION: u8 = 2;
@@ -45,6 +46,7 @@ pub enum VideoCodecId {
     Av1 = 2,
 }
 
+#[cfg(feature = "wire")]
 impl VideoCodecId {
     /// Converts this binary media codec identifier to its Protobuf wire enum.
     pub const fn to_wire(self) -> wire::VideoCodec {
@@ -56,12 +58,14 @@ impl VideoCodecId {
     }
 }
 
+#[cfg(feature = "wire")]
 impl From<VideoCodecId> for wire::VideoCodec {
     fn from(codec: VideoCodecId) -> Self {
         codec.to_wire()
     }
 }
 
+#[cfg(feature = "wire")]
 impl From<wire::VideoCodec> for VideoCodecId {
     fn from(codec: wire::VideoCodec) -> Self {
         match codec {
@@ -637,6 +641,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "wire")]
     #[test]
     fn video_codec_roundtrips_with_wire_enum() {
         for codec in [VideoCodecId::H264, VideoCodecId::Hevc, VideoCodecId::Av1] {
