@@ -36,12 +36,18 @@ pub(super) enum AvatarEvent {
     /// The image picked with [`super::ClientCommand::SetServerAvatar`] was made into a square
     /// PNG for `host:port`, or could not be.
     ServerMade {
+        /// Which [`super::ClientCommand::SetServerAvatar`] it was for (see
+        /// [`ActorState::server_avatar_request`]).
+        request: u64,
         host: String,
         port: u16,
         result: Result<LocalAvatar, String>,
     },
     /// A new server avatar image was uploaded to `host:port`, or could not be.
     ServerUploaded {
+        /// Which [`super::ClientCommand::SetServerAvatar`] it was for (see
+        /// [`ActorState::server_avatar_request`]).
+        request: u64,
         host: String,
         port: u16,
         hash: BlobHash,
@@ -104,6 +110,8 @@ impl ActorState {
     }
 
     pub(super) async fn set_server_avatar(&mut self, path: Option<PathBuf>) {
+        self.server_avatar_request += 1;
+        let request = self.server_avatar_request;
         let Some((host, port)) = self
             .servers
             .viewed
@@ -121,17 +129,22 @@ impl ActorState {
                             .await
                             .unwrap_or_else(|e| Err(format!("server avatar task failed: {e}")));
                     let _ = tx
-                        .send(AvatarEvent::ServerMade { host, port, result })
+                        .send(AvatarEvent::ServerMade {
+                            request,
+                            host,
+                            port,
+                            result,
+                        })
                         .await;
                 });
             }
-            None => self.apply_server_avatar(Slot::Viewed, None).await,
+            None => self.apply_server_avatar(Slot::Viewed, None, request).await,
         }
     }
 
     /// Sets or removes the server's avatar on the server in `slot`. If the server lacks `avatar`
     /// and it is `Some`, uploads its PNG in the background and retries once uploaded.
-    async fn apply_server_avatar(&mut self, slot: Slot, avatar: Option<LocalAvatar>) {
+    async fn apply_server_avatar(&mut self, slot: Slot, avatar: Option<LocalAvatar>, request: u64) {
         let hash = avatar.as_ref().map(|a| a.hash);
         let Some(conn) = self.servers.get_mut(slot) else {
             return;
@@ -164,6 +177,7 @@ impl ActorState {
                             .map_err(|e| e.to_string());
                         let _ = tx
                             .send(AvatarEvent::ServerUploaded {
+                                request,
                                 host,
                                 port,
                                 hash,
@@ -359,7 +373,19 @@ impl ActorState {
                     }
                 }
             }
-            AvatarEvent::ServerMade { host, port, result } => {
+            AvatarEvent::ServerMade {
+                request,
+                host,
+                port,
+                result,
+            } => {
+                if request != self.server_avatar_request {
+                    debug!(
+                        request,
+                        "dropped a server avatar picked before the latest one"
+                    );
+                    return;
+                }
                 let avatar = match result {
                     Ok(avatar) => avatar,
                     Err(e) => {
@@ -378,15 +404,23 @@ impl ActorState {
                         .is_some_and(|conn| conn.host == host && conn.port == port)
                 });
                 if let Some(slot) = slot {
-                    self.apply_server_avatar(slot, Some(avatar)).await;
+                    self.apply_server_avatar(slot, Some(avatar), request).await;
                 }
             }
             AvatarEvent::ServerUploaded {
+                request,
                 host,
                 port,
                 hash,
                 result,
             } => {
+                if request != self.server_avatar_request {
+                    debug!(
+                        request,
+                        "dropped a server avatar upload from before the latest one"
+                    );
+                    return;
+                }
                 let slot = [Slot::Viewed, Slot::Background].into_iter().find(|&slot| {
                     self.servers
                         .get_mut(slot)

@@ -214,6 +214,7 @@ pub async fn run_client_actor(
         next_connect_id: 0,
         avatar: None,
         avatar_request: 0,
+        server_avatar_request: 0,
         pending_screen_share: false,
         pending_webcam: false,
         active_webcam_config: WebcamShareConfig::default(),
@@ -357,6 +358,7 @@ struct ActorState {
     avatar: Option<LocalAvatar>,
     /// Counts [`ClientCommand::SetAvatar`]s, so an avatar made for an earlier one is dropped.
     avatar_request: u64,
+    server_avatar_request: u64,
     pending_screen_share: bool,
     pending_webcam: bool,
     active_webcam_config: WebcamShareConfig,
