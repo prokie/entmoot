@@ -184,7 +184,7 @@ impl ActorState {
 
         let tx = self.channels.ptt_event_tx.clone();
         let on_state: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |pressed| {
-            let _ = tx.try_send(pressed);
+            tx.send_replace(pressed);
         });
         let (listener, status) = GlobalPttListener::start(self.config.ptt_key, on_state).await;
         self.ptt_listener = listener;

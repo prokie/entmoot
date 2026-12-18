@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use entmoot_audio::{LocalMicTest, SoundPlayer, default_backend};
 use entmoot_video::{VideoCapabilities, probe_capabilities};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::avatar::LocalAvatar;
@@ -54,8 +54,8 @@ pub use self::messages::{ClientCommand, ClientUpdate, Departure, ListedInvite};
 
 /// Internal channels carrying results from background worker tasks back into the actor loop.
 struct InternalSenders {
-    /// Global OS Push-to-Talk key press/release notifications.
-    ptt_event_tx: mpsc::Sender<bool>,
+    /// Global OS Push-to-Talk key state (latest press/release always wins).
+    ptt_event_tx: watch::Sender<bool>,
     /// Video decoder recovery keyframe (PLI) requests, keyed by remote video track ID.
     video_pli_tx: mpsc::UnboundedSender<u32>,
     /// Completed screen/webcam capture startups ready to open an encoder and publish.
@@ -72,7 +72,7 @@ struct InternalSenders {
 
 /// Receiving halves paired with [`InternalSenders`], polled by [`run_client_actor`].
 struct InternalReceivers {
-    ptt_event_rx: mpsc::Receiver<bool>,
+    ptt_event_rx: watch::Receiver<bool>,
     video_pli_rx: mpsc::UnboundedReceiver<u32>,
     publish_ready_rx: mpsc::Receiver<PendingPublish>,
     reconnect_rx: mpsc::Receiver<ReconnectDone>,
@@ -82,7 +82,7 @@ struct InternalReceivers {
 }
 
 fn internal_channels() -> (InternalSenders, InternalReceivers) {
-    let (ptt_event_tx, ptt_event_rx) = mpsc::channel::<bool>(32);
+    let (ptt_event_tx, ptt_event_rx) = watch::channel(false);
     let (video_pli_tx, video_pli_rx) = mpsc::unbounded_channel::<u32>();
     let (publish_ready_tx, publish_ready_rx) = mpsc::channel::<PendingPublish>(4);
     let (reconnect_tx, reconnect_rx) = mpsc::channel::<ReconnectDone>(2);
@@ -217,10 +217,9 @@ pub async fn run_client_actor(
                 };
                 actor.handle_command(cmd).await;
             }
-            maybe_ptt = rx.ptt_event_rx.recv() => {
-                if let Some(pressed) = maybe_ptt {
-                    actor.apply_ptt_pressed(pressed).await;
-                }
+            Ok(()) = rx.ptt_event_rx.changed() => {
+                let pressed = *rx.ptt_event_rx.borrow_and_update();
+                actor.apply_ptt_pressed(pressed).await;
             }
             maybe_pli_track = rx.video_pli_rx.recv() => {
                 if let Some(track_id) = maybe_pli_track {
