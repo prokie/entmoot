@@ -1,6 +1,5 @@
 //! Voice room and video stream signaling RPCs on [`ClientSession`].
 
-use entmoot_net::framing::write_proto;
 use entmoot_proto::wire::{
     ClientEnvelope, JoinVoiceRequest, JoinVoiceResponse, KickFromVoiceRequest, LeaveVoiceRequest,
     MoveVoiceUserRequest, RequestKeyframe, SetVoiceStateRequest, StartVideoStreamRequest,
@@ -8,7 +7,7 @@ use entmoot_proto::wire::{
     client_envelope, server_envelope,
 };
 
-use super::{ClientError, ClientSession};
+use super::{ClientError, ClientSession, write_control_proto};
 
 impl ClientSession {
     /// Joins a voice channel and receives the SFU-assigned `voice_track_id` and participant list.
@@ -185,7 +184,7 @@ impl ClientSession {
     /// Sends a Picture Loss Indication (PLI) asking the publisher of `track_id` for an immediate
     /// IDR keyframe.
     pub async fn request_keyframe(&mut self, track_id: u32) -> Result<(), ClientError> {
-        write_proto(
+        write_control_proto(
             &mut self.send,
             &ClientEnvelope {
                 request_id: 0,
@@ -194,7 +193,6 @@ impl ClientSession {
                 })),
             },
         )
-        .await?;
-        Ok(())
+        .await
     }
 }

@@ -169,6 +169,16 @@ const CLOSE_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<ServerEnvelope>>>>;
 
+async fn write_control_proto(
+    send: &mut quinn::SendStream,
+    envelope: &ClientEnvelope,
+) -> Result<(), ClientError> {
+    tokio::time::timeout(RPC_TIMEOUT, write_proto(send, envelope))
+        .await
+        .map_err(|_| ClientError::Timeout("control stream write"))??;
+    Ok(())
+}
+
 /// Removes an in-flight RPC entry from [`PendingMap`] if the request is cancelled, times out,
 /// or fails while writing.
 struct PendingGuard<'a> {
@@ -586,7 +596,7 @@ impl ClientSession {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_micros() as u64)
             .unwrap_or(0);
-        write_proto(
+        write_control_proto(
             &mut self.send,
             &ClientEnvelope {
                 request_id: 0,
@@ -595,8 +605,7 @@ impl ClientSession {
                 })),
             },
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     /// Returns a cloneable [`VoiceDatagramTransport`] sharing this session's QUIC connection.
@@ -704,7 +713,7 @@ impl ClientSession {
             armed: true,
         };
 
-        write_proto(
+        write_control_proto(
             &mut self.send,
             &ClientEnvelope {
                 request_id,
