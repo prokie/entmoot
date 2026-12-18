@@ -237,22 +237,75 @@ impl ClientSession {
         display_name: &str,
         capabilities: ClientCapabilities,
     ) -> Result<Self, ClientError> {
-        let remote_addr = resolve_socket_addr(uri).await?;
-        let local_bind = match remote_addr.ip() {
-            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-        };
-
+        let addrs = resolve_socket_addrs(uri).await?;
         let trust = match uri.fingerprint() {
             Some(fp) => TlsTrustMode::Pinned(fp),
             None => TlsTrustMode::WebPki,
         };
         let client_cfg = build_client_config(trust)?;
-        let endpoint = create_client_endpoint(local_bind)?;
 
-        let connection = endpoint
-            .connect_with(client_cfg, remote_addr, uri.host())?
-            .await?;
+        let mut v4_endpoint: Option<quinn::Endpoint> = None;
+        let mut v6_endpoint: Option<quinn::Endpoint> = None;
+        let mut last_err: Option<ClientError> = None;
+        let mut connected = None;
+
+        for addr in addrs {
+            let endpoint = match addr.ip() {
+                IpAddr::V4(_) => {
+                    if let Some(ep) = v4_endpoint.as_ref() {
+                        ep
+                    } else {
+                        let bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+                        v4_endpoint.insert(create_client_endpoint(bind)?)
+                    }
+                }
+                IpAddr::V6(_) => {
+                    if let Some(ep) = v6_endpoint.as_ref() {
+                        ep
+                    } else {
+                        let bind = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);
+                        v6_endpoint.insert(create_client_endpoint(bind)?)
+                    }
+                }
+            };
+            match endpoint.connect_with(client_cfg.clone(), addr, uri.host()) {
+                Ok(connecting) => match connecting.await {
+                    Ok(connection) => {
+                        let chosen_ep = match addr.ip() {
+                            IpAddr::V4(_) => v4_endpoint.take().expect("v4 endpoint created"),
+                            IpAddr::V6(_) => v6_endpoint.take().expect("v6 endpoint created"),
+                        };
+                        connected = Some((chosen_ep, addr, connection));
+                        break;
+                    }
+                    Err(e) => {
+                        let err = ClientError::Connection(e);
+                        if is_fatal_connect_error(&err) {
+                            return Err(err);
+                        }
+                        debug!(%addr, error = %err, "QUIC connect attempt failed; trying next address");
+                        last_err = Some(err);
+                    }
+                },
+                Err(e) => {
+                    let err = ClientError::Connect(e);
+                    debug!(%addr, error = %err, "failed to start QUIC connect; trying next address");
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        let (endpoint, remote_addr, connection) = match connected {
+            Some(parts) => parts,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    ClientError::Io(std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        format!("no reachable addresses for {}", uri.socket_host_port()),
+                    ))
+                }));
+            }
+        };
 
         let server_fingerprint =
             peer_leaf_fingerprint(&connection).ok_or(ClientError::MissingServerCertificate)?;
@@ -828,17 +881,27 @@ async fn attach_bulk_connection(
     Ok(bulk)
 }
 
-async fn resolve_socket_addr(uri: &InviteUri) -> Result<SocketAddr, std::io::Error> {
-    let target = uri.socket_host_port();
-    tokio::net::lookup_host(&target)
-        .await?
-        .next()
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::AddrNotAvailable,
-                format!("DNS lookup returned no addresses for {target}"),
+fn is_fatal_connect_error(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::Net(_)
+            | ClientError::AuthRejected { .. }
+            | ClientError::Connection(
+                quinn::ConnectionError::TransportError(_) | quinn::ConnectionError::VersionMismatch
             )
-        })
+    )
+}
+
+async fn resolve_socket_addrs(uri: &InviteUri) -> Result<Vec<SocketAddr>, std::io::Error> {
+    let target = uri.socket_host_port();
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&target).await?.collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("DNS lookup returned no addresses for {target}"),
+        ));
+    }
+    Ok(addrs)
 }
 
 #[cfg(test)]
