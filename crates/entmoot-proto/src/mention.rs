@@ -5,6 +5,8 @@
 //! `@Name`. Tokens inside code (fenced code blocks and inline code spans) are plain text and
 //! mention nobody.
 
+use std::ops::ControlFlow;
+
 /// Longest user ID a mention token may hold.
 const MAX_USER_ID_LEN: usize = 64;
 
@@ -28,6 +30,44 @@ pub enum Segment<'a> {
 /// its [`token`]) gives `content` back.
 pub fn segments(content: &str) -> Vec<Segment<'_>> {
     let mut out = Vec::new();
+    let _ = for_each_segment(content, &mut |segment| {
+        out.push(segment);
+        ControlFlow::Continue(())
+    });
+    out
+}
+
+/// The IDs of the members `content` mentions, in order, repeats included.
+pub fn mentioned_user_ids(content: &str) -> Vec<&str> {
+    if !content.contains("<@") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let _ = for_each_segment(content, &mut |segment| {
+        if let Segment::Mention(user_id) = segment {
+            out.push(user_id);
+        }
+        ControlFlow::Continue(())
+    });
+    out
+}
+
+/// Whether `content` mentions the member `user_id`.
+pub fn mentions(content: &str, user_id: &str) -> bool {
+    if !content.contains("<@") {
+        return false;
+    }
+    for_each_segment(content, &mut |segment| match segment {
+        Segment::Mention(id) if id == user_id => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+fn for_each_segment<'a>(
+    content: &'a str,
+    visit: &mut impl FnMut(Segment<'a>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     // Start of the text since the last fenced code block.
     let mut prose_start = 0;
     let mut line_start = 0;
@@ -38,13 +78,13 @@ pub fn segments(content: &str) -> Vec<Segment<'_>> {
         match fence {
             None => {
                 if let Some((ch, len)) = fence_open(line) {
-                    push_prose(&content[prose_start..line_start], &mut out);
+                    visit_prose(&content[prose_start..line_start], visit)?;
                     fence = Some((ch, len, line_start));
                 }
             }
             Some((ch, len, start)) => {
                 if fence_closes(line, ch, len) {
-                    out.push(Segment::Code(&content[start..line_end]));
+                    visit(Segment::Code(&content[start..line_end]))?;
                     fence = None;
                     prose_start = line_end;
                 }
@@ -54,29 +94,9 @@ pub fn segments(content: &str) -> Vec<Segment<'_>> {
     }
     match fence {
         // An unclosed fence runs to the end, as in CommonMark.
-        Some((_, _, start)) => out.push(Segment::Code(&content[start..])),
-        None => push_prose(&content[prose_start..], &mut out),
+        Some((_, _, start)) => visit(Segment::Code(&content[start..])),
+        None => visit_prose(&content[prose_start..], visit),
     }
-    out
-}
-
-/// The IDs of the members `content` mentions, in order, repeats included.
-pub fn mentioned_user_ids(content: &str) -> Vec<&str> {
-    if !content.contains("<@") {
-        return Vec::new();
-    }
-    segments(content)
-        .into_iter()
-        .filter_map(|segment| match segment {
-            Segment::Mention(user_id) => Some(user_id),
-            _ => None,
-        })
-        .collect()
-}
-
-/// Whether `content` mentions the member `user_id`.
-pub fn mentions(content: &str, user_id: &str) -> bool {
-    mentioned_user_ids(content).contains(&user_id)
 }
 
 /// The fence character and length if `line` opens a fenced code block: at most three spaces,
@@ -109,8 +129,11 @@ fn strip_fence_indent(line: &str) -> Option<&str> {
     (indent <= 3).then(|| &line[indent..])
 }
 
-/// Splits text outside fenced code blocks into text, inline code spans and mentions.
-fn push_prose<'a>(prose: &'a str, out: &mut Vec<Segment<'a>>) {
+/// Visits text outside fenced code blocks as text, inline code spans and mentions.
+fn visit_prose<'a>(
+    prose: &'a str,
+    visit: &mut impl FnMut(Segment<'a>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
     let bytes = prose.as_bytes();
     let mut text_start = 0;
     let mut i = 0;
@@ -122,8 +145,8 @@ fn push_prose<'a>(prose: &'a str, out: &mut Vec<Segment<'a>>) {
                 let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
                 match closing_backticks(prose, i + run, run) {
                     Some(end) => {
-                        push_text(&prose[text_start..i], out);
-                        out.push(Segment::Code(&prose[i..end]));
+                        visit_text(&prose[text_start..i], visit)?;
+                        visit(Segment::Code(&prose[i..end]))?;
                         i = end;
                         text_start = end;
                     }
@@ -133,8 +156,8 @@ fn push_prose<'a>(prose: &'a str, out: &mut Vec<Segment<'a>>) {
             }
             b'<' => match mention_at(&prose[i..]) {
                 Some((user_id, len)) => {
-                    push_text(&prose[text_start..i], out);
-                    out.push(Segment::Mention(user_id));
+                    visit_text(&prose[text_start..i], visit)?;
+                    visit(Segment::Mention(user_id))?;
                     i += len;
                     text_start = i;
                 }
@@ -143,7 +166,7 @@ fn push_prose<'a>(prose: &'a str, out: &mut Vec<Segment<'a>>) {
             _ => i += 1,
         }
     }
-    push_text(&prose[text_start..], out);
+    visit_text(&prose[text_start..], visit)
 }
 
 /// The end of the run of exactly `len` backticks that closes a code span opened just before
@@ -196,9 +219,14 @@ fn mention_at(text: &str) -> Option<(&str, usize)> {
     Some((&rest[..id_len], id_len + 3))
 }
 
-fn push_text<'a>(text: &'a str, out: &mut Vec<Segment<'a>>) {
-    if !text.is_empty() {
-        out.push(Segment::Text(text));
+fn visit_text<'a>(
+    text: &'a str,
+    visit: &mut impl FnMut(Segment<'a>) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    if text.is_empty() {
+        ControlFlow::Continue(())
+    } else {
+        visit(Segment::Text(text))
     }
 }
 
