@@ -7,7 +7,7 @@ use entmoot_proto::wire::{
     client_envelope, server_envelope,
 };
 
-use super::{ClientError, ClientSession, write_control_proto};
+use super::{ClientError, ClientSession, unexpected_response, write_control_proto};
 
 impl ClientSession {
     /// Joins a voice channel and receives the SFU-assigned `voice_track_id` and participant list.
@@ -26,9 +26,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::JoinVoice(resp) => Ok(resp),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected JoinVoiceResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("JoinVoiceResponse", &other)),
         }
     }
 
@@ -39,9 +37,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::LeaveVoice(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected LeaveVoiceResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("LeaveVoiceResponse", &other)),
         }
     }
 
@@ -57,9 +53,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::KickFromVoice(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected KickFromVoiceResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("KickFromVoiceResponse", &other)),
         }
     }
 
@@ -80,9 +74,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::MoveVoiceUser(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected MoveVoiceUserResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("MoveVoiceUserResponse", &other)),
         }
     }
 
@@ -102,9 +94,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::SetVoiceState(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected SetVoiceStateResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("SetVoiceStateResponse", &other)),
         }
     }
 
@@ -120,9 +110,7 @@ impl ClientSession {
             server_envelope::Payload::StartVideoStream(resp) => resp.stream.ok_or_else(|| {
                 ClientError::UnexpectedResponse("StartVideoStreamResponse missing stream".into())
             }),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected StartVideoStreamResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("StartVideoStreamResponse", &other)),
         }
     }
 
@@ -135,9 +123,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::StopVideoStream(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected StopVideoStreamResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("StopVideoStreamResponse", &other)),
         }
     }
 
@@ -160,9 +146,7 @@ impl ClientSession {
             server_envelope::Payload::SubscribeVideo(resp) => resp.stream.ok_or_else(|| {
                 ClientError::UnexpectedResponse("SubscribeVideoResponse missing stream".into())
             }),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected SubscribeVideoResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("SubscribeVideoResponse", &other)),
         }
     }
 
@@ -175,9 +159,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::UnsubscribeVideo(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected UnsubscribeVideoResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("UnsubscribeVideoResponse", &other)),
         }
     }
 

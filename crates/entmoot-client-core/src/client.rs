@@ -169,6 +169,66 @@ const CLOSE_IDLE_TIMEOUT: Duration = Duration::from_millis(500);
 
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<ServerEnvelope>>>>;
 
+pub(super) fn payload_variant_name(payload: &server_envelope::Payload) -> &'static str {
+    use server_envelope::Payload as P;
+    match payload {
+        P::Pong(_) => "Pong",
+        P::Error(_) => "Error",
+        P::ListChannels(_) => "ListChannelsResponse",
+        P::CreateChannel(_) => "CreateChannelResponse",
+        P::ListUsers(_) => "ListUsersResponse",
+        P::CreateInvite(_) => "CreateInviteResponse",
+        P::JoinVoice(_) => "JoinVoiceResponse",
+        P::LeaveVoice(_) => "LeaveVoiceResponse",
+        P::SetVoiceState(_) => "SetVoiceStateResponse",
+        P::VoiceEvent(_) => "VoiceRoomEvent",
+        P::SendMessage(_) => "SendMessageResponse",
+        P::ListMessages(_) => "ListMessagesResponse",
+        P::EditMessage(_) => "EditMessageResponse",
+        P::DeleteMessage(_) => "DeleteMessageResponse",
+        P::ToggleReaction(_) => "ToggleReactionResponse",
+        P::MarkRead(_) => "MarkReadResponse",
+        P::ChatEvent(_) => "ChatEvent",
+        P::StartVideoStream(_) => "StartVideoStreamResponse",
+        P::StopVideoStream(_) => "StopVideoStreamResponse",
+        P::SubscribeVideo(_) => "SubscribeVideoResponse",
+        P::UnsubscribeVideo(_) => "UnsubscribeVideoResponse",
+        P::VoiceChannelParticipants(_) => "VoiceChannelParticipants",
+        P::UserUpdated(_) => "UserUpdated",
+        P::UpdateChannel(_) => "UpdateChannelResponse",
+        P::DeleteChannel(_) => "DeleteChannelResponse",
+        P::ChannelsUpdated(_) => "ChannelsUpdated",
+        P::LeaveServer(_) => "LeaveServerResponse",
+        P::MemberLeft(_) => "MemberLeft",
+        P::SetAvatar(_) => "SetAvatarResponse",
+        P::KickFromVoice(_) => "KickFromVoiceResponse",
+        P::MoveVoiceUser(_) => "MoveVoiceUserResponse",
+        P::RemoveMember(_) => "RemoveMemberResponse",
+        P::SetMemberRole(_) => "SetMemberRoleResponse",
+        P::ListInvites(_) => "ListInvitesResponse",
+        P::RevokeInvite(_) => "RevokeInviteResponse",
+        P::ListBans(_) => "ListBansResponse",
+        P::Unban(_) => "UnbanResponse",
+        P::SetServerAvatar(_) => "SetServerAvatarResponse",
+        P::ServerAvatarUpdated(_) => "ServerAvatarUpdated",
+        P::SetDisplayName(_) => "SetDisplayNameResponse",
+        P::CreateSoundboardSound(_) => "CreateSoundboardSoundResponse",
+        P::DeleteSoundboardSound(_) => "DeleteSoundboardSoundResponse",
+        P::PlaySoundboardSound(_) => "PlaySoundboardSoundResponse",
+        P::SoundboardUpdated(_) => "SoundboardUpdated",
+        P::RenameSoundboardSound(_) => "RenameSoundboardSoundResponse",
+        P::SetSoundboardSoundEmoji(_) => "SetSoundboardSoundEmojiResponse",
+        P::SearchMessages(_) => "SearchMessagesResponse",
+    }
+}
+
+pub(super) fn unexpected_response(expected: &str, other: &server_envelope::Payload) -> ClientError {
+    ClientError::UnexpectedResponse(format!(
+        "expected {expected}, got {}",
+        payload_variant_name(other)
+    ))
+}
+
 async fn write_control_proto(
     send: &mut quinn::SendStream,
     envelope: &ClientEnvelope,
@@ -636,9 +696,7 @@ impl ClientSession {
             server_envelope::Payload::Pong(pong) if pong.client_time_us == now_us => {
                 Ok(start.elapsed())
             }
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected Pong, got {other:?}"
-            ))),
+            other => Err(unexpected_response("Pong", &other)),
         }
     }
 

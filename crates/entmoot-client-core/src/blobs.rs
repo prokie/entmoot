@@ -48,6 +48,15 @@ pub struct UploadedBlob {
     pub outcome: BlobUploadOutcome,
 }
 
+fn blob_result_name(result: &blob_stream_response::Result) -> &'static str {
+    match result {
+        blob_stream_response::Result::UploadReady(_) => "BlobUploadReady",
+        blob_stream_response::Result::Stored(_) => "BlobStored",
+        blob_stream_response::Result::DownloadStart(_) => "BlobDownloadStart",
+        blob_stream_response::Result::Error(_) => "Error",
+    }
+}
+
 /// Cloneable handle for blob transfers on a session's QUIC connection. Transfers can run
 /// concurrently; past the server's limit, new ones wait for a free stream.
 #[derive(Clone)]
@@ -120,7 +129,8 @@ impl BlobTransport {
             other => {
                 let _ = send.reset(0u32.into());
                 return Err(ClientError::UnexpectedResponse(format!(
-                    "expected BlobUploadReady, got {other:?}"
+                    "expected BlobUploadReady, got {}",
+                    blob_result_name(&other)
                 )));
             }
         }
@@ -171,7 +181,8 @@ impl BlobTransport {
             }
             blob_stream_response::Result::Stored(_) => Ok(BlobUploadOutcome::Stored),
             other => Err(ClientError::UnexpectedResponse(format!(
-                "expected BlobStored, got {other:?}"
+                "expected BlobStored, got {}",
+                blob_result_name(&other)
             ))),
         }
     }
@@ -195,7 +206,8 @@ impl BlobTransport {
             blob_stream_response::Result::DownloadStart(start) => start.size_bytes,
             other => {
                 return Err(ClientError::UnexpectedResponse(format!(
-                    "expected BlobDownloadStart, got {other:?}"
+                    "expected BlobDownloadStart, got {}",
+                    blob_result_name(&other)
                 )));
             }
         };

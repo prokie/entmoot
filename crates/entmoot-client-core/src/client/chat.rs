@@ -7,7 +7,7 @@ use entmoot_proto::wire::{
     server_envelope,
 };
 
-use super::{ClientError, ClientSession};
+use super::{ClientError, ClientSession, unexpected_response};
 
 /// The part of a text channel's history [`ClientSession::list_messages`] fetches.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,9 +55,7 @@ impl ClientSession {
             server_envelope::Payload::SendMessage(resp) => resp.message.ok_or_else(|| {
                 ClientError::UnexpectedResponse("SendMessageResponse missing message".into())
             }),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected SendMessageResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("SendMessageResponse", &other)),
         }
     }
 
@@ -84,9 +82,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::ListMessages(resp) => Ok(resp),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected ListMessagesResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("ListMessagesResponse", &other)),
         }
     }
 
@@ -109,9 +105,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::SearchMessages(resp) => Ok(resp),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected SearchMessagesResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("SearchMessagesResponse", &other)),
         }
     }
 
@@ -131,9 +125,7 @@ impl ClientSession {
             server_envelope::Payload::EditMessage(resp) => resp.message.ok_or_else(|| {
                 ClientError::UnexpectedResponse("EditMessageResponse missing message".into())
             }),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected EditMessageResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("EditMessageResponse", &other)),
         }
     }
 
@@ -151,9 +143,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::DeleteMessage(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected DeleteMessageResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("DeleteMessageResponse", &other)),
         }
     }
 
@@ -173,9 +163,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::ToggleReaction(resp) => Ok(resp.reactions),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected ToggleReactionResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("ToggleReactionResponse", &other)),
         }
     }
 
@@ -193,9 +181,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::MarkRead(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected MarkReadResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("MarkReadResponse", &other)),
         }
     }
 }

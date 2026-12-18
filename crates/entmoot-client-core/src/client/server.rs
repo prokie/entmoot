@@ -12,7 +12,7 @@ use entmoot_proto::wire::{
     UserInfo, client_envelope, server_envelope,
 };
 
-use super::{ClientError, ClientSession};
+use super::{ClientError, ClientSession, unexpected_response};
 
 /// Changes to a channel sent with [`ClientSession::update_channel`]; `None` keeps the value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -38,9 +38,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::ListChannels(resp) => Ok(resp.channels),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected ListChannelsResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("ListChannelsResponse", &other)),
         }
     }
 
@@ -64,9 +62,7 @@ impl ClientSession {
             server_envelope::Payload::CreateChannel(resp) => resp.channel.ok_or_else(|| {
                 ClientError::UnexpectedResponse("CreateChannelResponse missing channel".into())
             }),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected CreateChannelResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("CreateChannelResponse", &other)),
         }
     }
 
@@ -91,9 +87,7 @@ impl ClientSession {
             server_envelope::Payload::UpdateChannel(resp) => resp.channel.ok_or_else(|| {
                 ClientError::UnexpectedResponse("UpdateChannelResponse missing channel".into())
             }),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected UpdateChannelResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("UpdateChannelResponse", &other)),
         }
     }
 
@@ -111,9 +105,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::DeleteChannel(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected DeleteChannelResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("DeleteChannelResponse", &other)),
         }
     }
 
@@ -125,9 +117,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::LeaveServer(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected LeaveServerResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("LeaveServerResponse", &other)),
         }
     }
 
@@ -143,9 +133,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::SetDisplayName(resp) => Ok(resp.display_name),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected SetDisplayNameResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("SetDisplayNameResponse", &other)),
         }
     }
 
@@ -163,9 +151,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::SetAvatar(resp) => Ok(resp.avatar_hash),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected SetAvatarResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("SetAvatarResponse", &other)),
         }
     }
 
@@ -185,9 +171,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::SetServerAvatar(resp) => Ok(resp.avatar_hash),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected SetServerAvatarResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("SetServerAvatarResponse", &other)),
         }
     }
 
@@ -198,9 +182,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::ListUsers(resp) => Ok(resp.users),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected ListUsersResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("ListUsersResponse", &other)),
         }
     }
 
@@ -222,9 +204,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::CreateInvite(resp) => Ok(resp),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected CreateInviteResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("CreateInviteResponse", &other)),
         }
     }
 
@@ -245,9 +225,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::RemoveMember(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected RemoveMemberResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("RemoveMemberResponse", &other)),
         }
     }
 
@@ -270,9 +248,7 @@ impl ClientSession {
             server_envelope::Payload::SetMemberRole(resp) => resp.user.ok_or_else(|| {
                 ClientError::UnexpectedResponse("SetMemberRoleResponse missing user".into())
             }),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected SetMemberRoleResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("SetMemberRoleResponse", &other)),
         }
     }
 
@@ -284,9 +260,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::ListInvites(resp) => Ok(resp),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected ListInvitesResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("ListInvitesResponse", &other)),
         }
     }
 
@@ -300,9 +274,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::RevokeInvite(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected RevokeInviteResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("RevokeInviteResponse", &other)),
         }
     }
 
@@ -314,9 +286,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::ListBans(resp) => Ok(resp.bans),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected ListBansResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("ListBansResponse", &other)),
         }
     }
 
@@ -330,9 +300,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::Unban(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected UnbanResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("UnbanResponse", &other)),
         }
     }
 
@@ -359,9 +327,7 @@ impl ClientSession {
                     "CreateSoundboardSoundResponse missing sound".into(),
                 )
             }),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected CreateSoundboardSoundResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("CreateSoundboardSoundResponse", &other)),
         }
     }
 
@@ -385,9 +351,7 @@ impl ClientSession {
                     "RenameSoundboardSoundResponse missing sound".into(),
                 )
             }),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected RenameSoundboardSoundResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("RenameSoundboardSoundResponse", &other)),
         }
     }
 
@@ -414,9 +378,10 @@ impl ClientSession {
                     )
                 })
             }
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected SetSoundboardSoundEmojiResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response(
+                "SetSoundboardSoundEmojiResponse",
+                &other,
+            )),
         }
     }
 
@@ -434,9 +399,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::DeleteSoundboardSound(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected DeleteSoundboardSoundResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("DeleteSoundboardSoundResponse", &other)),
         }
     }
 
@@ -454,9 +417,7 @@ impl ClientSession {
             .await?
         {
             server_envelope::Payload::PlaySoundboardSound(_) => Ok(()),
-            other => Err(ClientError::UnexpectedResponse(format!(
-                "expected PlaySoundboardSoundResponse, got {other:?}"
-            ))),
+            other => Err(unexpected_response("PlaySoundboardSoundResponse", &other)),
         }
     }
 }
