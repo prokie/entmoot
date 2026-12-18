@@ -247,13 +247,13 @@ impl WatchedTrackShared {
     }
 }
 
-struct WatchedTrackHandle {
+pub(crate) struct WatchedTrackHandle {
     shared: Arc<WatchedTrackShared>,
     decode_thread: Option<JoinHandle<()>>,
 }
 
 impl WatchedTrackHandle {
-    fn stop(mut self) {
+    pub(crate) fn stop(mut self) {
         self.shared.stop_flag.store(true, Ordering::Release);
         self.shared.queue.close();
         if let Some(handle) = self.decode_thread.take() {
@@ -347,12 +347,18 @@ impl VideoViewerManager {
         Ok(frame_slot)
     }
 
-    /// Stops decoding `track_id` and frees its decoder worker thread.
-    pub fn unwatch_track(&mut self, track_id: u32) {
+    /// Removes `track_id` from the watched map and returns its handle so callers on async
+    /// executors can call [`WatchedTrackHandle::stop`] inside `spawn_blocking`.
+    pub(crate) fn take_track(&mut self, track_id: u32) -> Option<WatchedTrackHandle> {
         if let Ok(mut guard) = self.watched_map.write() {
             guard.remove(&track_id);
         }
-        if let Some(handle) = self.handles.remove(&track_id) {
+        self.handles.remove(&track_id)
+    }
+
+    /// Stops decoding `track_id` and frees its decoder worker thread.
+    pub fn unwatch_track(&mut self, track_id: u32) {
+        if let Some(handle) = self.take_track(track_id) {
             handle.stop();
             info!(track_id, "stopped video stream viewer decoder");
         }

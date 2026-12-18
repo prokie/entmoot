@@ -248,14 +248,23 @@ impl ActorState {
             let prev_engine = prev_voice.engine;
             let _ = tokio::task::spawn_blocking(move || prev_engine.stop()).await;
 
-            match VoiceCallEngine::start(
-                Arc::new(default_backend()),
-                conn.session.datagram_transport(),
-                assigned_track_id,
-                self.self_muted,
-                self.self_deafened,
-                voice_cfg,
-            ) {
+            let transport = conn.session.datagram_transport();
+            let self_muted = self.self_muted;
+            let self_deafened = self.self_deafened;
+            let started = tokio::task::spawn_blocking(move || {
+                VoiceCallEngine::start(
+                    Arc::new(default_backend()),
+                    transport,
+                    assigned_track_id,
+                    self_muted,
+                    self_deafened,
+                    voice_cfg,
+                )
+            })
+            .await
+            .map_err(|e| format!("voice engine startup task failed: {e}"))
+            .and_then(|res| res.map_err(|e| e.to_string()));
+            match started {
                 Ok(engine) => {
                     let ctl = engine.control();
                     for (&track_id, &volume) in &track_volumes {
@@ -284,13 +293,16 @@ impl ActorState {
                 }
                 Err(e) => {
                     warn!(error = %e, "failed to reopen voice audio streams on new device");
-                    if let Some((_, publisher)) = screen_publisher {
-                        publisher.stop();
-                    }
-                    if let Some((_, publisher)) = webcam_publisher {
-                        publisher.stop();
-                    }
-                    video_viewers.stop();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Some((_, publisher)) = screen_publisher {
+                            publisher.stop();
+                        }
+                        if let Some((_, publisher)) = webcam_publisher {
+                            publisher.stop();
+                        }
+                        video_viewers.stop();
+                    })
+                    .await;
                     let _ = conn.session.leave_voice().await;
                     self.update_tx.emit(ClientUpdate::VoiceLeft).await;
                     self.update_tx
@@ -318,15 +330,26 @@ impl ActorState {
         }
 
         self.stop_mic_test().await;
-        let backend = default_backend();
-        match LocalMicTest::start(
-            &backend,
-            self.config.capture_device_id.clone(),
-            self.config.playback_device_id.clone(),
-            self.voice_profile(self.config.audio_bitrate_kbps),
-            self.config.dsp,
-            self.config.effective_input_mode(),
-        ) {
+        let capture_device_id = self.config.capture_device_id.clone();
+        let playback_device_id = self.config.playback_device_id.clone();
+        let profile = self.voice_profile(self.config.audio_bitrate_kbps);
+        let dsp = self.config.dsp;
+        let input_mode = self.config.effective_input_mode();
+        let started = tokio::task::spawn_blocking(move || {
+            let backend = default_backend();
+            LocalMicTest::start(
+                &backend,
+                capture_device_id,
+                playback_device_id,
+                profile,
+                dsp,
+                input_mode,
+            )
+        })
+        .await
+        .map_err(|e| format!("mic test startup task failed: {e}"))
+        .and_then(|res| res.map_err(|e| e.to_string()));
+        match started {
             Ok(test) => {
                 self.mic_test = Some(test);
                 self.update_tx
@@ -756,14 +779,24 @@ impl ActorState {
                 return false;
             }
         };
-        let engine = match VoiceCallEngine::start(
-            Arc::new(default_backend()),
-            conn.session.datagram_transport(),
-            resp.assigned_voice_track_id,
-            self.self_muted,
-            self.self_deafened,
-            voice_cfg,
-        ) {
+        let transport = conn.session.datagram_transport();
+        let assigned_track_id = resp.assigned_voice_track_id;
+        let self_muted = self.self_muted;
+        let self_deafened = self.self_deafened;
+        let started = tokio::task::spawn_blocking(move || {
+            VoiceCallEngine::start(
+                Arc::new(default_backend()),
+                transport,
+                assigned_track_id,
+                self_muted,
+                self_deafened,
+                voice_cfg,
+            )
+        })
+        .await
+        .map_err(|e| format!("voice engine startup task failed: {e}"))
+        .and_then(|res| res.map_err(|e| e.to_string()));
+        let engine = match started {
             Ok(engine) => engine,
             Err(e) => {
                 warn!(error = %e, "failed to open OS audio streams; leaving voice");
@@ -983,8 +1016,9 @@ impl ActorState {
                     .retain(|s| s.video_track_id != track_id);
 
                 let mut unwatched = false;
-                if voice.video_viewers.is_watching(track_id) {
-                    voice.video_viewers.unwatch_track(track_id);
+                if let Some(handle) = voice.video_viewers.take_track(track_id) {
+                    let _ = tokio::task::spawn_blocking(move || handle.stop()).await;
+                    info!(track_id, "stopped video stream viewer decoder");
                     unwatched = true;
                 }
                 if let Some(audio_track_id) = voice.watched_audio_tracks.remove(&track_id) {

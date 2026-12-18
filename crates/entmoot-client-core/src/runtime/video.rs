@@ -320,7 +320,10 @@ impl ActorState {
                     .await;
             }
             Err(e) => {
-                voice.video_viewers.unwatch_track(track_id);
+                if let Some(handle) = voice.video_viewers.take_track(track_id) {
+                    let _ = tokio::task::spawn_blocking(move || handle.stop()).await;
+                    info!(track_id, "stopped video stream viewer decoder");
+                }
                 warn!(track_id, error = %e, "subscribe_video RPC failed");
                 self.update_tx
                     .emit(ClientUpdate::Error(format!("Watch stream failed: {e}")))
@@ -336,7 +339,10 @@ impl ActorState {
         let Some(voice) = conn.voice.as_mut() else {
             return;
         };
-        voice.video_viewers.unwatch_track(track_id);
+        if let Some(handle) = voice.video_viewers.take_track(track_id) {
+            let _ = tokio::task::spawn_blocking(move || handle.stop()).await;
+            info!(track_id, "stopped video stream viewer decoder");
+        }
         if let Some(audio_track_id) = voice.watched_audio_tracks.remove(&track_id) {
             voice.engine.control().remove_track(audio_track_id);
         }
@@ -562,7 +568,7 @@ impl ActorState {
             .voice()
             .is_some_and(|v| v.channel_id == origin_channel_id);
         if !still_same_room {
-            capture.stop();
+            let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
             return;
         }
 
@@ -631,7 +637,7 @@ impl ActorState {
             Ok(Ok(enc)) => enc,
             Ok(Err(e)) => {
                 warn!(stream = stream.noun(), ?chosen_codec, error = %e, "failed to open video encoder");
-                capture.stop();
+                let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
                 self.update_tx
                     .emit(ClientUpdate::Error(format!(
                         "Video encoder for your {} failed to start: {e}",
@@ -641,7 +647,7 @@ impl ActorState {
                 return;
             }
             Err(_) => {
-                capture.stop();
+                let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
                 return;
             }
         };
@@ -672,7 +678,7 @@ impl ActorState {
         let wire_codec = proto_codec_from_video(encoder.codec());
 
         let Some(conn) = self.servers.voice_server_mut() else {
-            capture.stop();
+            let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
             return;
         };
         if conn
@@ -680,7 +686,7 @@ impl ActorState {
             .as_ref()
             .is_none_or(|v| v.channel_id != origin_channel_id)
         {
-            capture.stop();
+            let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
             return;
         }
 
@@ -700,7 +706,7 @@ impl ActorState {
             Ok(info) => info,
             Err(e) => {
                 warn!(stream = stream.noun(), error = %e, "start_video_stream RPC failed");
-                capture.stop();
+                let _ = tokio::task::spawn_blocking(move || capture.stop()).await;
                 self.update_tx
                     .emit(ClientUpdate::Error(format!(
                         "Failed to publish your {}: {e}",
@@ -721,23 +727,28 @@ impl ActorState {
             });
 
         let video_transport = conn.session.video_transport();
-        match VideoPublishEngine::start(
-            capture,
-            Box::new(encoder),
-            VideoPublishStartParams {
-                video_track_id: stream_info.video_track_id,
-                kind: stream.wire_kind(),
-                width: encode_w,
-                height: encode_h,
-                max_width: settings.max_width,
-                max_height: settings.max_height,
-                fps_num: settings.fps_num,
-                bitrate_kbps: settings.bitrate_kbps,
-                chroma_444: settings.chroma_444,
-                video_transport,
-                attached_audio,
-            },
-        ) {
+        let params = VideoPublishStartParams {
+            video_track_id: stream_info.video_track_id,
+            kind: stream.wire_kind(),
+            width: encode_w,
+            height: encode_h,
+            max_width: settings.max_width,
+            max_height: settings.max_height,
+            fps_num: settings.fps_num,
+            bitrate_kbps: settings.bitrate_kbps,
+            chroma_444: settings.chroma_444,
+            video_transport,
+            attached_audio,
+        };
+        let rt = tokio::runtime::Handle::current();
+        let started = tokio::task::spawn_blocking(move || {
+            let _enter = rt.enter();
+            VideoPublishEngine::start(capture, Box::new(encoder), params)
+        })
+        .await
+        .map_err(|e| format!("video publisher startup task failed: {e}"))
+        .and_then(|res| res.map_err(|e| e.to_string()));
+        match started {
             Ok(publisher) => {
                 let preview = publisher.preview_slot();
                 if let Some(voice) = conn.voice.as_mut() {

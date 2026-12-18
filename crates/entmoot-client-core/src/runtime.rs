@@ -121,7 +121,21 @@ pub async fn run_client_actor(
     update_tx: mpsc::Sender<ClientUpdate>,
 ) {
     let update_tx = UpdateSender(update_tx);
-    let identity = match store.load_or_create_identity() {
+    let startup_store = store.clone();
+    let (identity_res, config_res, backup_res) = tokio::task::spawn_blocking(move || {
+        let identity = startup_store.load_or_create_identity();
+        let config = startup_store.load_config();
+        let backup = if config.is_err() {
+            Some(startup_store.backup_corrupt_config())
+        } else {
+            None
+        };
+        (identity, config, backup)
+    })
+    .await
+    .expect("startup profile loader panicked");
+
+    let identity = match identity_res {
         Ok(id) => id,
         Err(e) => {
             update_tx
@@ -132,14 +146,14 @@ pub async fn run_client_actor(
             ClientIdentity::generate()
         }
     };
-    let config = match store.load_config() {
+    let config = match config_res {
         Ok(cfg) => cfg,
         Err(e) => {
             warn!(error = %e, "failed to load client config; backing up corrupt file");
-            let backup_note = match store.backup_corrupt_config() {
-                Ok(Some(path)) => format!(" (backed up to {})", path.display()),
-                Ok(None) => String::new(),
-                Err(backup_err) => {
+            let backup_note = match backup_res {
+                Some(Ok(Some(path))) => format!(" (backed up to {})", path.display()),
+                Some(Ok(None)) | None => String::new(),
+                Some(Err(backup_err)) => {
                     warn!(error = %backup_err, "failed to back up corrupt config file");
                     String::new()
                 }
@@ -597,7 +611,8 @@ impl ActorState {
         if let Some(ptt) = self.ptt_listener.take() {
             let _ = tokio::task::spawn_blocking(move || drop(ptt)).await;
         }
-        self.sound_player.stop();
+        let sound_player = self.sound_player;
+        let _ = tokio::task::spawn_blocking(move || sound_player.stop()).await;
         if let Some(test) = self.mic_test.take() {
             let _ = tokio::task::spawn_blocking(move || test.stop()).await;
         }
