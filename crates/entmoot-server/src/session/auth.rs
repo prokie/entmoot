@@ -268,7 +268,7 @@ pub(super) async fn authenticate(
     if let Err(e) = write_proto(
         send,
         &ServerAuthResponse {
-            result: Some(server_auth_response::Result::Ok(AuthSuccess {
+            result: Some(server_auth_response::Result::Ok(Box::new(AuthSuccess {
                 self_user: Some(user.to_wire(true)),
                 server_name: state.server_name.clone(),
                 channels,
@@ -278,7 +278,7 @@ pub(super) async fn authenticate(
                 server_avatar_hash,
                 soundboard_sounds,
                 bulk_token: Some(bulk_token.to_vec()),
-            })),
+            }))),
         },
     )
     .await

@@ -286,6 +286,7 @@ impl ClientSession {
         let auth_resp: ServerAuthResponse = read_proto(&mut recv).await?;
         match auth_resp.result {
             Some(server_auth_response::Result::Ok(ok)) => {
+                let ok = *ok;
                 let self_user = ok.self_user.ok_or_else(|| {
                     ClientError::UnexpectedResponse("AuthSuccess missing self_user".into())
                 })?;
