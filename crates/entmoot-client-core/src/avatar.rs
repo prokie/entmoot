@@ -2,8 +2,9 @@
 //! and set on every server we connect to. Each server makes its own small WebP from it.
 
 use std::fs;
-use std::io::{self, Cursor};
+use std::io::{self, Cursor, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -94,14 +95,38 @@ impl LocalAvatar {
         }
     }
 
-    /// Saves it at `path`, replacing what is there. Blocks.
+    /// Saves it atomically at `path` via a unique synced temp file, replacing what is there.
+    /// Blocks.
     pub(crate) fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
+        static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+
+        if let Some(dir) = path.parent()
+            && !dir.as_os_str().is_empty()
+        {
             fs::create_dir_all(dir)?;
         }
-        let temp = path.with_extension("png.part");
-        fs::write(&temp, &self.png)?;
-        fs::rename(&temp, path)
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "avatar.png".into());
+        let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+
+        let result = (|| -> io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temp)?;
+            file.write_all(&self.png)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, path)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result
     }
 }
 
