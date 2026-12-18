@@ -298,18 +298,21 @@ impl WebcamShareConfig {
     }
 }
 
+/// Minimum even dimension accepted by `entmoot-video` encoders (`16..=7680` × `16..=4320`).
+const MIN_ENCODE_DIM: u32 = 16;
+
 /// Computes aspect-preserving, even-aligned encode dimensions fitting within `(max_w, max_h)`
-/// without ever upscaling beyond `(src_w, src_h)`.
+/// without ever upscaling beyond `(src_w, src_h)` (except clamping up to [`MIN_ENCODE_DIM`]).
 ///
 /// Passing `max_w == 0 || max_h == 0` preserves native captured dimensions (rounded to even).
 pub fn compute_encode_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
-    let sw = (src_w & !1).max(2);
-    let sh = (src_h & !1).max(2);
+    let sw = (src_w & !1).max(MIN_ENCODE_DIM);
+    let sh = (src_h & !1).max(MIN_ENCODE_DIM);
     if max_w == 0 || max_h == 0 {
         return (sw, sh);
     }
-    let mw = (max_w & !1).max(2);
-    let mh = (max_h & !1).max(2);
+    let mw = (max_w & !1).max(MIN_ENCODE_DIM);
+    let mh = (max_h & !1).max(MIN_ENCODE_DIM);
     if sw <= mw && sh <= mh {
         return (sw, sh);
     }
@@ -318,8 +321,8 @@ pub fn compute_encode_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32)
     let scale_h = f64::from(mh) / f64::from(sh);
     let scale = scale_w.min(scale_h);
 
-    let out_w = (((f64::from(sw) * scale).floor() as u32) & !1).clamp(2, mw);
-    let out_h = (((f64::from(sh) * scale).floor() as u32) & !1).clamp(2, mh);
+    let out_w = (((f64::from(sw) * scale).floor() as u32) & !1).clamp(MIN_ENCODE_DIM, mw);
+    let out_h = (((f64::from(sh) * scale).floor() as u32) & !1).clamp(MIN_ENCODE_DIM, mh);
     (out_w, out_h)
 }
 
@@ -480,6 +483,15 @@ mod tests {
         let webcam = WebcamShareConfig::with_quality(StreamQuality::WEBCAM_DEFAULT);
         assert_eq!((webcam.target_width, webcam.target_height), (1280, 720));
         assert_eq!((webcam.fps_num, webcam.bitrate_kbps), (30, 2_500));
+    }
+
+    #[test]
+    fn compute_encode_dimensions_clamps_to_encoder_minimum() {
+        assert_eq!(compute_encode_dimensions(4, 4, 0, 0), (16, 16));
+        assert_eq!(compute_encode_dimensions(2, 100, 1920, 1080), (16, 100));
+        assert_eq!(compute_encode_dimensions(4000, 10, 1920, 1080), (1920, 16));
+        assert_eq!(compute_encode_dimensions(10, 4000, 1920, 1080), (16, 1080));
+        assert_eq!(compute_encode_dimensions(4000, 4000, 4, 4), (16, 16));
     }
 
     #[test]
