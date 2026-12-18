@@ -28,19 +28,33 @@ impl VoiceDatagramTransport {
         header: AudioPacketHeader,
         opus_payload: &[u8],
     ) -> Result<(), ClientError> {
-        let mut buf = BytesMut::with_capacity(AudioPacketHeader::ENCODED_LEN + opus_payload.len());
-        header.encode(&mut buf);
-        buf.extend_from_slice(opus_payload);
-        self.connection.send_datagram(buf.freeze())?;
-        Ok(())
+        send_audio_datagram_on(&self.connection, header, opus_payload)
     }
 
     /// Receives the next audio datagram from the SFU, returning its parsed header and payload slice.
     pub async fn recv_audio_datagram(&self) -> Result<(AudioPacketHeader, Bytes), ClientError> {
-        let mut raw = self.connection.read_datagram().await?;
-        let header = AudioPacketHeader::decode(&mut raw)?;
-        Ok((header, raw))
+        recv_audio_datagram_on(&self.connection).await
     }
+}
+
+pub(super) fn send_audio_datagram_on(
+    connection: &quinn::Connection,
+    header: AudioPacketHeader,
+    opus_payload: &[u8],
+) -> Result<(), ClientError> {
+    let mut buf = BytesMut::with_capacity(AudioPacketHeader::ENCODED_LEN + opus_payload.len());
+    header.encode(&mut buf);
+    buf.extend_from_slice(opus_payload);
+    connection.send_datagram(buf.freeze())?;
+    Ok(())
+}
+
+pub(super) async fn recv_audio_datagram_on(
+    connection: &quinn::Connection,
+) -> Result<(AudioPacketHeader, Bytes), ClientError> {
+    let mut raw = connection.read_datagram().await?;
+    let header = AudioPacketHeader::decode(&mut raw)?;
+    Ok((header, raw))
 }
 
 /// Cloneable handle for publishing and receiving MoQ-style GOP-per-QUIC-uni-stream video frames
@@ -59,9 +73,7 @@ impl VideoStreamTransport {
     ) -> Result<VideoGopSender, ClientError> {
         let mut send = self.connection.open_uni().await?;
         let _ = send.set_priority((header.gop_id & 0x7FFF_FFFF) as i32);
-        let mut hdr_buf = BytesMut::with_capacity(VideoGopHeader::ENCODED_LEN);
-        header.encode(&mut hdr_buf);
-        send.write_all(&hdr_buf).await?;
+        send.write_all(&header.to_bytes()).await?;
         Ok(VideoGopSender { send })
     }
 
@@ -126,9 +138,7 @@ impl VideoGopSender {
                 actual: payload.len(),
             });
         }
-        let mut hdr_buf = BytesMut::with_capacity(VideoFrameHeader::ENCODED_LEN);
-        header.encode(&mut hdr_buf);
-        self.send.write_all(&hdr_buf).await?;
+        self.send.write_all(&header.to_bytes()).await?;
         self.send.write_all(payload).await?;
         Ok(())
     }
@@ -166,7 +176,19 @@ impl VideoGopReceiver {
         let frame_hdr = VideoFrameHeader::decode(&mut slice)?;
 
         let payload_len = frame_hdr.payload_len as usize;
+        if payload_len == 0 {
+            return Ok(Some((frame_hdr, Bytes::new())));
+        }
+        let first = self
+            .recv
+            .read_chunk(payload_len, true)
+            .await?
+            .ok_or(ClientError::Disconnected)?;
+        if first.bytes.len() == payload_len {
+            return Ok(Some((frame_hdr, first.bytes)));
+        }
         let mut payload = BytesMut::with_capacity(payload_len.min(64 * 1024));
+        payload.extend_from_slice(&first.bytes);
         while payload.len() < payload_len {
             let to_read = payload_len - payload.len();
             match self.recv.read_chunk(to_read, true).await? {

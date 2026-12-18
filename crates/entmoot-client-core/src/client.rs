@@ -667,13 +667,12 @@ impl ClientSession {
         header: AudioPacketHeader,
         opus_payload: &[u8],
     ) -> Result<(), ClientError> {
-        self.datagram_transport()
-            .send_audio_datagram(header, opus_payload)
+        media::send_audio_datagram_on(&self.connection, header, opus_payload)
     }
 
     /// Receives the next audio datagram from the SFU, returning its parsed header and payload slice.
     pub async fn recv_audio_datagram(&self) -> Result<(AudioPacketHeader, Bytes), ClientError> {
-        self.datagram_transport().recv_audio_datagram().await
+        media::recv_audio_datagram_on(&self.connection).await
     }
 
     /// Queues a QUIC `CONNECTION_CLOSE` frame without waiting for the endpoint to finish draining.
