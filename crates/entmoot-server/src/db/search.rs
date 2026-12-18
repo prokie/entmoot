@@ -1,13 +1,11 @@
 //! Full-text search of the messages, in the FTS5 index that triggers keep in step with them (see
 //! `migrations/0011_message_search.sql`).
 
+pub use entmoot_proto::MAX_SEARCH_QUERY_CHARS;
 use entmoot_proto::wire::ChatMessage;
 
 use super::Database;
 use super::chat::{ChatDbError, message_query, page_limit};
-
-/// Maximum permitted length of a message search in Unicode scalar values.
-pub const MAX_SEARCH_QUERY_CHARS: usize = 200;
 
 /// Messages found at a time, unless the client asks for another number.
 const DEFAULT_PAGE: u32 = 25;

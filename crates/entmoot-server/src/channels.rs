@@ -4,19 +4,16 @@
 use std::ops::RangeInclusive;
 
 use entmoot_proto::wire::{ChannelInfo, ChannelKind};
+pub use entmoot_proto::{AFK_TIMEOUT_RANGE_SECS, MAX_CHANNEL_NAME_CHARS};
 use tokio::sync::{Mutex, watch};
 use tracing::warn;
 
 use crate::db::{ChannelChanges, ChannelRow, Database};
 
-/// Longest channel name, in Unicode scalar values.
-pub const MAX_CHANNEL_NAME_CHARS: usize = 64;
 /// Voice bitrate caps a channel may have, in kbps (the client's Opus bitrate range).
 pub const VOICE_BITRATE_CAP_RANGE_KBPS: RangeInclusive<u32> = 16..=510;
 /// Bitrate cap of a voice channel created without one.
 pub const DEFAULT_VOICE_BITRATE_CAP_KBPS: u32 = 256;
-/// AFK timeouts the AFK channel may have, in seconds: a minute to a day.
-pub const AFK_TIMEOUT_RANGE_SECS: RangeInclusive<u32> = 60..=86_400;
 
 /// Why a channel change was refused.
 #[derive(Debug)]

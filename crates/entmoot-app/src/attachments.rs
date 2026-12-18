@@ -6,12 +6,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use entmoot_client_core::{DecodedImage, UploadId};
+pub use entmoot_proto::MAX_ATTACHMENTS_PER_MESSAGE;
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::wire::{AttachmentInfo, NewAttachment};
 use iced::widget::image;
-
-/// Most files one message can attach (the server's limit).
-pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
 
 /// A file uploading to attach to the next message in a channel.
 #[derive(Debug, Clone, PartialEq, Eq)]

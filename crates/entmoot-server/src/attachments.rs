@@ -3,16 +3,12 @@
 
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::wire::NewAttachment;
+pub use entmoot_proto::{MAX_ATTACHMENTS_PER_MESSAGE, MAX_FILENAME_CHARS};
 use tracing::{debug, error, warn};
 
 use crate::blobs::BlobStore;
 use crate::db::{AttachmentDraft, BlobImageRow, ChatDbError, Database};
 use crate::images;
-
-/// Most files one message can attach.
-pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
-/// Longest attachment file name, in characters.
-pub const MAX_FILENAME_CHARS: usize = 255;
 
 /// Works out, once per blob, whether an uploaded blob is an image, and if so records its type
 /// and size and stores its thumbnail. Failures are logged; the upload still counts.

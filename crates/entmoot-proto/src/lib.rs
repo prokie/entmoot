@@ -43,6 +43,30 @@ pub const MAX_SOUNDBOARD_SOUNDS: usize = 64;
 /// longest emoji sequences, such as a family with skin tones.
 pub const MAX_SOUNDBOARD_EMOJI_CHARS: usize = 16;
 
+/// Longest channel name, in Unicode scalar values.
+pub const MAX_CHANNEL_NAME_CHARS: usize = 64;
+
+/// AFK timeouts a voice channel may have, in seconds: a minute to a day.
+pub const AFK_TIMEOUT_RANGE_SECS: std::ops::RangeInclusive<u32> = 60..=86_400;
+
+/// Most files one chat message can attach.
+pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
+
+/// Longest attachment file name, in characters.
+pub const MAX_FILENAME_CHARS: usize = 255;
+
+/// Maximum permitted length of a single chat message in Unicode scalar values.
+pub const MAX_MESSAGE_CHARS: usize = 8_000;
+
+/// Maximum permitted length of a reaction emoji token in Unicode scalar values.
+pub const MAX_EMOJI_CHARS: usize = 32;
+
+/// Maximum messages returned in one `ListMessages` page.
+pub const MAX_LIST_MESSAGES_LIMIT: u32 = 100;
+
+/// Maximum permitted length of a message search query in Unicode scalar values.
+pub const MAX_SEARCH_QUERY_CHARS: usize = 200;
+
 fn has_valid_chars(s: &str, min: usize, max: usize, reject: impl Fn(char) -> bool) -> bool {
     if s.len() > max.saturating_mul(4) {
         return false;

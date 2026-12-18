@@ -6,17 +6,11 @@ use entmoot_proto::wire::{
     AttachmentInfo, ChannelKind, ChatMessage, ListMessagesResponse, ReactionSummary, ReadStateInfo,
     Role,
 };
+pub use entmoot_proto::{MAX_EMOJI_CHARS, MAX_LIST_MESSAGES_LIMIT, MAX_MESSAGE_CHARS};
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
 use super::{BlobImageRow, Database, unix_now_ms};
-
-/// Maximum permitted length of a single chat message in Unicode scalar values.
-pub const MAX_MESSAGE_CHARS: usize = 8_000;
-/// Maximum permitted length of a reaction emoji token in Unicode scalar values.
-pub const MAX_EMOJI_CHARS: usize = 32;
-/// Maximum messages returned in one `ListMessages` page.
-pub const MAX_LIST_MESSAGES_LIMIT: u32 = 100;
 
 /// A query for the columns [`row_to_chat_message`] reads, from the messages `m` and their authors
 /// `u` that the `FROM` clause and everything after it, `$from`, name.

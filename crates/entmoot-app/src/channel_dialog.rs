@@ -3,10 +3,8 @@
 //! enforces it).
 
 use entmoot_client_core::{ChannelChanges, ClientCommand};
+pub use entmoot_proto::MAX_CHANNEL_NAME_CHARS;
 use entmoot_proto::wire::{ChannelInfo, ChannelKind};
-
-/// Longest channel name the server accepts, in characters.
-pub const MAX_CHANNEL_NAME_CHARS: usize = 64;
 /// Voice bitrate caps offered in the dialog, in kbps.
 pub const BITRATE_CAP_PRESETS_KBPS: [u32; 7] = [64, 96, 128, 192, 256, 320, 510];
 /// Bitrate cap preselected for a new voice channel.
