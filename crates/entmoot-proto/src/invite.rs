@@ -127,6 +127,8 @@ pub enum InviteUriError {
     InvalidScheme,
     #[error("URI is missing a host")]
     MissingHost,
+    #[error("URI port must be 1..=65535")]
+    InvalidPort,
     #[error("invalid TLS certificate fingerprint")]
     InvalidFingerprint,
     #[error("invite code cannot be empty")]
@@ -220,11 +222,17 @@ impl FromStr for InviteUri {
             return Err(InviteUriError::UnexpectedComponent("query"));
         }
 
-        let host_raw = parsed.host_str().ok_or(InviteUriError::MissingHost)?;
+        let host_raw = parsed
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or(InviteUriError::MissingHost)?;
         // Strip brackets around IPv6 hosts so callers get the canonical address string.
         let host = strip_ipv6_brackets(host_raw).to_string();
 
         let port = parsed.port().unwrap_or(DEFAULT_PORT);
+        if port == 0 {
+            return Err(InviteUriError::InvalidPort);
+        }
 
         let mut fingerprint = None;
         let mut invite_code = None;
@@ -306,6 +314,21 @@ mod tests {
         assert_eq!(
             "entmoot://example.com#invite=".parse::<InviteUri>(),
             Err(InviteUriError::EmptyInviteCode)
+        );
+    }
+
+    #[test]
+    fn rejects_empty_host_and_port_zero() {
+        for input in ["entmoot://", "entmoot:///", "entmoot://#invite=abc"] {
+            assert_eq!(
+                input.parse::<InviteUri>(),
+                Err(InviteUriError::MissingHost),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            "entmoot://example.com:0".parse::<InviteUri>(),
+            Err(InviteUriError::InvalidPort)
         );
     }
 
