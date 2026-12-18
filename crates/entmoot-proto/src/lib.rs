@@ -44,24 +44,41 @@ pub const MAX_SOUNDBOARD_SOUNDS: usize = 64;
 /// longest emoji sequences, such as a family with skin tones.
 pub const MAX_SOUNDBOARD_EMOJI_CHARS: usize = 16;
 
+fn has_valid_chars(s: &str, min: usize, max: usize, reject: impl Fn(char) -> bool) -> bool {
+    if s.len() > max.saturating_mul(4) {
+        return false;
+    }
+    let mut count = 0usize;
+    for c in s.chars() {
+        if reject(c) {
+            return false;
+        }
+        count += 1;
+        if count > max {
+            return false;
+        }
+    }
+    count >= min
+}
+
 /// Whether `name`, already trimmed, is a display name servers accept: 1 to
-/// [`MAX_DISPLAY_NAME_CHARS`] characters.
+/// [`MAX_DISPLAY_NAME_CHARS`] non-control characters.
 pub fn is_valid_display_name(name: &str) -> bool {
-    (1..=MAX_DISPLAY_NAME_CHARS).contains(&name.chars().count())
+    has_valid_chars(name, 1, MAX_DISPLAY_NAME_CHARS, char::is_control)
 }
 
 /// Whether `name`, already trimmed, is a soundboard clip name servers accept: 1 to
 /// [`MAX_SOUNDBOARD_NAME_CHARS`] non-control characters.
 pub fn is_valid_soundboard_name(name: &str) -> bool {
-    let len = name.chars().count();
-    (1..=MAX_SOUNDBOARD_NAME_CHARS).contains(&len) && !name.chars().any(char::is_control)
+    has_valid_chars(name, 1, MAX_SOUNDBOARD_NAME_CHARS, char::is_control)
 }
 
 /// Whether `emoji`, already trimmed, is a soundboard clip emoji servers accept: empty (none),
 /// or 1 to [`MAX_SOUNDBOARD_EMOJI_CHARS`] characters with no spaces or control characters.
 pub fn is_valid_soundboard_emoji(emoji: &str) -> bool {
-    emoji.chars().count() <= MAX_SOUNDBOARD_EMOJI_CHARS
-        && !emoji.chars().any(|c| c.is_control() || c.is_whitespace())
+    has_valid_chars(emoji, 0, MAX_SOUNDBOARD_EMOJI_CHARS, |c| {
+        c.is_control() || c.is_whitespace()
+    })
 }
 
 #[cfg(test)]
@@ -69,11 +86,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn display_names_have_1_to_32_characters() {
+    fn display_names_have_1_to_32_non_control_characters() {
         assert!(!is_valid_display_name(""));
         assert!(is_valid_display_name("Treebeard"));
         assert!(is_valid_display_name(&"é".repeat(32)));
         assert!(!is_valid_display_name(&"a".repeat(33)));
+        assert!(!is_valid_display_name("Alice\nBob"));
+        assert!(!is_valid_display_name("Alice\rBob"));
+        assert!(!is_valid_display_name("Alice\x1b[31m"));
+        assert!(!is_valid_display_name("a\0b"));
+    }
+
+    #[test]
+    fn soundboard_names_reject_control_characters() {
+        assert!(!is_valid_soundboard_name(""));
+        assert!(is_valid_soundboard_name("Airhorn"));
+        assert!(!is_valid_soundboard_name(&"a".repeat(33)));
+        assert!(!is_valid_soundboard_name("Air\nhorn"));
+        assert!(!is_valid_soundboard_name("Air\x1bhorn"));
     }
 
     #[test]
