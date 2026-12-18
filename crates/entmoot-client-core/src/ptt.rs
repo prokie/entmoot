@@ -164,8 +164,10 @@ impl Drop for GlobalPttListener {
     fn drop(&mut self) {
         // The X11 poller stops its thread in its own `Drop`.
         #[cfg(all(feature = "global-ptt", target_os = "linux"))]
-        if let LinuxPtt::Portal(task) = &self.linux {
-            task.abort();
+        if let LinuxPtt::Portal { stop_tx } = &mut self.linux {
+            if let Some(tx) = stop_tx.take() {
+                let _ = tx.send(());
+            }
             info!("stopped Linux GlobalShortcuts PTT listener");
         }
         #[cfg(all(feature = "global-ptt", target_os = "windows"))]
@@ -182,8 +184,10 @@ impl Drop for GlobalPttListener {
 
 #[cfg(all(feature = "global-ptt", target_os = "linux"))]
 enum LinuxPtt {
-    /// `GlobalShortcuts` portal subscription task.
-    Portal(tokio::task::JoinHandle<()>),
+    /// Signals the `GlobalShortcuts` portal task to release PTT and close its D-Bus session.
+    Portal {
+        stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    },
     /// X11 key and pointer state poller, held only to keep it running.
     X11 { _poller: x11::X11PttPoller },
 }
@@ -274,32 +278,55 @@ async fn start_linux_portal(
 
     match setup {
         Ok((proxy, session, trigger_desc, mut activated, mut deactivated)) => {
+            let session_path = toml::Value::try_from(&session)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned));
+            let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
             info!(binding = %trigger_desc, "bound Wayland GlobalShortcuts PTT hotkey");
-            let task = tokio::spawn(async move {
-                // Keep `proxy` and `session` alive for the lifetime of the shortcut subscription.
-                let _keep_alive = (proxy, session);
+            tokio::spawn(async move {
+                // Keep `proxy` alive while the subscription runs, and close `session` cleanly on exit.
+                let _keep_alive = proxy;
+                let mut pressed = false;
                 loop {
                     tokio::select! {
+                        _ = &mut stop_rx => break,
                         ev = activated.next() => {
                             let Some(ev) = ev else { break; };
-                            if ev.shortcut_id() == SHORTCUT_ID {
+                            if ev.shortcut_id() == SHORTCUT_ID
+                                && session_path
+                                    .as_deref()
+                                    .is_none_or(|p| ev.session_handle().as_str() == p)
+                            {
+                                pressed = true;
                                 on_state(true);
                             }
                         }
                         ev = deactivated.next() => {
                             let Some(ev) = ev else { break; };
-                            if ev.shortcut_id() == SHORTCUT_ID {
+                            if ev.shortcut_id() == SHORTCUT_ID
+                                && session_path
+                                    .as_deref()
+                                    .is_none_or(|p| ev.session_handle().as_str() == p)
+                            {
+                                pressed = false;
                                 on_state(false);
                             }
                         }
                     }
                 }
-                on_state(false);
+                if pressed {
+                    on_state(false);
+                }
+                if let Err(e) = session.close().await {
+                    warn!(error = %e, "failed to close Wayland GlobalShortcuts session");
+                }
             });
 
             (
                 Some(GlobalPttListener {
-                    linux: LinuxPtt::Portal(task),
+                    linux: LinuxPtt::Portal {
+                        stop_tx: Some(stop_tx),
+                    },
                 }),
                 PttStatus::Active {
                     binding: format!("Wayland Portal: {trigger_desc}"),
