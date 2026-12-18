@@ -384,6 +384,18 @@ impl ClientProfileStore {
         Ok(toml::from_str(&raw)?)
     }
 
+    /// Renames a corrupt `config.toml` to `config.toml.corrupt` so a subsequent save does not
+    /// silently overwrite the user's file.
+    pub(crate) fn backup_corrupt_config(&self) -> std::io::Result<Option<PathBuf>> {
+        let path = self.config_path();
+        let backup = path.with_extension("toml.corrupt");
+        match fs::rename(&path, &backup) {
+            Ok(()) => Ok(Some(backup)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Persists `config` atomically into `config.toml`.
     pub fn save_config(&self, config: &ClientConfig) -> Result<(), StorageError> {
         static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -438,6 +450,22 @@ mod tests {
                 "{bad:?} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn backup_corrupt_config_moves_unreadable_file_aside() {
+        let dir = tempdir().unwrap();
+        let store = ClientProfileStore::open_at(dir.path().join("cfg"), dir.path().join("data"));
+        assert_eq!(store.backup_corrupt_config().unwrap(), None);
+
+        fs::create_dir_all(&store.config_dir).unwrap();
+        fs::write(store.config_path(), "not = [valid toml").unwrap();
+        assert!(store.load_config().is_err());
+
+        let backup = store.backup_corrupt_config().unwrap().unwrap();
+        assert_eq!(backup, store.config_dir.join("config.toml.corrupt"));
+        assert!(!store.config_path().exists());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "not = [valid toml");
     }
 
     #[test]

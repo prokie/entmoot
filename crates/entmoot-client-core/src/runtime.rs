@@ -132,7 +132,26 @@ pub async fn run_client_actor(
             ClientIdentity::generate()
         }
     };
-    let config = store.load_config().unwrap_or_default();
+    let config = match store.load_config() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            warn!(error = %e, "failed to load client config; backing up corrupt file");
+            let backup_note = match store.backup_corrupt_config() {
+                Ok(Some(path)) => format!(" (backed up to {})", path.display()),
+                Ok(None) => String::new(),
+                Err(backup_err) => {
+                    warn!(error = %backup_err, "failed to back up corrupt config file");
+                    String::new()
+                }
+            };
+            update_tx
+                .emit(ClientUpdate::Error(format!(
+                    "Failed to load config.toml: {e}{backup_note}. Using defaults."
+                )))
+                .await;
+            ClientConfig::default()
+        }
+    };
 
     let pk = identity.public_key_bytes();
     let public_key_short = format!(
