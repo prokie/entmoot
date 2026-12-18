@@ -9,6 +9,7 @@ pub mod avatar;
 pub mod blobs;
 pub mod client;
 pub mod identity;
+pub mod mention;
 pub mod ptt;
 pub mod runtime;
 pub mod storage;

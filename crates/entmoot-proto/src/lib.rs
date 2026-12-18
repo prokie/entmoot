@@ -2,7 +2,6 @@ pub mod auth;
 pub mod blob;
 pub mod invite;
 pub mod media;
-pub mod mention;
 
 #[allow(clippy::large_enum_variant)]
 pub mod wire {

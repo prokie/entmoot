@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use entmoot_client_core::MessagePage;
-use entmoot_proto::mention;
+use entmoot_client_core::mention;
 use entmoot_proto::wire::{
     ChatEvent, ChatMessage, ListMessagesResponse, ReadStateInfo, UserInfo, chat_event,
 };

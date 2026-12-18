@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use entmoot_audio::SoundEffect;
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::invite::InviteUri;
-use entmoot_proto::mention;
 use entmoot_proto::wire::{ChannelKind, ChatEvent, NewAttachment, Role, chat_event};
 use tracing::warn;
 
 use crate::attachments::UploadId;
 use crate::client::{ChannelChanges, ClientError, MessagePage};
+use crate::mention;
 
 use super::connection::Slot;
 use super::{ActorState, ClientUpdate};

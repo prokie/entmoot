@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use entmoot_proto::mention::{self, Segment};
+use entmoot_client_core::mention::{self, Segment};
 use url::Url;
 
 /// Converts bare `http://`, `https://`, and `www.` URLs in `content` into Markdown links so

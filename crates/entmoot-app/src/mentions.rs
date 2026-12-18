@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::cmp::Reverse;
 
-use entmoot_proto::mention::{self, Segment};
+use entmoot_client_core::mention::{self, Segment};
 use entmoot_proto::wire::UserInfo;
 
 /// Links a mention in a message's Markdown to its member: this scheme, then the user ID. The
