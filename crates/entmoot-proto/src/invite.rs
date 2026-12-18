@@ -14,6 +14,16 @@ use crate::cert::{CertFingerprint, InvalidCertFingerprint};
 ///
 /// The TLS fingerprint and invite token live in the URL fragment (`#...`) so they are
 /// never leaked to HTTP proxies or referrer headers if pasted into chat/web links.
+///
+/// ```
+/// use entmoot_proto::invite::InviteUri;
+///
+/// let uri: InviteUri = "entmoot://chat.example.com:5500#invite=welcome".parse()?;
+/// assert_eq!(uri.host(), "chat.example.com");
+/// assert_eq!(uri.port(), 5500);
+/// assert_eq!(uri.invite_code(), Some("welcome"));
+/// # Ok::<(), entmoot_proto::invite::InviteUriError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "RawInviteUri"))]

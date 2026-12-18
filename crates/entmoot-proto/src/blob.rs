@@ -46,6 +46,16 @@ impl BlobHash {
 
     /// Parses exactly 64 lowercase hex characters. Anything else is refused, which keeps the
     /// hash safe to use as a file name.
+    ///
+    /// ```
+    /// use entmoot_proto::blob::BlobHash;
+    ///
+    /// let hex = "ab".repeat(32);
+    /// let hash = BlobHash::parse(&hex)?;
+    /// assert_eq!(hash.shard(), "ab");
+    /// assert_eq!(hash.to_string(), hex);
+    /// # Ok::<(), entmoot_proto::blob::InvalidBlobHash>(())
+    /// ```
     pub fn parse(s: &str) -> Result<Self, InvalidBlobHash> {
         let digits = s.as_bytes();
         if digits.len() != 64 {

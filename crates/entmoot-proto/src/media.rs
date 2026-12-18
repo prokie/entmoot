@@ -149,6 +149,21 @@ impl BitOrAssign for AudioFlags {
 /// - bytes 2..6: `track_id: u32`
 /// - bytes 6..10: `seq: u32`
 /// - bytes 10..18: `timestamp_us: u64`
+///
+/// ```
+/// use entmoot_proto::media::{AudioCodecId, AudioFlags, AudioPacketHeader};
+///
+/// let hdr = AudioPacketHeader {
+///     flags: AudioFlags::STEREO | AudioFlags::SPEECH,
+///     codec: AudioCodecId::Opus,
+///     track_id: 1,
+///     seq: 42,
+///     timestamp_us: 840_000,
+/// };
+/// let raw = hdr.to_bytes();
+/// assert_eq!(AudioPacketHeader::decode(&mut &raw[..])?, hdr);
+/// # Ok::<(), entmoot_proto::media::MediaHeaderError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioPacketHeader {
     pub flags: AudioFlags,

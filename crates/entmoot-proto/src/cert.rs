@@ -53,6 +53,15 @@ impl CertFingerprint {
     }
 
     /// Parses a URL-safe base64 (no padding) SHA-256 fingerprint.
+    ///
+    /// ```
+    /// use entmoot_proto::cert::CertFingerprint;
+    ///
+    /// let fp = CertFingerprint::from_bytes([7u8; 32]);
+    /// let encoded = fp.to_base64_url();
+    /// assert_eq!(CertFingerprint::from_base64_url(&encoded)?, fp);
+    /// # Ok::<(), entmoot_proto::cert::InvalidCertFingerprint>(())
+    /// ```
     pub fn from_base64_url(s: &str) -> Result<Self, InvalidCertFingerprint> {
         if s.len() != Self::BASE64_URL_LEN {
             return Err(InvalidCertFingerprint);

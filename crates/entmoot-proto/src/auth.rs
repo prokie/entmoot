@@ -14,6 +14,16 @@ pub const AUTH_SIGNING_PAYLOAD_LEN: usize =
 ///
 /// Binding the signature to the server's leaf certificate SHA-256 fingerprint prevents
 /// cross-server replay or relay attacks.
+///
+/// ```
+/// use entmoot_proto::auth::{AUTH_NONCE_LEN, AUTH_SIGNING_PAYLOAD_LEN, build_auth_signing_payload};
+/// use entmoot_proto::cert::CertFingerprint;
+///
+/// let nonce = [1u8; AUTH_NONCE_LEN];
+/// let fp = CertFingerprint::from_bytes([2u8; 32]);
+/// let payload = build_auth_signing_payload(&nonce, &fp);
+/// assert_eq!(payload.len(), AUTH_SIGNING_PAYLOAD_LEN);
+/// ```
 pub fn build_auth_signing_payload(
     nonce: &[u8; AUTH_NONCE_LEN],
     server_fingerprint: &CertFingerprint,
