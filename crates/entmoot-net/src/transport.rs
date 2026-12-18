@@ -156,7 +156,7 @@ pub fn create_client_endpoint(bind_addr: SocketAddr) -> Result<Endpoint, NetErro
 
 #[cfg(test)]
 mod tests {
-    use entmoot_proto::invite::CertFingerprint;
+    use entmoot_proto::cert::CertFingerprint;
     use entmoot_proto::wire::{ClientHello, ServerChallenge};
     use tempfile::tempdir;
 

@@ -8,7 +8,8 @@ use entmoot_audio::{
     AudioAppSource, AudioDeviceInfo, MicTestSnapshot, SoundEffect, VoiceDspConfig,
 };
 use entmoot_proto::blob::BlobHash;
-use entmoot_proto::invite::{CertFingerprint, InviteUri};
+use entmoot_proto::cert::CertFingerprint;
+use entmoot_proto::invite::InviteUri;
 use entmoot_proto::wire::{
     BanInfo, ChannelInfo, ChannelKind, ChatEvent, InviteInfo, ListMessagesResponse, NewAttachment,
     ReadStateInfo, Role, SearchMessagesResponse, SoundboardSoundInfo, UserInfo, VideoStreamInfo,

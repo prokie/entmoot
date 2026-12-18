@@ -9,7 +9,7 @@ mod tray;
 
 use entmoot_client_core::{ClientCommand, ClientUpdate, SavedServer, VideoFrameSlot};
 use entmoot_proto::blob::BlobHash;
-use entmoot_proto::invite::CertFingerprint;
+use entmoot_proto::cert::CertFingerprint;
 use entmoot_proto::wire::{ChannelInfo, ChannelKind, Role, UserInfo, VoiceParticipant};
 use tokio::sync::mpsc;
 

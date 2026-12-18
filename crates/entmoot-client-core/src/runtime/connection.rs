@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use entmoot_audio::SoundEffect;
-use entmoot_proto::invite::{CertFingerprint, InviteUri};
+use entmoot_proto::cert::CertFingerprint;
+use entmoot_proto::invite::InviteUri;
 use entmoot_proto::wire::{
     AuthErrorCode, ChannelInfo, ReadStateInfo, SoundboardSoundInfo, UserInfo,
     VoiceChannelParticipants,

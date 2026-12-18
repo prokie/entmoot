@@ -6,7 +6,8 @@ use entmoot_net::framing::{read_proto, write_proto};
 use entmoot_net::tls::TlsTrustMode;
 use entmoot_net::transport::{build_client_config, create_client_endpoint};
 use entmoot_proto::PROTOCOL_VERSION;
-use entmoot_proto::invite::{CertFingerprint, InviteUri};
+use entmoot_proto::cert::CertFingerprint;
+use entmoot_proto::invite::InviteUri;
 use entmoot_proto::wire::{
     AuthErrorCode, ChannelKind, ClientAuth, ClientCapabilities, ClientHello, Role,
     ServerAuthResponse, ServerChallenge, VideoCodec, server_auth_response,

@@ -11,7 +11,7 @@ use entmoot_client_core::{
     WebcamDeviceInfo,
 };
 use entmoot_proto::blob::BlobHash;
-use entmoot_proto::invite::CertFingerprint;
+use entmoot_proto::cert::CertFingerprint;
 use entmoot_proto::wire::{
     AttachmentInfo, BanInfo, ChannelInfo, ChannelKind, Role, SoundboardSoundInfo, UserInfo,
     VideoStreamInfo, VideoStreamKind, VoiceParticipant,

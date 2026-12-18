@@ -18,7 +18,8 @@ use entmoot_net::transport::{
     build_bulk_client_config, build_client_config, create_client_endpoint,
 };
 use entmoot_proto::auth::AUTH_NONCE_LEN;
-use entmoot_proto::invite::{CertFingerprint, InviteUri};
+use entmoot_proto::cert::CertFingerprint;
+use entmoot_proto::invite::InviteUri;
 use entmoot_proto::media::{AudioPacketHeader, MediaHeaderError};
 use entmoot_proto::wire::{
     AuthErrorCode, BulkAttachRequest, BulkAttachResponse, ChannelInfo, ChatEvent, ClientAuth,

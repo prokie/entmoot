@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use directories::ProjectDirs;
 use entmoot_audio::{InputMode, VoiceDspConfig};
-use entmoot_proto::invite::{CertFingerprint, InviteUri};
+use entmoot_proto::cert::CertFingerprint;
+use entmoot_proto::invite::InviteUri;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

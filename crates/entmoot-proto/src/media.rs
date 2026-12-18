@@ -4,7 +4,7 @@ use thiserror::Error;
 pub const MEDIA_HEADER_VERSION: u8 = 2;
 pub const MAX_VIDEO_FRAME_BYTES: u32 = 16 * 1024 * 1024; // 16 MiB sanity limit
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum MediaHeaderError {
     #[error("buffer too short: needed {needed} bytes, had {available}")]
     BufferTooShort { needed: usize, available: usize },

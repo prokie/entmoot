@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod blob;
+pub mod cert;
 pub mod invite;
 pub mod media;
 

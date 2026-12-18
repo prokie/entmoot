@@ -9,7 +9,7 @@ use ed25519_dalek::pkcs8::spki::der::pem::LineEnding;
 use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use ed25519_dalek::{Signer, SigningKey};
 use entmoot_proto::auth::{AUTH_NONCE_LEN, build_auth_signing_payload};
-use entmoot_proto::invite::CertFingerprint;
+use entmoot_proto::cert::CertFingerprint;
 use rand::Rng;
 use thiserror::Error;
 

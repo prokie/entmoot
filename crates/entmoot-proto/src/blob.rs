@@ -10,7 +10,7 @@ use thiserror::Error;
 pub struct BlobHash([u8; 32]);
 
 /// A string that is not 64 lowercase hex characters.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("blob hashes are 64 lowercase hex characters")]
 pub struct InvalidBlobHash;
 
@@ -51,6 +51,24 @@ fn hex_value(digit: u8) -> Result<u8, InvalidBlobHash> {
         b'0'..=b'9' => Ok(digit - b'0'),
         b'a'..=b'f' => Ok(digit - b'a' + 10),
         _ => Err(InvalidBlobHash),
+    }
+}
+
+impl AsRef<[u8]> for BlobHash {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<[u8; 32]> for BlobHash {
+    fn from(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<BlobHash> for [u8; 32] {
+    fn from(hash: BlobHash) -> Self {
+        hash.0
     }
 }
 

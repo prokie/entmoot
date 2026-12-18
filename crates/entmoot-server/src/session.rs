@@ -13,7 +13,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use entmoot_net::framing::{MAX_HANDSHAKE_FRAME_BYTES, read_proto_with_limit, write_proto};
 use entmoot_proto::BULK_ATTACH_TOKEN_LEN;
-use entmoot_proto::invite::CertFingerprint;
+use entmoot_proto::cert::CertFingerprint;
 use entmoot_proto::wire::{
     BulkAttachRequest, BulkAttachResponse, ChatEvent, ServerEnvelope, UserInfo, VoiceRoomEvent,
 };

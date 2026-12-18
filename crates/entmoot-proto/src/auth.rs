@@ -1,4 +1,4 @@
-use crate::invite::CertFingerprint;
+use crate::cert::CertFingerprint;
 
 const AUTH_DOMAIN_SEPARATOR: &[u8] = b"entmoot-auth-v1:";
 

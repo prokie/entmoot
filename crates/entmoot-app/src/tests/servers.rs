@@ -3,7 +3,8 @@
 
 use entmoot_client_core::{ClientCommand, ClientUpdate, Departure, SavedServer, UpdateStatus};
 use entmoot_proto::blob::BlobHash;
-use entmoot_proto::invite::{CertFingerprint, InviteUri};
+use entmoot_proto::cert::CertFingerprint;
+use entmoot_proto::invite::InviteUri;
 use entmoot_proto::wire::{
     ChannelInfo, ChannelKind, Role, UserInfo, VideoStreamKind, VoiceParticipant,
 };
