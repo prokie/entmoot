@@ -4,19 +4,19 @@
 //! connections, authenticated control-stream RPCs, global Push-to-Talk hotkeys, and the
 //! full-duplex voice-call engine, completely decoupled from any UI framework.
 
-pub mod attachments;
-pub mod avatar;
+mod attachments;
+mod avatar;
 pub mod blobs;
-pub mod client;
-pub mod identity;
+mod client;
+mod identity;
 pub mod mention;
-pub mod ptt;
-pub mod runtime;
-pub mod storage;
+mod ptt;
+mod runtime;
+mod storage;
 #[cfg(feature = "self-update")]
 pub use entmoot_updater as update;
-pub mod video;
-pub mod voice;
+mod video;
+mod voice;
 
 pub use attachments::{
     DecodedImage, ImageFrame, UploadId, load_image, save_blob, server_cache_dir,

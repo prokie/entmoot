@@ -17,7 +17,7 @@ use crate::attachments::{DecodedImage, ImageFrame, check_decode_alloc, decode_li
 
 /// Our avatar is kept as a square at most this many pixels wide, so uploading it to a server
 /// that lacks it is quick. Servers shrink it further.
-pub const LOCAL_AVATAR_MAX_SIDE: u32 = 512;
+pub(crate) const LOCAL_AVATAR_MAX_SIDE: u32 = 512;
 
 /// Our avatar, as kept on disk.
 #[derive(Clone)]

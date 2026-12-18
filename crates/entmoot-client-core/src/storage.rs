@@ -359,7 +359,7 @@ impl ClientProfileStore {
         self.cache_dir.join("updates")
     }
 
-    /// Path to our avatar, a PNG (see [`crate::avatar`]).
+    /// Path to our avatar, a PNG.
     pub fn avatar_path(&self) -> PathBuf {
         self.data_dir.join("avatar.png")
     }

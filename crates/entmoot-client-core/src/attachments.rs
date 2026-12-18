@@ -53,7 +53,7 @@ const MIN_FRAME_DELAY: Duration = Duration::from_millis(10);
 /// See [`MIN_FRAME_DELAY`].
 const SHORT_FRAME_DELAY: Duration = Duration::from_millis(100);
 /// The image cache is trimmed to this size when the client starts.
-pub const IMAGE_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const IMAGE_CACHE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 /// Maximum number of images decoded concurrently per connection.
 const MAX_CONCURRENT_IMAGE_DECODES: usize = 4;
 /// Shortest time between two progress reports of one transfer.
@@ -67,7 +67,7 @@ pub type UploadId = u64;
 
 static NEXT_UPLOAD_ID: AtomicU64 = AtomicU64::new(1);
 
-/// An image decoded to 8-bit RGBA for display, at most [`MAX_DISPLAY_SIDE`] wide and tall.
+/// An image decoded to 8-bit RGBA for display, at most `4096` pixels wide and tall.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DecodedImage {
     /// Width in pixels.

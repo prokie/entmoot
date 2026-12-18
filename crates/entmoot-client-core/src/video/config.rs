@@ -302,7 +302,7 @@ impl WebcamShareConfig {
 const MIN_ENCODE_DIM: u32 = 16;
 
 /// Computes aspect-preserving, even-aligned encode dimensions fitting within `(max_w, max_h)`
-/// without ever upscaling beyond `(src_w, src_h)` (except clamping up to [`MIN_ENCODE_DIM`]).
+/// without ever upscaling beyond `(src_w, src_h)` (except clamping up to `16`).
 ///
 /// Passing `max_w == 0 || max_h == 0` preserves native captured dimensions (rounded to even).
 pub fn compute_encode_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {

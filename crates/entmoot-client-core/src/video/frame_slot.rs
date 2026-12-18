@@ -111,7 +111,7 @@ impl VideoFrameSlot {
     }
 
     /// Publishes a newly decoded NV12 frame and returns its new generation number.
-    pub fn publish(&self, frame: VideoFrame) -> u64 {
+    pub(crate) fn publish(&self, frame: VideoFrame) -> u64 {
         let (next_gen, displaced) = match self.inner.frame.write() {
             Ok(mut guard) => {
                 let next_gen = guard.as_ref().map_or(1, |f| f.generation + 1);
@@ -162,7 +162,7 @@ impl VideoFrameSlot {
 
     /// Number of [`Self::latest`] calls so far. A producer can skip work while this stops
     /// changing, because nothing is displaying the slot.
-    pub fn read_count(&self) -> u64 {
+    pub(crate) fn read_count(&self) -> u64 {
         self.inner.reads.load(Ordering::Relaxed)
     }
 
