@@ -448,14 +448,37 @@ impl ActorState {
         // Capture startup can show an interactive picker (e.g. the ScreenCast portal), so it
         // runs in a task to keep mute, chat and voice responsive meanwhile.
         tokio::spawn(async move {
+            struct PanicGuard(
+                Option<(
+                    tokio::sync::mpsc::Sender<PendingPublish>,
+                    String,
+                    PublishSettings,
+                )>,
+            );
+
+            impl Drop for PanicGuard {
+                fn drop(&mut self) {
+                    if let Some((tx, origin_channel_id, settings)) = self.0.take() {
+                        let _ = tx.try_send(PendingPublish {
+                            origin_channel_id,
+                            settings,
+                            result: Err(CaptureError::Backend("capture task panicked".into())),
+                        });
+                    }
+                }
+            }
+
+            let mut guard = PanicGuard(Some((tx, origin_channel_id, settings)));
             let result = capture.await;
-            let _ = tx
-                .send(PendingPublish {
-                    origin_channel_id,
-                    settings,
-                    result,
-                })
-                .await;
+            if let Some((tx, origin_channel_id, settings)) = guard.0.take() {
+                let _ = tx
+                    .send(PendingPublish {
+                        origin_channel_id,
+                        settings,
+                        result,
+                    })
+                    .await;
+            }
         });
         true
     }
