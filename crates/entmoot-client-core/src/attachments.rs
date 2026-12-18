@@ -18,10 +18,12 @@ use entmoot_proto::blob::BlobHash;
 use image::RgbaImage;
 use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
+use image::error::{LimitError, LimitErrorKind};
 use image::imageops::{self, FilterType};
 use image::metadata::Orientation;
 use image::{
-    AnimationDecoder, Delay, DynamicImage, Frames, ImageDecoder, ImageFormat, ImageReader, Limits,
+    AnimationDecoder, Delay, DynamicImage, Frames, ImageDecoder, ImageError, ImageFormat,
+    ImageReader, Limits,
 };
 use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info, warn};
@@ -464,6 +466,7 @@ fn decode_for_display(path: &Path) -> Result<DecodedImage, ClientError> {
     }
     reader.limits(decode_limits());
     let mut decoder = reader.into_decoder()?;
+    check_decode_alloc(decoder.total_bytes())?;
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
@@ -490,6 +493,28 @@ pub(crate) fn decode_limits() -> Limits {
     limits
 }
 
+/// Rejects an image whose decoded buffer would exceed [`MAX_DECODE_ALLOC`].
+///
+/// `image::codecs::webp::WebPDecoder` does not override `ImageDecoder::set_limits`, so checking
+/// `decoder.total_bytes()` explicitly enforces the allocation cap for WebP as well.
+pub(crate) fn check_decode_alloc(bytes: u64) -> Result<(), ImageError> {
+    if bytes > MAX_DECODE_ALLOC {
+        return Err(ImageError::Limits(LimitError::from_kind(
+            LimitErrorKind::InsufficientMemory,
+        )));
+    }
+    Ok(())
+}
+
+/// Conservative allocation estimate for an animated image (output frame, internal RGBA buffer,
+/// and canvas).
+fn animation_alloc_bytes(width: u32, height: u32) -> u64 {
+    u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4)
+        .saturating_mul(3)
+}
+
 /// The frames of the animated GIF or WebP at `path`, or `None` if it is a still image. Frames
 /// past [`MAX_ANIMATION_BYTES`] are dropped.
 fn decode_animation(path: &Path, format: ImageFormat) -> Result<Option<DecodedImage>, ClientError> {
@@ -498,6 +523,8 @@ fn decode_animation(path: &Path, format: ImageFormat) -> Result<Option<DecodedIm
         ImageFormat::Gif => {
             let mut decoder = GifDecoder::new(file)?;
             decoder.set_limits(decode_limits())?;
+            let (width, height) = decoder.dimensions();
+            check_decode_alloc(animation_alloc_bytes(width, height))?;
             decoder.into_frames()
         }
         ImageFormat::WebP => {
@@ -506,6 +533,8 @@ fn decode_animation(path: &Path, format: ImageFormat) -> Result<Option<DecodedIm
                 return Ok(None);
             }
             decoder.set_limits(decode_limits())?;
+            let (width, height) = decoder.dimensions();
+            check_decode_alloc(animation_alloc_bytes(width, height))?;
             decoder.into_frames()
         }
         _ => return Ok(None),
@@ -786,6 +815,69 @@ mod tests {
         let path = dir.path().join("anim.webp");
         fs::write(&path, animated_webp(&rgb_frames())).unwrap();
         assert_rgb_animation(&decode_for_display(&path).unwrap());
+    }
+
+    #[test]
+    fn decode_alloc_limit_rejects_oversized_webp_headers() {
+        assert!(check_decode_alloc(MAX_DECODE_ALLOC).is_ok());
+        assert!(check_decode_alloc(MAX_DECODE_ALLOC + 1).is_err());
+
+        fn vp8x_webp(width: u32, height: u32, animated: bool) -> Vec<u8> {
+            let mut body = b"WEBP".to_vec();
+            let flags = if animated { 0x12 } else { 0x10 };
+            let mut vp8x = vec![flags, 0, 0, 0];
+            vp8x.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+            vp8x.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+            body.extend_from_slice(b"VP8X");
+            body.extend_from_slice(&(vp8x.len() as u32).to_le_bytes());
+            body.extend_from_slice(&vp8x);
+            let packed = (width - 1) | ((height - 1) << 14);
+            let mut vp8l = vec![0x2f];
+            vp8l.extend_from_slice(&packed.to_le_bytes());
+            vp8l.push(0);
+            if animated {
+                body.extend_from_slice(b"ANIM");
+                body.extend_from_slice(&6u32.to_le_bytes());
+                body.extend_from_slice(&[0; 6]);
+                let mut anmf = Vec::new();
+                anmf.extend_from_slice(&[0; 6]); // x=0, y=0
+                anmf.extend_from_slice(&(width - 1).to_le_bytes()[..3]);
+                anmf.extend_from_slice(&(height - 1).to_le_bytes()[..3]);
+                anmf.extend_from_slice(&[0; 3]); // duration=0
+                anmf.push(0x02); // dispose/blend flags
+                anmf.extend_from_slice(b"VP8L");
+                anmf.extend_from_slice(&(vp8l.len() as u32).to_le_bytes());
+                anmf.extend_from_slice(&vp8l);
+                body.extend_from_slice(b"ANMF");
+                body.extend_from_slice(&(anmf.len() as u32).to_le_bytes());
+                body.extend_from_slice(&anmf);
+            } else {
+                body.extend_from_slice(b"VP8L");
+                body.extend_from_slice(&(vp8l.len() as u32).to_le_bytes());
+                body.extend_from_slice(&vp8l);
+            }
+            let mut file = b"RIFF".to_vec();
+            file.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            file.extend(body);
+            file
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let still = dir.path().join("huge.webp");
+        fs::write(&still, vp8x_webp(16_384, 16_384, false)).unwrap();
+        let err = decode_for_display(&still).unwrap_err();
+        assert!(
+            matches!(err, ClientError::ImageDecode(ImageError::Limits(_))),
+            "expected limits error, got {err:?}"
+        );
+
+        let anim = dir.path().join("huge_anim.webp");
+        fs::write(&anim, vp8x_webp(10_000, 10_000, true)).unwrap();
+        let err = decode_for_display(&anim).unwrap_err();
+        assert!(
+            matches!(err, ClientError::ImageDecode(ImageError::Limits(_))),
+            "expected limits error, got {err:?}"
+        );
     }
 
     #[test]

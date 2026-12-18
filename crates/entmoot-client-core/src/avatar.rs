@@ -12,7 +12,7 @@ use image::imageops::FilterType;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
-use crate::attachments::{DecodedImage, ImageFrame, decode_limits};
+use crate::attachments::{DecodedImage, ImageFrame, check_decode_alloc, decode_limits};
 
 /// Our avatar is kept as a square at most this many pixels wide, so uploading it to a server
 /// that lacks it is quick. Servers shrink it further.
@@ -41,6 +41,7 @@ impl LocalAvatar {
         }
         reader.limits(decode_limits());
         let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+        check_decode_alloc(decoder.total_bytes()).map_err(|e| e.to_string())?;
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
         let mut image = DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
         image.apply_orientation(orientation);
@@ -65,7 +66,14 @@ impl LocalAvatar {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let image = image::load_from_memory_with_format(&png, ImageFormat::Png)
+        let mut reader = ImageReader::with_format(Cursor::new(&png), ImageFormat::Png);
+        reader.limits(decode_limits());
+        let decoder = reader
+            .into_decoder()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        check_decode_alloc(decoder.total_bytes())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let image = DynamicImage::from_decoder(decoder)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         Ok(Some(Self::new(png, image)))
     }
