@@ -90,6 +90,7 @@ struct SharedPublishState {
     target_fps: u32,
     stop_flag: AtomicBool,
     pli_requested: AtomicBool,
+    congestion_keyframe: AtomicBool,
     bitrate_kbps: AtomicU32,
     frames_sent: AtomicU64,
     keyframes_sent: AtomicU64,
@@ -213,6 +214,7 @@ impl VideoPublishEngine {
             target_fps: fps_num,
             stop_flag: AtomicBool::new(false),
             pli_requested: AtomicBool::new(true),
+            congestion_keyframe: AtomicBool::new(false),
             bitrate_kbps: AtomicU32::new(params.bitrate_kbps),
             frames_sent: AtomicU64::new(0),
             keyframes_sent: AtomicU64::new(0),
@@ -640,7 +642,8 @@ fn run_video_encode_loop(
             }
         }
 
-        let pli = shared.pli_requested.load(Ordering::Acquire);
+        let has_queue_space = pkt_tx.capacity() > 0;
+        let pli = has_queue_space && shared.pli_requested.load(Ordering::Acquire);
         let spacing_ok = pacer.wait(Instant::now()).is_zero();
         let next = if pending.is_some() && (spacing_ok || pli) {
             pending.take()
@@ -673,7 +676,10 @@ fn run_video_encode_loop(
             continue;
         };
 
-        if shared.pli_requested.swap(false, Ordering::AcqRel) {
+        if has_queue_space
+            && (shared.pli_requested.swap(false, Ordering::AcqRel)
+                | shared.congestion_keyframe.swap(false, Ordering::AcqRel))
+        {
             encoder.request_keyframe();
         }
 
@@ -731,8 +737,8 @@ fn forward_packets(
             Ok(()) => {}
             Err(tokio_mpsc::error::TrySendError::Full(_)) => {
                 // Uplink queue backed up: drop delta and ask for a fresh IDR once space opens
-                // so latency never builds up.
-                shared.pli_requested.store(true, Ordering::Release);
+                // so latency never builds up without spinning keyframes while full.
+                shared.congestion_keyframe.store(true, Ordering::Release);
                 debug!(
                     track_id = shared.track_id,
                     "video publish queue full; dropped encoded packet and queued IDR"
@@ -976,6 +982,7 @@ mod tests {
             target_fps: 10,
             stop_flag: AtomicBool::new(false),
             pli_requested: AtomicBool::new(false),
+            congestion_keyframe: AtomicBool::new(false),
             bitrate_kbps: AtomicU32::new(1_000),
             frames_sent: AtomicU64::new(0),
             keyframes_sent: AtomicU64::new(0),
@@ -1339,6 +1346,51 @@ mod tests {
                 .all(|p| (p.width, p.height) == (64, 32)),
             "packets before the resize must keep the old size"
         );
+    }
+
+    #[test]
+    fn encode_loop_does_not_spin_keyframes_while_queue_is_full() {
+        let slot = LatestCaptureSlot::new();
+        let capture = synthetic_capture(&slot, 16, 16);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let encoder = Box::new(RecordingEncoder {
+            seen: Arc::clone(&seen),
+            resized_to: Arc::new(Mutex::new(Vec::new())),
+            force_keyframe: false,
+            delay: Duration::ZERO,
+            finished: None,
+        });
+        let shared = test_shared_state(16, 16, (16, 16));
+        let (_cmd_tx, cmd_rx) = std_mpsc::channel();
+        // Capacity 1: the first encoded frame fills it immediately.
+        let (pkt_tx, mut pkt_rx) = tokio_mpsc::channel(1);
+        let loop_shared = Arc::clone(&shared);
+        let handle = thread::spawn(move || {
+            run_video_encode_loop(capture, encoder, 20, cmd_rx, pkt_tx, loop_shared, None);
+        });
+
+        slot.push(VideoFrame::new_bgra(16, 16, 1_000));
+        wait_for_len(&seen, 1);
+
+        // Push a second frame while the queue is full to trigger congestion_keyframe.
+        slot.push(VideoFrame::new_bgra(16, 16, 2_000));
+        wait_for_len(&seen, 2);
+        assert!(shared.congestion_keyframe.load(Ordering::Acquire));
+
+        // Even with a PLI pending while full, static re-encodes must stay paused.
+        shared.pli_requested.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+
+        // Drain the queue so space opens; the pending PLI/congestion triggers a keyframe.
+        let _ = pkt_rx.try_recv().unwrap();
+        let after = wait_for_len(&seen, 3);
+        assert!(after[2].1, "expected keyframe once queue space opened");
+        assert!(!shared.pli_requested.load(Ordering::Acquire));
+        assert!(!shared.congestion_keyframe.load(Ordering::Acquire));
+
+        shared.stop_flag.store(true, Ordering::Release);
+        handle.join().unwrap();
     }
 
     #[test]
