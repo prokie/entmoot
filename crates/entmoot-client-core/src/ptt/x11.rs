@@ -75,17 +75,20 @@ impl X11PttPoller {
         let mut watch = Watch::new(&conn, root, key)?;
         // One poll up front so setup errors surface here instead of in the thread.
         let mut was_pressed = watch.pressed(&conn)?;
-        if was_pressed {
-            on_state(true);
-        }
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop_flag);
         let thread = std::thread::Builder::new()
             .name("entmoot-x11-ptt".to_string())
             .spawn(move || {
+                if was_pressed {
+                    on_state(true);
+                }
                 while !worker_stop.load(Ordering::Relaxed) {
                     std::thread::sleep(POLL_INTERVAL);
+                    if worker_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     match watch.pressed(&conn) {
                         Ok(pressed) if pressed != was_pressed => {
                             was_pressed = pressed;
