@@ -1,6 +1,6 @@
 //! TLS leaf certificate SHA-256 fingerprints used for TOFU pinning.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::str::FromStr;
 
 use base64::Engine;
@@ -23,6 +23,7 @@ pub struct CertFingerprint([u8; 32]);
 impl CertFingerprint {
     /// Length of a SHA-256 certificate fingerprint in bytes.
     pub const LEN: usize = 32;
+    const BASE64_URL_LEN: usize = 43;
 
     /// Wraps a raw 32-byte SHA-256 certificate fingerprint.
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
@@ -34,27 +35,46 @@ impl CertFingerprint {
         &self.0
     }
 
+    fn encode_base64_url(&self) -> [u8; Self::BASE64_URL_LEN] {
+        let mut buf = [0u8; Self::BASE64_URL_LEN];
+        let written = URL_SAFE_NO_PAD
+            .encode_slice(self.0, &mut buf)
+            .expect("43 bytes holds 32 bytes in unpadded base64");
+        debug_assert_eq!(written, Self::BASE64_URL_LEN);
+        buf
+    }
+
     /// URL-safe base64 (no padding) representation used in `entmoot://` invite URIs.
     pub fn to_base64_url(&self) -> String {
-        URL_SAFE_NO_PAD.encode(self.0)
+        let buf = self.encode_base64_url();
+        String::from_utf8(buf.to_vec()).expect("base64 output is valid ASCII/UTF-8")
     }
 
     /// Parses a URL-safe base64 (no padding) SHA-256 fingerprint.
     pub fn from_base64_url(s: &str) -> Result<Self, InvalidCertFingerprint> {
-        let raw = URL_SAFE_NO_PAD
-            .decode(s)
+        if s.len() != Self::BASE64_URL_LEN {
+            return Err(InvalidCertFingerprint);
+        }
+        let mut raw = [0u8; Self::LEN + 1];
+        let decoded_len = URL_SAFE_NO_PAD
+            .decode_slice(s, &mut raw)
             .map_err(|_| InvalidCertFingerprint)?;
-        let bytes: [u8; 32] = raw.try_into().map_err(|_| InvalidCertFingerprint)?;
+        let bytes: [u8; Self::LEN] = raw[..decoded_len]
+            .try_into()
+            .map_err(|_| InvalidCertFingerprint)?;
         Ok(Self(bytes))
     }
 
     /// Colon-separated uppercase hex format for human display / terminal verification.
     pub fn to_colon_hex(&self) -> String {
-        self.0
-            .iter()
-            .map(|b| format!("{b:02X}"))
-            .collect::<Vec<_>>()
-            .join(":")
+        let mut out = String::with_capacity(Self::LEN * 3 - 1);
+        for (i, b) in self.0.iter().enumerate() {
+            if i > 0 {
+                out.push(':');
+            }
+            let _ = write!(out, "{b:02X}");
+        }
+        out
     }
 }
 
@@ -86,19 +106,26 @@ impl FromStr for CertFingerprint {
 
 impl fmt::Display for CertFingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.to_base64_url())
+        let buf = self.encode_base64_url();
+        let s = std::str::from_utf8(&buf).map_err(|_| fmt::Error)?;
+        f.write_str(s)
     }
 }
 
 impl fmt::Debug for CertFingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "CertFingerprint({})", self.to_base64_url())
+        let buf = self.encode_base64_url();
+        let s = std::str::from_utf8(&buf).map_err(|_| fmt::Error)?;
+        write!(f, "CertFingerprint({s})")
     }
 }
 
 impl Serialize for CertFingerprint {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.to_base64_url())
+        let buf = self.encode_base64_url();
+        let s = std::str::from_utf8(&buf)
+            .map_err(|_| serde::ser::Error::custom("invalid base64 output"))?;
+        serializer.serialize_str(s)
     }
 }
 
@@ -145,5 +172,37 @@ mod tests {
 
         let legacy = format!("fingerprint = {:?}", [7u8; 32]);
         assert!(toml::from_str::<Saved>(&legacy).is_err());
+    }
+
+    #[test]
+    fn formats_colon_hex_display_debug_and_parses_str() {
+        let mut bytes = [0u8; 32];
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let fp = CertFingerprint::from_bytes(bytes);
+
+        let colon = fp.to_colon_hex();
+        assert_eq!(colon.len(), 32 * 3 - 1);
+        assert!(colon.starts_with("00:01:02:03"));
+        assert!(colon.ends_with("1D:1E:1F"));
+
+        let b64 = fp.to_base64_url();
+        assert_eq!(fp.to_string(), b64);
+        assert_eq!(format!("{fp:?}"), format!("CertFingerprint({b64})"));
+        assert_eq!(b64.parse::<CertFingerprint>(), Ok(fp));
+
+        assert_eq!(
+            CertFingerprint::from_base64_url(&"A".repeat(42)),
+            Err(InvalidCertFingerprint)
+        );
+        assert_eq!(
+            CertFingerprint::from_base64_url(&"A".repeat(44)),
+            Err(InvalidCertFingerprint)
+        );
+        assert_eq!(
+            CertFingerprint::from_base64_url(&"A".repeat(4096)),
+            Err(InvalidCertFingerprint)
+        );
     }
 }
