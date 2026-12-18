@@ -325,20 +325,12 @@ pub fn compute_encode_dimensions(src_w: u32, src_h: u32, max_w: u32, max_h: u32)
 
 /// Converts a binary media [`VideoCodecId`] to its Protobuf wire [`VideoCodec`] enum.
 pub const fn proto_codec_from_video(codec: VideoCodecId) -> VideoCodec {
-    match codec {
-        VideoCodecId::Av1 => VideoCodec::Av1,
-        VideoCodecId::Hevc => VideoCodec::Hevc,
-        VideoCodecId::H264 => VideoCodec::H264,
-    }
+    codec.to_wire()
 }
 
 /// Converts a Protobuf wire `VideoCodec` integer into a [`VideoCodecId`].
 pub fn video_codec_from_proto(raw: i32) -> Option<VideoCodecId> {
-    match VideoCodec::try_from(raw).ok()? {
-        VideoCodec::Av1 => Some(VideoCodecId::Av1),
-        VideoCodec::Hevc => Some(VideoCodecId::Hevc),
-        VideoCodec::H264 => Some(VideoCodecId::H264),
-    }
+    VideoCodec::try_from(raw).ok().map(VideoCodecId::from)
 }
 
 /// Builds a [`ClientCapabilities`] advertisement from real probed FFmpeg video capabilities.

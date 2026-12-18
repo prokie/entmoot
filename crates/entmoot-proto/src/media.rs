@@ -1,6 +1,8 @@
 use bytes::{Buf, BufMut};
 use thiserror::Error;
 
+use crate::wire;
+
 pub const MEDIA_HEADER_VERSION: u8 = 2;
 pub const MAX_VIDEO_FRAME_BYTES: u32 = 16 * 1024 * 1024; // 16 MiB sanity limit
 
@@ -16,7 +18,7 @@ pub enum MediaHeaderError {
     FrameTooLarge(u32),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum AudioCodecId {
     Opus = 0,
@@ -33,12 +35,39 @@ impl TryFrom<u8> for AudioCodecId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum VideoCodecId {
     H264 = 0,
     Hevc = 1,
     Av1 = 2,
+}
+
+impl VideoCodecId {
+    /// Converts this binary media codec identifier to its Protobuf wire enum.
+    pub const fn to_wire(self) -> wire::VideoCodec {
+        match self {
+            Self::H264 => wire::VideoCodec::H264,
+            Self::Hevc => wire::VideoCodec::Hevc,
+            Self::Av1 => wire::VideoCodec::Av1,
+        }
+    }
+}
+
+impl From<VideoCodecId> for wire::VideoCodec {
+    fn from(codec: VideoCodecId) -> Self {
+        codec.to_wire()
+    }
+}
+
+impl From<wire::VideoCodec> for VideoCodecId {
+    fn from(codec: wire::VideoCodec) -> Self {
+        match codec {
+            wire::VideoCodec::H264 => Self::H264,
+            wire::VideoCodec::Hevc => Self::Hevc,
+            wire::VideoCodec::Av1 => Self::Av1,
+        }
+    }
 }
 
 impl TryFrom<u8> for VideoCodecId {
@@ -421,5 +450,14 @@ mod tests {
             VideoFrameHeader::decode(&mut buf),
             Err(MediaHeaderError::FrameTooLarge(MAX_VIDEO_FRAME_BYTES + 1))
         );
+    }
+
+    #[test]
+    fn video_codec_roundtrips_with_wire_enum() {
+        for codec in [VideoCodecId::H264, VideoCodecId::Hevc, VideoCodecId::Av1] {
+            let wire_codec: wire::VideoCodec = codec.into();
+            assert_eq!(wire_codec, codec.to_wire());
+            assert_eq!(VideoCodecId::from(wire_codec), codec);
+        }
     }
 }
