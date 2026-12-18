@@ -152,9 +152,15 @@ impl Attachments {
                         size_bytes,
                     })
                     .await;
-                if metadata.is_ok_and(|m| m.is_dir()) {
-                    let error = "folders can't be attached".to_string();
-                    finish_upload(&updates, upload_id, Err(error)).await;
+                if let Ok(meta) = metadata
+                    && !meta.is_file()
+                {
+                    let error = if meta.is_dir() {
+                        "folders can't be attached"
+                    } else {
+                        "only regular files can be attached"
+                    };
+                    finish_upload(&updates, upload_id, Err(error.to_string())).await;
                     return;
                 }
                 let progress = upload_progress(&updates, upload_id);
