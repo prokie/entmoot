@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use entmoot_proto::media::{
-    AudioCodecId, AudioPacketHeader, VideoCodecId, VideoFrameHeader, VideoGopHeader,
+    AudioCodecId, AudioFlags, AudioPacketHeader, VideoCodecId, VideoFrameFlags, VideoFrameHeader,
+    VideoGopFlags, VideoGopHeader,
 };
 use entmoot_proto::wire::{
     ClientCapabilities, VideoCodec, VideoStreamKind, VoiceChannelParticipants, VoiceKicked,
@@ -39,7 +40,7 @@ impl DatagramSink for MockSink {
     }
 }
 
-fn build_audio_packet(track_id: u32, flags: u8, seq: u32, body: &[u8]) -> Bytes {
+fn build_audio_packet(track_id: u32, flags: AudioFlags, seq: u32, body: &[u8]) -> Bytes {
     let hdr = AudioPacketHeader {
         flags,
         codec: AudioCodecId::Opus,
@@ -138,7 +139,7 @@ async fn zero_copy_fanout_respects_mute_deafen_and_track_validation() {
 
     let pkt = build_audio_packet(
         alice.assigned_voice_track_id,
-        AudioPacketHeader::FLAG_STEREO,
+        AudioFlags::STEREO,
         1,
         b"opus-frame",
     );
@@ -155,12 +156,7 @@ async fn zero_copy_fanout_respects_mute_deafen_and_track_validation() {
     assert_eq!(bob_sink.take_all(), vec![pkt]);
     assert!(carol_sink.take_all().is_empty());
 
-    let spoofed = build_audio_packet(
-        bob.assigned_voice_track_id,
-        AudioPacketHeader::FLAG_STEREO,
-        2,
-        b"spoof",
-    );
+    let spoofed = build_audio_packet(bob.assigned_voice_track_id, AudioFlags::STEREO, 2, b"spoof");
     let stats = sfu.forward_audio_datagram("u1", 1, spoofed).await;
     assert!(stats.rejected);
     assert!(bob_sink.take_all().is_empty());
@@ -168,7 +164,7 @@ async fn zero_copy_fanout_respects_mute_deafen_and_track_validation() {
     sfu.set_voice_state("u1", 1, true, false).await.unwrap();
     let muted_pkt = build_audio_packet(
         alice.assigned_voice_track_id,
-        AudioPacketHeader::FLAG_STEREO,
+        AudioFlags::STEREO,
         3,
         b"muted",
     );
@@ -252,7 +248,12 @@ async fn active_speakers_follow_speech_flags_hold_mute_and_leave() {
     assert!(bob.active_speaker_user_ids.is_empty());
 
     // Frames without the speech flag (e.g. Open Mic background noise) are not speech.
-    let quiet = build_audio_packet(alice.assigned_voice_track_id, 0, 1, b"noise");
+    let quiet = build_audio_packet(
+        alice.assigned_voice_track_id,
+        AudioFlags::EMPTY,
+        1,
+        b"noise",
+    );
     assert!(!sfu.forward_audio_datagram("alice", 1, quiet).await.rejected);
     sfu.sweep_active_speakers().await;
     assert!(speaker_events(&mut bob_ev).is_empty());
@@ -260,7 +261,7 @@ async fn active_speakers_follow_speech_flags_hold_mute_and_leave() {
     let speech = |seq| {
         build_audio_packet(
             alice.assigned_voice_track_id,
-            AudioPacketHeader::FLAG_SPEECH,
+            AudioFlags::SPEECH,
             seq,
             b"speech",
         )
@@ -657,7 +658,7 @@ async fn stale_connection_disconnect_does_not_evict_reconnected_peer() {
     assert!(sfu.set_voice_state("alice", 11, true, true).await.is_none());
     let stale_pkt = build_audio_packet(
         alice_old.assigned_voice_track_id,
-        AudioPacketHeader::FLAG_STEREO,
+        AudioFlags::STEREO,
         1,
         b"stale",
     );
@@ -670,7 +671,7 @@ async fn stale_connection_disconnect_does_not_evict_reconnected_peer() {
 
     let fresh_pkt = build_audio_packet(
         alice_new.assigned_voice_track_id,
-        AudioPacketHeader::FLAG_STEREO,
+        AudioFlags::STEREO,
         2,
         b"fresh",
     );
@@ -787,7 +788,7 @@ async fn video_opt_in_fanout_paired_screen_audio_pli_and_slow_viewer_skip() {
     let gop0 = VideoGopHeader {
         codec: VideoCodecId::Av1,
         layer_id: 0,
-        flags: VideoGopHeader::FLAG_SCREEN_SHARE | VideoGopHeader::FLAG_CHROMA_444,
+        flags: VideoGopFlags::SCREEN_SHARE | VideoGopFlags::CHROMA_444,
         track_id: stream.video_track_id,
         gop_id: 0,
         width: 2560,
@@ -824,7 +825,7 @@ async fn video_opt_in_fanout_paired_screen_audio_pli_and_slow_viewer_skip() {
     // Screen audio forwards ONLY to Bob (not Carol, even though Alice's mic is muted).
     let game_pkt = build_audio_packet(
         stream.audio_track_id,
-        AudioPacketHeader::FLAG_STEREO | AudioPacketHeader::FLAG_SCREEN_AUDIO,
+        AudioFlags::STEREO | AudioFlags::SCREEN_AUDIO,
         1,
         b"game-audio-opus",
     );
@@ -846,7 +847,7 @@ async fn video_opt_in_fanout_paired_screen_audio_pli_and_slow_viewer_skip() {
 
     let f0 = VideoFrameHeader {
         frame_idx: 0,
-        flags: VideoFrameHeader::FLAG_KEYFRAME,
+        flags: VideoFrameFlags::KEYFRAME,
         pts_us: 0,
         payload_len: 5,
     };
@@ -874,7 +875,7 @@ async fn video_opt_in_fanout_paired_screen_audio_pli_and_slow_viewer_skip() {
     let _ = carol_vrx.try_recv().unwrap();
     let f1 = VideoFrameHeader {
         frame_idx: 1,
-        flags: 0,
+        flags: VideoFrameFlags::EMPTY,
         pts_us: 16_666,
         payload_len: 5,
     };
@@ -951,7 +952,7 @@ fn gop_header(track_id: u32, gop_id: u32) -> VideoGopHeader {
     VideoGopHeader {
         codec: VideoCodecId::Av1,
         layer_id: 0,
-        flags: VideoGopHeader::FLAG_SCREEN_SHARE,
+        flags: VideoGopFlags::SCREEN_SHARE,
         track_id,
         gop_id,
         width: 1920,
@@ -963,7 +964,7 @@ fn gop_header(track_id: u32, gop_id: u32) -> VideoGopHeader {
 async fn forward_frame(sfu: &SfuRegistry, track_id: u32, gop_id: u32) -> ForwardStats {
     let hdr = VideoFrameHeader {
         frame_idx: 0,
-        flags: 0,
+        flags: VideoFrameFlags::EMPTY,
         pts_us: 0,
         payload_len: 5,
     };
@@ -1132,7 +1133,7 @@ async fn switching_a_streams_audio_leaves_its_video_alone() {
     // A keyframe request would no longer be held back.
     tokio::time::sleep(PLI_MIN_INTERVAL + Duration::from_millis(50)).await;
 
-    let flags = AudioPacketHeader::FLAG_STEREO | AudioPacketHeader::FLAG_SCREEN_AUDIO;
+    let flags = AudioFlags::STEREO | AudioFlags::SCREEN_AUDIO;
     let audio = build_audio_packet(stream.audio_track_id, flags, 1, b"game");
     for include_audio in [false, true] {
         let info = sfu.subscribe_video("bob", 2, track, include_audio).await;
@@ -1267,7 +1268,7 @@ async fn forward_frame_of(
 ) -> ForwardStats {
     let hdr = VideoFrameHeader {
         frame_idx: 0,
-        flags: 0,
+        flags: VideoFrameFlags::EMPTY,
         pts_us: 0,
         payload_len: len as u32,
     };
@@ -1323,7 +1324,11 @@ async fn video_over_the_egress_limit_skips_gops_while_voice_goes_out() {
 
     // Voice still goes out, deeper into debt.
     let voice = sfu
-        .forward_audio_datagram("bob", 2, build_audio_packet(bob_voice, 0, 1, &[0; 100]))
+        .forward_audio_datagram(
+            "bob",
+            2,
+            build_audio_packet(bob_voice, AudioFlags::EMPTY, 1, &[0; 100]),
+        )
         .await;
     assert_eq!(voice.delivered, 2);
 

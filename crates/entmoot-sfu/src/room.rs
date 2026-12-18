@@ -22,7 +22,7 @@ pub(crate) const NO_DROPPED_GOP: u64 = u64::MAX;
 pub(crate) const NO_GOP_STARTED: u64 = u64::MAX;
 
 /// How long a participant stays an active speaker after their last voice frame flagged
-/// [`entmoot_proto::media::AudioPacketHeader::FLAG_SPEECH`], bridging the short pauses between
+/// [`entmoot_proto::media::AudioFlags::SPEECH`], bridging the short pauses between
 /// words.
 pub(crate) const SPEAKER_HOLD: Duration = Duration::from_millis(300);
 

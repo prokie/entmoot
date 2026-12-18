@@ -12,7 +12,9 @@ use entmoot_client_core::{
     AttachedStreamAudio, ClientIdentity, ClientSession, ServerEvent, VideoPublishEngine,
     VideoPublishStartParams, VideoViewerManager, capabilities_to_proto, proto_codec_from_video,
 };
-use entmoot_proto::media::{AudioPacketHeader, VideoFrameHeader, VideoGopHeader};
+use entmoot_proto::media::{
+    AudioFlags, VideoFrameFlags, VideoFrameHeader, VideoGopFlags, VideoGopHeader,
+};
 use entmoot_proto::wire::{
     ChannelKind, ClientCapabilities, StartVideoStreamRequest, VideoStreamKind, voice_room_event,
 };
@@ -257,10 +259,9 @@ async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audi
             timeout(Duration::from_millis(200), bob_dgram.recv_audio_datagram()).await
             && hdr.track_id == stream_info.audio_track_id
         {
-            assert_ne!(
-                hdr.flags & AudioPacketHeader::FLAG_SCREEN_AUDIO,
-                0,
-                "screen audio packets must carry FLAG_SCREEN_AUDIO"
+            assert!(
+                hdr.flags.contains(AudioFlags::SCREEN_AUDIO),
+                "screen audio packets must carry AudioFlags::SCREEN_AUDIO"
             );
             mixer.push_packet(hdr, payload).unwrap();
             screen_audio_packets += 1;
@@ -452,15 +453,13 @@ async fn end_to_end_webcam_yuyv_publish_and_screen_coexistence() {
         .expect("Bob should receive webcam GOP stream")
         .unwrap();
     assert_eq!(gop.header().track_id, webcam_info.video_track_id);
-    assert_ne!(
-        gop.header().flags & VideoGopHeader::FLAG_WEBCAM,
-        0,
-        "webcam GOP header must set FLAG_WEBCAM"
+    assert!(
+        gop.header().flags.contains(VideoGopFlags::WEBCAM),
+        "webcam GOP header must set VideoGopFlags::WEBCAM"
     );
-    assert_eq!(
-        gop.header().flags & VideoGopHeader::FLAG_SCREEN_SHARE,
-        0,
-        "webcam GOP header must not set FLAG_SCREEN_SHARE"
+    assert!(
+        !gop.header().flags.contains(VideoGopFlags::SCREEN_SHARE),
+        "webcam GOP header must not set VideoGopFlags::SCREEN_SHARE"
     );
 
     cam_pub.stop();
@@ -562,7 +561,7 @@ async fn superseded_gop_resets_do_not_request_keyframes() {
     let gop_header = |gop_id| VideoGopHeader {
         codec,
         layer_id: 0,
-        flags: VideoGopHeader::FLAG_SCREEN_SHARE,
+        flags: VideoGopFlags::SCREEN_SHARE,
         track_id,
         gop_id,
         width: width as u16,
@@ -572,9 +571,9 @@ async fn superseded_gop_resets_do_not_request_keyframes() {
     let frame_header = |frame_idx, pkt: &entmoot_video::EncodedVideoPacket| VideoFrameHeader {
         frame_idx,
         flags: if pkt.is_keyframe {
-            VideoFrameHeader::FLAG_KEYFRAME
+            VideoFrameFlags::KEYFRAME
         } else {
-            0
+            VideoFrameFlags::EMPTY
         },
         pts_us: pkt.pts_us,
         payload_len: pkt.data.len() as u32,

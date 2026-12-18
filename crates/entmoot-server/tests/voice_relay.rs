@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use common::{TestServer, first_channel};
 use entmoot_client_core::{ClientError, ClientIdentity, ClientSession, ServerEvent};
-use entmoot_proto::media::{AudioCodecId, AudioPacketHeader};
+use entmoot_proto::media::{AudioCodecId, AudioFlags, AudioPacketHeader};
 use entmoot_proto::wire::{
     ChannelKind, VoiceChannelParticipants, VoiceRoomEvent, voice_room_event,
 };
@@ -97,7 +97,7 @@ async fn two_client_quic_voice_room_and_datagram_relay() {
 
     // 3. Alice sends a stereo Opus datagram; Bob receives it verbatim without echo to Alice.
     let sent_hdr = AudioPacketHeader {
-        flags: AudioPacketHeader::FLAG_STEREO,
+        flags: AudioFlags::STEREO,
         codec: AudioCodecId::Opus,
         track_id: alice_join.assigned_voice_track_id,
         seq: 1,
@@ -155,7 +155,7 @@ async fn two_client_quic_voice_room_and_datagram_relay() {
     // 6. Alice speaks: deafened Bob still learns who is talking, and the set empties after the
     //    SFU's hold time.
     let speech_hdr = AudioPacketHeader {
-        flags: AudioPacketHeader::FLAG_STEREO | AudioPacketHeader::FLAG_SPEECH,
+        flags: AudioFlags::STEREO | AudioFlags::SPEECH,
         seq: 4,
         ..sent_hdr
     };
@@ -212,7 +212,7 @@ async fn reconnected_client_stays_in_voice_when_old_connection_closes() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let hdr = AudioPacketHeader {
-        flags: AudioPacketHeader::FLAG_STEREO,
+        flags: AudioFlags::STEREO,
         codec: AudioCodecId::Opus,
         track_id: new_join.assigned_voice_track_id,
         seq: 1,

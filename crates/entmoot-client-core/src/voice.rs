@@ -16,7 +16,7 @@ use entmoot_audio::{
     JitterStats, MAX_OPUS_PACKET_BYTES, OpusVoiceEncoder, PlaybackStream, SPEAKING_RMS_THRESHOLD,
     StreamConfig, StreamTelemetry, TrackActivity, VoiceActivityGate, VoiceDspChain, VoiceDspConfig,
 };
-use entmoot_proto::media::AudioPacketHeader;
+use entmoot_proto::media::{AudioFlags, AudioPacketHeader};
 use thiserror::Error;
 use tokio::task::JoinHandle as TokioJoinHandle;
 use tracing::{debug, info, warn};
@@ -634,7 +634,7 @@ fn run_tx_loop(mut ctx: TxLoopContext) {
                 dtx_tail_remaining = if info.is_dtx { 0 } else { 2 };
                 // Open Mic transmits continuously, so tell the SFU which frames hold speech.
                 if !info.is_dtx && decision.rms_level >= SPEAKING_RMS_THRESHOLD {
-                    info.header.flags |= AudioPacketHeader::FLAG_SPEECH;
+                    info.header.flags |= AudioFlags::SPEECH;
                     ctx.shared.speech_frames.fetch_add(1, Ordering::Relaxed);
                 }
                 match ctx

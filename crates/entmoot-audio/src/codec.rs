@@ -3,7 +3,7 @@
 use std::ffi::{CStr, c_int};
 use std::ptr::{self, NonNull};
 
-use entmoot_proto::media::{AudioCodecId, AudioPacketHeader};
+use entmoot_proto::media::{AudioCodecId, AudioFlags, AudioPacketHeader};
 use opusic_sys as sys;
 use thiserror::Error;
 
@@ -296,7 +296,7 @@ pub fn inspect_audio_packet(
     header: AudioPacketHeader,
     payload: &[u8],
 ) -> Option<AudioTrackCodecInfo> {
-    if (header.flags & AudioPacketHeader::FLAG_DTX) != 0 || payload.len() <= 2 {
+    if header.flags.contains(AudioFlags::DTX) || payload.len() <= 2 {
         return None;
     }
     match header.codec {
@@ -436,12 +436,12 @@ impl OpusVoiceEncoder {
     /// sequence number and media timestamp by one frame so receivers return to idle buffering
     /// cleanly without running PLC or inflating jitter buffer depth.
     pub fn emit_dtx_marker(&mut self) -> AudioPacketHeader {
-        let mut flags = AudioPacketHeader::FLAG_DTX;
+        let mut flags = AudioFlags::DTX;
         if self.profile.is_stereo() {
-            flags |= AudioPacketHeader::FLAG_STEREO;
+            flags |= AudioFlags::STEREO;
         }
         if self.profile.is_screen_audio() {
-            flags |= AudioPacketHeader::FLAG_SCREEN_AUDIO;
+            flags |= AudioFlags::SCREEN_AUDIO;
         }
         let header = AudioPacketHeader {
             flags,
@@ -506,15 +506,15 @@ impl OpusVoiceEncoder {
             self.last_opus_mode = Some(mode);
             self.last_bandwidth = Some(bandwidth);
         }
-        let mut flags = 0u8;
+        let mut flags = AudioFlags::EMPTY;
         if self.profile.is_stereo() {
-            flags |= AudioPacketHeader::FLAG_STEREO;
+            flags |= AudioFlags::STEREO;
         }
         if self.profile.is_screen_audio() {
-            flags |= AudioPacketHeader::FLAG_SCREEN_AUDIO;
+            flags |= AudioFlags::SCREEN_AUDIO;
         }
         if is_dtx {
-            flags |= AudioPacketHeader::FLAG_DTX;
+            flags |= AudioFlags::DTX;
         }
 
         let header = AudioPacketHeader {

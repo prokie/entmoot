@@ -10,7 +10,9 @@ use entmoot_audio::{
     AudioProfile, AudioTrackCodecInfo, CaptureStream, FrameDurationMode, MAX_OPUS_PACKET_BYTES,
     OpusVoiceEncoder,
 };
-use entmoot_proto::media::{VideoCodecId, VideoFrameHeader, VideoGopHeader};
+use entmoot_proto::media::{
+    VideoCodecId, VideoFrameFlags, VideoFrameHeader, VideoGopFlags, VideoGopHeader,
+};
 use entmoot_proto::wire::VideoStreamKind;
 use entmoot_video::{
     CaptureRecv, CapturedFrame, EncodedVideoPacket, Nv12Scaler, VideoCaptureStream, VideoEncoder,
@@ -753,14 +755,14 @@ async fn run_video_publish_net(
     let mut next_gop_id: u32 = 1;
     let mut frame_idx: u16 = 0;
     let kind_flag = match kind {
-        VideoStreamKind::VideoStreamWebcam => VideoGopHeader::FLAG_WEBCAM,
-        VideoStreamKind::VideoStreamScreen => VideoGopHeader::FLAG_SCREEN_SHARE,
+        VideoStreamKind::VideoStreamWebcam => VideoGopFlags::WEBCAM,
+        VideoStreamKind::VideoStreamScreen => VideoGopFlags::SCREEN_SHARE,
     };
     let gop_flags = kind_flag
         | if chroma_444 {
-            VideoGopHeader::FLAG_CHROMA_444
+            VideoGopFlags::CHROMA_444
         } else {
-            0
+            VideoGopFlags::EMPTY
         };
 
     while let Some(PublishedPacket {
@@ -819,9 +821,9 @@ async fn run_video_publish_net(
         let frame_hdr = VideoFrameHeader {
             frame_idx,
             flags: if pkt.is_keyframe {
-                VideoFrameHeader::FLAG_KEYFRAME
+                VideoFrameFlags::KEYFRAME
             } else {
-                0
+                VideoFrameFlags::EMPTY
             },
             pts_us: pkt.pts_us,
             payload_len,

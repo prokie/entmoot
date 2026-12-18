@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use clap::Parser;
 use entmoot_proto::media::{
-    AudioCodecId, AudioPacketHeader, VideoCodecId, VideoFrameHeader, VideoGopHeader,
+    AudioCodecId, AudioFlags, AudioPacketHeader, VideoCodecId, VideoFrameFlags, VideoFrameHeader,
+    VideoGopFlags, VideoGopHeader,
 };
 use entmoot_proto::wire::{VideoCodec, VideoStreamKind, VoiceRoomEvent, voice_room_event};
 use entmoot_sfu::{
@@ -311,7 +312,7 @@ impl Sender {
         time.as_nanos().div_ceil(interval.as_nanos()) as u64
     }
 
-    async fn send_audio(self, flags: u8, kbps: u32) -> Sent {
+    async fn send_audio(self, flags: AudioFlags, kbps: u32) -> Sent {
         let body = vec![0; kbps as usize * AUDIO_PACKET_INTERVAL.as_millis() as usize / 8];
         let mut sent = Sent {
             planned: self.planned(AUDIO_PACKET_INTERVAL),
@@ -393,9 +394,9 @@ impl Sender {
                 self.start_gop(gop_id, fps, &mut sent).await;
             }
             let (flags, payload) = if frame_idx == 0 {
-                (VideoFrameHeader::FLAG_KEYFRAME, &keyframe)
+                (VideoFrameFlags::KEYFRAME, &keyframe)
             } else {
-                (0, &other_frame)
+                (VideoFrameFlags::EMPTY, &other_frame)
             };
             let mut raw_header = BytesMut::with_capacity(VideoFrameHeader::ENCODED_LEN);
             VideoFrameHeader {
@@ -434,7 +435,7 @@ impl Sender {
         let header = VideoGopHeader {
             codec: VideoCodecId::H264,
             layer_id: 0,
-            flags: VideoGopHeader::FLAG_SCREEN_SHARE,
+            flags: VideoGopFlags::SCREEN_SHARE,
             track_id: self.track_id,
             gop_id,
             width: 2560,
@@ -662,7 +663,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 peer.voice_track_id,
                 AUDIO_PACKET_INTERVAL,
             );
-            let flags = AudioPacketHeader::FLAG_STEREO | AudioPacketHeader::FLAG_SPEECH;
+            let flags = AudioFlags::STEREO | AudioFlags::SPEECH;
             audio_senders.spawn(sender.send_audio(flags, VOICE_KBPS));
         }
         for (index, (peer, stream)) in (0..).zip(peers.iter().zip(streams)) {
@@ -673,7 +674,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 stream.audio_track_id,
                 AUDIO_PACKET_INTERVAL,
             );
-            let flags = AudioPacketHeader::FLAG_STEREO | AudioPacketHeader::FLAG_SCREEN_AUDIO;
+            let flags = AudioFlags::STEREO | AudioFlags::SCREEN_AUDIO;
             audio_senders.spawn(audio.send_audio(flags, STREAM_AUDIO_KBPS));
 
             let frame_interval = Duration::from_secs(1) / u32::from(args.fps);

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
-use entmoot_proto::media::AudioPacketHeader;
+use entmoot_proto::media::{AudioFlags, AudioPacketHeader};
 use tracing::debug;
 
 use crate::codec::{
@@ -169,7 +169,7 @@ impl AudioMixer {
         header: AudioPacketHeader,
         payload: Bytes,
     ) -> Result<(), AudioError> {
-        let is_screen_audio = (header.flags & AudioPacketHeader::FLAG_SCREEN_AUDIO) != 0;
+        let is_screen_audio = header.flags.contains(AudioFlags::SCREEN_AUDIO);
         if let Some(track) = self.tracks.get_mut(&header.track_id) {
             track.control.is_screen_audio = is_screen_audio;
             update_track_codec(&mut track.codec_info, header, &payload);
@@ -353,7 +353,7 @@ fn update_track_codec(
             dtx: prev_dtx,
             ..info
         });
-    } else if (header.flags & AudioPacketHeader::FLAG_DTX) != 0
+    } else if header.flags.contains(AudioFlags::DTX)
         && let Some(existing) = slot.as_mut()
     {
         existing.dtx = Some(true);
@@ -542,7 +542,7 @@ mod tests {
                 .unwrap();
 
             let bad_hdr = AudioPacketHeader {
-                flags: AudioPacketHeader::FLAG_STEREO,
+                flags: AudioFlags::STEREO,
                 codec: entmoot_proto::media::AudioCodecId::Opus,
                 track_id: 3,
                 seq: frame as u32,

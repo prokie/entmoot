@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use entmoot_proto::media::AudioPacketHeader;
+use entmoot_proto::media::{AudioFlags, AudioPacketHeader};
 
 /// Configuration knobs for [`JitterBuffer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +142,7 @@ impl JitterBuffer {
             self.highest_rx_seq = Some(seq);
         }
 
-        let is_dtx = (header.flags & AudioPacketHeader::FLAG_DTX) != 0 || payload.len() <= 2;
+        let is_dtx = header.flags.contains(AudioFlags::DTX) || payload.len() <= 2;
         self.packets.insert(seq, BufferedPacket { payload, is_dtx });
 
         // Guard against unbounded queue growth under severe bursts.
@@ -305,7 +305,7 @@ mod tests {
 
     use super::*;
 
-    fn hdr(seq: u32, flags: u8) -> AudioPacketHeader {
+    fn hdr(seq: u32, flags: AudioFlags) -> AudioPacketHeader {
         AudioPacketHeader {
             flags,
             codec: AudioCodecId::Opus,
@@ -323,10 +323,10 @@ mod tests {
         });
 
         // Push seq 1 before seq 0 (out-of-order) -> should prime and play 0 then 1.
-        jb.push(hdr(1, 0), Bytes::from_static(b"pkt-1"));
+        jb.push(hdr(1, AudioFlags::EMPTY), Bytes::from_static(b"pkt-1"));
         assert_eq!(jb.pop_next(), PopResult::Buffering);
 
-        jb.push(hdr(0, 0), Bytes::from_static(b"pkt-0"));
+        jb.push(hdr(0, AudioFlags::EMPTY), Bytes::from_static(b"pkt-0"));
         assert_eq!(
             jb.pop_next(),
             PopResult::Packet(Bytes::from_static(b"pkt-0"))
@@ -337,7 +337,7 @@ mod tests {
         );
 
         // Drop seq 2, push seq 3 -> should emit FecFromNext(pkt-3), then Packet(pkt-3).
-        jb.push(hdr(3, 0), Bytes::from_static(b"pkt-3"));
+        jb.push(hdr(3, AudioFlags::EMPTY), Bytes::from_static(b"pkt-3"));
         assert_eq!(
             jb.pop_next(),
             PopResult::FecFromNext(Bytes::from_static(b"pkt-3"))
@@ -349,7 +349,7 @@ mod tests {
         assert_eq!(jb.stats().packets_fec_recovered, 1);
 
         // Late arrival of seq 2 after playout passed it must be counted and dropped.
-        jb.push(hdr(2, 0), Bytes::from_static(b"late-2"));
+        jb.push(hdr(2, AudioFlags::EMPTY), Bytes::from_static(b"late-2"));
         assert_eq!(jb.stats().packets_late, 1);
     }
 
@@ -360,9 +360,12 @@ mod tests {
             ..JitterBufferConfig::default()
         });
 
-        jb.push(hdr(u32::MAX, 0), Bytes::from_static(b"pkt-max"));
-        jb.push(hdr(0, 0), Bytes::from_static(b"pkt-zero"));
-        jb.push(hdr(1, 0), Bytes::from_static(b"pkt-one"));
+        jb.push(
+            hdr(u32::MAX, AudioFlags::EMPTY),
+            Bytes::from_static(b"pkt-max"),
+        );
+        jb.push(hdr(0, AudioFlags::EMPTY), Bytes::from_static(b"pkt-zero"));
+        jb.push(hdr(1, AudioFlags::EMPTY), Bytes::from_static(b"pkt-one"));
 
         assert_eq!(
             jb.pop_next(),
@@ -386,7 +389,7 @@ mod tests {
             ..JitterBufferConfig::default()
         });
 
-        jb.push(hdr(0, 0), Bytes::from_static(b"pkt-0"));
+        jb.push(hdr(0, AudioFlags::EMPTY), Bytes::from_static(b"pkt-0"));
         assert_eq!(
             jb.pop_next(),
             PopResult::Packet(Bytes::from_static(b"pkt-0"))
@@ -405,8 +408,8 @@ mod tests {
             initial_depth_frames: 1,
             ..JitterBufferConfig::default()
         });
-        jb.push(hdr(0, 0), Bytes::from_static(b"pkt-0"));
-        jb.push(hdr(1, 0), Bytes::from_static(b"pkt-1"));
+        jb.push(hdr(0, AudioFlags::EMPTY), Bytes::from_static(b"pkt-0"));
+        jb.push(hdr(1, AudioFlags::EMPTY), Bytes::from_static(b"pkt-1"));
         assert_eq!(
             jb.pop_next(),
             PopResult::Packet(Bytes::from_static(b"pkt-0"))
@@ -416,7 +419,10 @@ mod tests {
         assert_eq!(jb.stats().current_depth_frames, 0);
         assert_eq!(jb.pop_next(), PopResult::Buffering);
 
-        jb.push(hdr(90_000, 0), Bytes::from_static(b"resumed"));
+        jb.push(
+            hdr(90_000, AudioFlags::EMPTY),
+            Bytes::from_static(b"resumed"),
+        );
         assert_eq!(
             jb.pop_next(),
             PopResult::Packet(Bytes::from_static(b"resumed"))
@@ -435,8 +441,11 @@ mod tests {
         // Simulate 10 consecutive talkspurts separated by DTX pauses (including dropped first DTX).
         let mut seq = 0u32;
         for burst in 0..10 {
-            jb.push(hdr(seq, 0), Bytes::from_static(b"speech-a"));
-            jb.push(hdr(seq + 1, 0), Bytes::from_static(b"speech-b"));
+            jb.push(hdr(seq, AudioFlags::EMPTY), Bytes::from_static(b"speech-a"));
+            jb.push(
+                hdr(seq + 1, AudioFlags::EMPTY),
+                Bytes::from_static(b"speech-b"),
+            );
             assert_eq!(
                 jb.pop_next(),
                 PopResult::Packet(Bytes::from_static(b"speech-a"))
@@ -448,13 +457,13 @@ mod tests {
 
             if burst % 2 == 0 {
                 // Both redundant DTX markers arrive cleanly.
-                jb.push(hdr(seq + 2, AudioPacketHeader::FLAG_DTX), Bytes::new());
-                jb.push(hdr(seq + 3, AudioPacketHeader::FLAG_DTX), Bytes::new());
+                jb.push(hdr(seq + 2, AudioFlags::DTX), Bytes::new());
+                jb.push(hdr(seq + 3, AudioFlags::DTX), Bytes::new());
                 assert_eq!(jb.pop_next(), PopResult::DtxSilence);
                 assert_eq!(jb.pop_next(), PopResult::DtxSilence);
             } else {
                 // First DTX marker (seq + 2) is lost; only second (seq + 3) arrives.
-                jb.push(hdr(seq + 3, AudioPacketHeader::FLAG_DTX), Bytes::new());
+                jb.push(hdr(seq + 3, AudioFlags::DTX), Bytes::new());
                 assert_eq!(jb.pop_next(), PopResult::DtxSilence);
             }
             // Subsequent silent ticks stay in idle Buffering with no PLC.

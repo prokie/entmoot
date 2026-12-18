@@ -7,7 +7,8 @@ use entmoot_client_core::{
     ClientError, ClientIdentity, ClientSession, ServerEvent, negotiate_codec_for_participants,
 };
 use entmoot_proto::media::{
-    AudioCodecId, AudioPacketHeader, VideoCodecId, VideoFrameHeader, VideoGopHeader,
+    AudioCodecId, AudioFlags, AudioPacketHeader, VideoCodecId, VideoFrameFlags, VideoFrameHeader,
+    VideoGopFlags, VideoGopHeader,
 };
 use entmoot_proto::wire::{
     ChannelKind, ClientCapabilities, StartVideoStreamRequest, VideoCodec, VideoStreamKind,
@@ -106,7 +107,7 @@ async fn zero_decode_quic_gop_video_opt_in_pli_screen_audio_and_stale_gop_reset(
     let base_gop = VideoGopHeader {
         codec: VideoCodecId::Av1,
         layer_id: 0,
-        flags: VideoGopHeader::FLAG_SCREEN_SHARE | VideoGopHeader::FLAG_CHROMA_444,
+        flags: VideoGopFlags::SCREEN_SHARE | VideoGopFlags::CHROMA_444,
         track_id: stream.video_track_id,
         gop_id: 0,
         width: 2560,
@@ -118,7 +119,7 @@ async fn zero_decode_quic_gop_video_opt_in_pli_screen_audio_and_stale_gop_reset(
     gop0.send_frame(
         VideoFrameHeader {
             frame_idx: 0,
-            flags: VideoFrameHeader::FLAG_KEYFRAME,
+            flags: VideoFrameFlags::KEYFRAME,
             pts_us: 0,
             payload_len: unsub_payload.len() as u32,
         },
@@ -160,13 +161,13 @@ async fn zero_decode_quic_gop_video_opt_in_pli_screen_audio_and_stale_gop_reset(
 
     let idr_hdr = VideoFrameHeader {
         frame_idx: 0,
-        flags: VideoFrameHeader::FLAG_KEYFRAME,
+        flags: VideoFrameFlags::KEYFRAME,
         pts_us: 16_666,
         payload_len: idr_payload.len() as u32,
     };
     let p_hdr = VideoFrameHeader {
         frame_idx: 1,
-        flags: 0,
+        flags: VideoFrameFlags::EMPTY,
         pts_us: 33_333,
         payload_len: p_payload.len() as u32,
     };
@@ -214,7 +215,7 @@ async fn zero_decode_quic_gop_video_opt_in_pli_screen_audio_and_stale_gop_reset(
 
     // 5. Paired screen/game audio forwards ONLY to subscribed Bob (even while Alice's mic is muted).
     let game_hdr = AudioPacketHeader {
-        flags: AudioPacketHeader::FLAG_STEREO | AudioPacketHeader::FLAG_SCREEN_AUDIO,
+        flags: AudioFlags::STEREO | AudioFlags::SCREEN_AUDIO,
         codec: AudioCodecId::Opus,
         track_id: stream.audio_track_id,
         seq: 1,
@@ -266,7 +267,7 @@ async fn zero_decode_quic_gop_video_opt_in_pli_screen_audio_and_stale_gop_reset(
         .send_frame(
             VideoFrameHeader {
                 frame_idx: 0,
-                flags: VideoFrameHeader::FLAG_KEYFRAME,
+                flags: VideoFrameFlags::KEYFRAME,
                 pts_us: 50_000,
                 payload_len: 4,
             },
@@ -292,7 +293,7 @@ async fn zero_decode_quic_gop_video_opt_in_pli_screen_audio_and_stale_gop_reset(
         .send_frame(
             VideoFrameHeader {
                 frame_idx: 0,
-                flags: VideoFrameHeader::FLAG_KEYFRAME,
+                flags: VideoFrameFlags::KEYFRAME,
                 pts_us: 66_666,
                 payload_len: 4,
             },
@@ -343,7 +344,7 @@ async fn zero_decode_quic_gop_video_opt_in_pli_screen_audio_and_stale_gop_reset(
         .send_frame(
             VideoFrameHeader {
                 frame_idx: 0,
-                flags: VideoFrameHeader::FLAG_KEYFRAME,
+                flags: VideoFrameFlags::KEYFRAME,
                 pts_us: 0,
                 payload_len: 5,
             },
@@ -600,7 +601,7 @@ async fn viewers_are_refused_over_the_egress_limit() {
         .open_gop_stream(VideoGopHeader {
             codec: VideoCodecId::H264,
             layer_id: 0,
-            flags: VideoGopHeader::FLAG_SCREEN_SHARE,
+            flags: VideoGopFlags::SCREEN_SHARE,
             track_id: stream.video_track_id,
             gop_id: 1,
             width: 1920,
@@ -614,9 +615,9 @@ async fn viewers_are_refused_over_the_egress_limit() {
         let header = VideoFrameHeader {
             frame_idx,
             flags: if frame_idx == 0 {
-                VideoFrameHeader::FLAG_KEYFRAME
+                VideoFrameFlags::KEYFRAME
             } else {
-                0
+                VideoFrameFlags::EMPTY
             },
             pts_us: u64::from(frame_idx) * 16_666,
             payload_len: payload.len() as u32,

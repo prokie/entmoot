@@ -13,7 +13,8 @@ use entmoot_net::tls::TlsTrustMode;
 use entmoot_net::transport::{build_bulk_client_config, create_client_endpoint};
 use entmoot_proto::blob::BlobHash;
 use entmoot_proto::media::{
-    AudioCodecId, AudioPacketHeader, VideoCodecId, VideoFrameHeader, VideoGopHeader,
+    AudioCodecId, AudioFlags, AudioPacketHeader, VideoCodecId, VideoFrameFlags, VideoFrameHeader,
+    VideoGopFlags, VideoGopHeader,
 };
 use entmoot_proto::wire::{
     BulkAttachRequest, BulkAttachResponse, ChannelKind, StartVideoStreamRequest, VideoCodec,
@@ -98,7 +99,7 @@ async fn bulk_connection_isolates_blobs_and_video_and_rejects_bad_tokens() {
         .open_gop_stream(VideoGopHeader {
             codec: VideoCodecId::Av1,
             layer_id: 0,
-            flags: VideoGopHeader::FLAG_SCREEN_SHARE,
+            flags: VideoGopFlags::SCREEN_SHARE,
             track_id: stream.video_track_id,
             gop_id: 1,
             width: 1920,
@@ -112,7 +113,7 @@ async fn bulk_connection_isolates_blobs_and_video_and_rejects_bad_tokens() {
         .send_frame(
             VideoFrameHeader {
                 frame_idx: 0,
-                flags: VideoFrameHeader::FLAG_KEYFRAME,
+                flags: VideoFrameFlags::KEYFRAME,
                 pts_us: 1000,
                 payload_len: video_frame.len() as u32,
             },
@@ -128,7 +129,7 @@ async fn bulk_connection_isolates_blobs_and_video_and_rejects_bad_tokens() {
 
     // Voice datagrams still travel on the primary connection.
     let audio_hdr = AudioPacketHeader {
-        flags: AudioPacketHeader::FLAG_STEREO | AudioPacketHeader::FLAG_SPEECH,
+        flags: AudioFlags::STEREO | AudioFlags::SPEECH,
         codec: AudioCodecId::Opus,
         track_id: alice_join.assigned_voice_track_id,
         seq: 1,

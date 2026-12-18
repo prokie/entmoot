@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 use bytes::Bytes;
-use entmoot_proto::media::AudioPacketHeader;
+use entmoot_proto::media::{AudioFlags, AudioPacketHeader};
 use entmoot_proto::wire::{
     SoundboardPlayed, VideoStreamInfo, VoiceChannelParticipants, VoiceKicked, VoiceMoved,
     VoiceParticipant, VoiceRoomEvent, voice_room_event,
@@ -440,7 +440,7 @@ impl SfuRegistry {
                     ..ForwardStats::default()
                 };
             }
-            if header.flags & AudioPacketHeader::FLAG_SPEECH != 0 {
+            if header.flags.contains(AudioFlags::SPEECH) {
                 sender
                     .last_speech_ms
                     .store(self.now_ms(), Ordering::Relaxed);

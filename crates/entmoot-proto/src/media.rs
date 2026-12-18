@@ -1,3 +1,5 @@
+use std::ops::{BitOr, BitOrAssign};
+
 use bytes::{Buf, BufMut};
 use thiserror::Error;
 
@@ -83,6 +85,53 @@ impl TryFrom<u8> for VideoCodecId {
     }
 }
 
+/// Bitflags carried in the low 4 bits of [`AudioPacketHeader`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(transparent)]
+pub struct AudioFlags(u8);
+
+impl AudioFlags {
+    /// No flags set.
+    pub const EMPTY: Self = Self(0);
+    /// Stereo audio (otherwise mono).
+    pub const STEREO: Self = Self(0x01);
+    /// Screen or game audio track (otherwise voice microphone).
+    pub const SCREEN_AUDIO: Self = Self(0x02);
+    /// DTX / silence marker frame.
+    pub const DTX: Self = Self(0x04);
+    /// Sender detected speech in this frame (used by the SFU for active-speaker events).
+    pub const SPEECH: Self = Self(0x08);
+
+    /// Wraps raw wire flag bits, masking off the upper 4 bits that do not fit on the wire.
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & 0x0F)
+    }
+
+    /// Returns the raw 4-bit flags value.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl BitOr for AudioFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for AudioFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
 /// Compact 18-byte binary header prepended to every audio QUIC datagram.
 ///
 /// Layout (big-endian):
@@ -98,7 +147,7 @@ impl TryFrom<u8> for VideoCodecId {
 /// - bytes 10..18: `timestamp_us: u64`
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AudioPacketHeader {
-    pub flags: u8,
+    pub flags: AudioFlags,
     pub codec: AudioCodecId,
     pub track_id: u32,
     pub seq: u32,
@@ -107,20 +156,38 @@ pub struct AudioPacketHeader {
 
 impl AudioPacketHeader {
     pub const ENCODED_LEN: usize = 18;
-    pub const FLAG_STEREO: u8 = 0x01;
-    pub const FLAG_SCREEN_AUDIO: u8 = 0x02;
-    pub const FLAG_DTX: u8 = 0x04;
-    pub const FLAG_SPEECH: u8 = 0x08;
 
-    /// Writes the header. Only the low four bits of `flags` fit on the wire.
+    /// Encodes the header into its fixed 18-byte big-endian wire representation.
+    pub const fn to_bytes(&self) -> [u8; Self::ENCODED_LEN] {
+        let ver_flags = (MEDIA_HEADER_VERSION << 4) | (self.flags.0 & 0x0F);
+        let track = self.track_id.to_be_bytes();
+        let seq = self.seq.to_be_bytes();
+        let ts = self.timestamp_us.to_be_bytes();
+        [
+            ver_flags,
+            self.codec as u8,
+            track[0],
+            track[1],
+            track[2],
+            track[3],
+            seq[0],
+            seq[1],
+            seq[2],
+            seq[3],
+            ts[0],
+            ts[1],
+            ts[2],
+            ts[3],
+            ts[4],
+            ts[5],
+            ts[6],
+            ts[7],
+        ]
+    }
+
+    /// Writes the header to `dst`.
     pub fn encode(&self, dst: &mut impl BufMut) {
-        debug_assert_eq!(self.flags & !0x0F, 0, "audio flags use only bits 0-3");
-        let ver_flags = (MEDIA_HEADER_VERSION << 4) | (self.flags & 0x0F);
-        dst.put_u8(ver_flags);
-        dst.put_u8(self.codec as u8);
-        dst.put_u32(self.track_id);
-        dst.put_u32(self.seq);
-        dst.put_u64(self.timestamp_us);
+        dst.put_slice(&self.to_bytes());
     }
 
     /// Reads a header from the front of `src`. On error `src` may be partially consumed;
@@ -137,7 +204,7 @@ impl AudioPacketHeader {
         if version != MEDIA_HEADER_VERSION {
             return Err(MediaHeaderError::UnsupportedVersion(version));
         }
-        let flags = ver_flags & 0x0F;
+        let flags = AudioFlags::from_bits_truncate(ver_flags);
         let codec = AudioCodecId::try_from(src.get_u8())?;
         let track_id = src.get_u32();
         let seq = src.get_u32();
@@ -152,13 +219,58 @@ impl AudioPacketHeader {
     }
 }
 
+/// Bitflags carried in [`VideoGopHeader`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(transparent)]
+pub struct VideoGopFlags(u8);
+
+impl VideoGopFlags {
+    /// No flags set.
+    pub const EMPTY: Self = Self(0);
+    /// YUV 4:4:4 chroma format (otherwise 4:2:0).
+    pub const CHROMA_444: Self = Self(0x01);
+    /// Screen-share stream.
+    pub const SCREEN_SHARE: Self = Self(0x02);
+    /// Webcam stream.
+    pub const WEBCAM: Self = Self(0x04);
+
+    /// Wraps raw wire flag bits.
+    pub const fn from_bits(bits: u8) -> Self {
+        Self(bits)
+    }
+
+    /// Returns the raw flag byte.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl BitOr for VideoGopFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for VideoGopFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
 /// 20-byte header written once at the start of each MoQ-style GOP unidirectional QUIC stream.
 /// Enables 100% zero-decode SFU passthrough routing without inspecting encoded bitstreams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoGopHeader {
     pub codec: VideoCodecId,
     pub layer_id: u8,
-    pub flags: u8,
+    pub flags: VideoGopFlags,
     pub track_id: u32,
     pub gop_id: u32,
     pub width: u16,
@@ -168,22 +280,42 @@ pub struct VideoGopHeader {
 
 impl VideoGopHeader {
     pub const ENCODED_LEN: usize = 20;
-    pub const FLAG_CHROMA_444: u8 = 0x01;
-    pub const FLAG_SCREEN_SHARE: u8 = 0x02;
-    pub const FLAG_WEBCAM: u8 = 0x04;
+
+    /// Encodes the header into its fixed 20-byte big-endian wire representation, with the
+    /// trailing reserved `u16` set to zero.
+    pub const fn to_bytes(&self) -> [u8; Self::ENCODED_LEN] {
+        let track = self.track_id.to_be_bytes();
+        let gop = self.gop_id.to_be_bytes();
+        let w = self.width.to_be_bytes();
+        let h = self.height.to_be_bytes();
+        let fps = self.fps_num.to_be_bytes();
+        [
+            MEDIA_HEADER_VERSION,
+            self.codec as u8,
+            self.layer_id,
+            self.flags.0,
+            track[0],
+            track[1],
+            track[2],
+            track[3],
+            gop[0],
+            gop[1],
+            gop[2],
+            gop[3],
+            w[0],
+            w[1],
+            h[0],
+            h[1],
+            fps[0],
+            fps[1],
+            0,
+            0,
+        ]
+    }
 
     /// Writes the header, with the trailing reserved `u16` set to zero.
     pub fn encode(&self, dst: &mut impl BufMut) {
-        dst.put_u8(MEDIA_HEADER_VERSION);
-        dst.put_u8(self.codec as u8);
-        dst.put_u8(self.layer_id);
-        dst.put_u8(self.flags);
-        dst.put_u32(self.track_id);
-        dst.put_u32(self.gop_id);
-        dst.put_u16(self.width);
-        dst.put_u16(self.height);
-        dst.put_u16(self.fps_num);
-        dst.put_u16(0); // reserved
+        dst.put_slice(&self.to_bytes());
     }
 
     /// Reads a header from the front of `src`. On error `src` may be partially consumed;
@@ -201,7 +333,7 @@ impl VideoGopHeader {
         }
         let codec = VideoCodecId::try_from(src.get_u8())?;
         let layer_id = src.get_u8();
-        let flags = src.get_u8();
+        let flags = VideoGopFlags::from_bits(src.get_u8());
         let track_id = src.get_u32();
         let gop_id = src.get_u32();
         let width = src.get_u16();
@@ -221,30 +353,80 @@ impl VideoGopHeader {
     }
 }
 
+/// Bitflags carried in [`VideoFrameHeader`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(transparent)]
+pub struct VideoFrameFlags(u16);
+
+impl VideoFrameFlags {
+    /// No flags set.
+    pub const EMPTY: Self = Self(0);
+    /// Instantaneous Decoder Refresh (IDR) keyframe.
+    pub const KEYFRAME: Self = Self(0x0001);
+
+    /// Wraps raw wire flag bits.
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits)
+    }
+
+    /// Returns the raw 16-bit flags value.
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Returns `true` if all bits in `other` are set in `self`.
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
+
+impl BitOr for VideoFrameFlags {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for VideoFrameFlags {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
 /// 18-byte header prepended to each encoded video access unit inside a GOP stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoFrameHeader {
     pub frame_idx: u16,
-    pub flags: u16,
+    pub flags: VideoFrameFlags,
     pub pts_us: u64,
     pub payload_len: u32,
 }
 
 impl VideoFrameHeader {
     pub const ENCODED_LEN: usize = 18;
-    pub const FLAG_KEYFRAME: u16 = 0x0001;
+
+    /// Encodes the header into its fixed 18-byte big-endian wire representation, with the
+    /// trailing reserved `u16` set to zero.
+    pub const fn to_bytes(&self) -> [u8; Self::ENCODED_LEN] {
+        let idx = self.frame_idx.to_be_bytes();
+        let flags = self.flags.0.to_be_bytes();
+        let pts = self.pts_us.to_be_bytes();
+        let len = self.payload_len.to_be_bytes();
+        [
+            idx[0], idx[1], flags[0], flags[1], pts[0], pts[1], pts[2], pts[3], pts[4], pts[5],
+            pts[6], pts[7], len[0], len[1], len[2], len[3], 0, 0,
+        ]
+    }
 
     /// Writes the header, with the trailing reserved `u16` set to zero.
     pub fn encode(&self, dst: &mut impl BufMut) {
-        dst.put_u16(self.frame_idx);
-        dst.put_u16(self.flags);
-        dst.put_u64(self.pts_us);
-        dst.put_u32(self.payload_len);
-        dst.put_u16(0); // reserved
+        dst.put_slice(&self.to_bytes());
     }
 
-    /// Reads a header from the front of `src`. On error `src` has been consumed past the
-    /// header; drop the stream.
+    /// Reads a header from the front of `src`. `src` is left untouched on
+    /// [`MediaHeaderError::BufferTooShort`], and consumed past the header on
+    /// [`MediaHeaderError::FrameTooLarge`]; on any error, drop the stream.
     pub fn decode(src: &mut impl Buf) -> Result<Self, MediaHeaderError> {
         if src.remaining() < Self::ENCODED_LEN {
             return Err(MediaHeaderError::BufferTooShort {
@@ -253,7 +435,7 @@ impl VideoFrameHeader {
             });
         }
         let frame_idx = src.get_u16();
-        let flags = src.get_u16();
+        let flags = VideoFrameFlags::from_bits(src.get_u16());
         let pts_us = src.get_u64();
         let payload_len = src.get_u32();
         let _reserved = src.get_u16();
@@ -278,7 +460,7 @@ mod tests {
     #[test]
     fn audio_header_roundtrip() {
         let hdr = AudioPacketHeader {
-            flags: AudioPacketHeader::FLAG_STEREO | AudioPacketHeader::FLAG_SCREEN_AUDIO,
+            flags: AudioFlags::STEREO | AudioFlags::SCREEN_AUDIO,
             codec: AudioCodecId::Opus,
             track_id: 42,
             seq: 9001,
@@ -287,6 +469,7 @@ mod tests {
         let mut buf = BytesMut::new();
         hdr.encode(&mut buf);
         assert_eq!(buf.len(), AudioPacketHeader::ENCODED_LEN);
+        assert_eq!(&buf[..], &hdr.to_bytes());
 
         let decoded = AudioPacketHeader::decode(&mut buf).unwrap();
         assert_eq!(decoded, hdr);
@@ -297,7 +480,7 @@ mod tests {
         let gop = VideoGopHeader {
             codec: VideoCodecId::Av1,
             layer_id: 0,
-            flags: VideoGopHeader::FLAG_SCREEN_SHARE | VideoGopHeader::FLAG_CHROMA_444,
+            flags: VideoGopFlags::SCREEN_SHARE | VideoGopFlags::CHROMA_444,
             track_id: 7,
             gop_id: 12,
             width: 2560,
@@ -306,7 +489,7 @@ mod tests {
         };
         let frame = VideoFrameHeader {
             frame_idx: 0,
-            flags: VideoFrameHeader::FLAG_KEYFRAME,
+            flags: VideoFrameFlags::KEYFRAME,
             pts_us: 16_666,
             payload_len: 245_000,
         };
@@ -318,6 +501,8 @@ mod tests {
             buf.len(),
             VideoGopHeader::ENCODED_LEN + VideoFrameHeader::ENCODED_LEN
         );
+        assert_eq!(&buf[..VideoGopHeader::ENCODED_LEN], &gop.to_bytes());
+        assert_eq!(&buf[VideoGopHeader::ENCODED_LEN..], &frame.to_bytes());
 
         let decoded_gop = VideoGopHeader::decode(&mut buf).unwrap();
         let decoded_frame = VideoFrameHeader::decode(&mut buf).unwrap();
@@ -327,7 +512,7 @@ mod tests {
 
     fn audio_header() -> AudioPacketHeader {
         AudioPacketHeader {
-            flags: 0,
+            flags: AudioFlags::EMPTY,
             codec: AudioCodecId::Opus,
             track_id: 1,
             seq: 2,
@@ -339,7 +524,7 @@ mod tests {
         VideoGopHeader {
             codec: VideoCodecId::H264,
             layer_id: 0,
-            flags: 0,
+            flags: VideoGopFlags::EMPTY,
             track_id: 1,
             gop_id: 2,
             width: 640,
@@ -351,7 +536,7 @@ mod tests {
     fn frame_header(payload_len: u32) -> VideoFrameHeader {
         VideoFrameHeader {
             frame_idx: 0,
-            flags: 0,
+            flags: VideoFrameFlags::EMPTY,
             pts_us: 0,
             payload_len,
         }

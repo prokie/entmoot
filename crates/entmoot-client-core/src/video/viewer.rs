@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use entmoot_proto::media::{VideoCodecId, VideoFrameHeader, VideoGopHeader};
+use entmoot_proto::media::{VideoCodecId, VideoFrameFlags, VideoFrameHeader, VideoGopHeader};
 use entmoot_video::{FfmpegVideoDecoder, VideoDecoder, VideoFrame};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::task::JoinHandle as TokioJoinHandle;
@@ -370,7 +370,7 @@ async fn receive_gop_stream(
                 track
                     .bytes_received
                     .fetch_add(payload.len() as u64, Ordering::Relaxed);
-                if frame_header.flags & VideoFrameHeader::FLAG_KEYFRAME != 0 {
+                if frame_header.flags.contains(VideoFrameFlags::KEYFRAME) {
                     track.keyframes_received.fetch_add(1, Ordering::Relaxed);
                 }
                 let unit = IncomingVideoUnit {
@@ -449,7 +449,7 @@ fn run_video_decode_loop(
             store_us(&shared.sender_worst_gap_us, worst);
         }
 
-        let is_keyframe = (frame_hdr.flags & VideoFrameHeader::FLAG_KEYFRAME) != 0;
+        let is_keyframe = frame_hdr.flags.contains(VideoFrameFlags::KEYFRAME);
         let size = FrameSize {
             bytes: u32::try_from(unit.payload.len()).unwrap_or(u32::MAX),
             keyframe: is_keyframe,
