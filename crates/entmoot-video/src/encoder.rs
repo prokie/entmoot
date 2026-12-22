@@ -99,7 +99,7 @@ impl VideoEncoderConfig {
         }
     }
 
-    fn validate(self) -> Result<(), VideoError> {
+    pub(crate) fn validate(self) -> Result<(), VideoError> {
         if !(16..=7680).contains(&self.width)
             || !(16..=4320).contains(&self.height)
             || !self.width.is_multiple_of(2)
@@ -141,10 +141,17 @@ pub struct EncodeStageTimes {
     pub encode: Duration,
 }
 
-/// Abstract low-latency video encoder seam (Stage 1: FFmpeg `libavcodec`; Stage 2: Vulkan Video).
+/// Abstract low-latency video encoder seam, implemented with FFmpeg `libavcodec` and optionally with
+/// `ffmpeg_rs`. [`open_encoder`](crate::open_encoder) picks one.
 pub trait VideoEncoder: Send {
     /// Bitstream codec produced by this encoder.
     fn codec(&self) -> VideoCodecId;
+
+    /// Exact FFmpeg encoder name (e.g. `"hevc_vaapi"` or `"libx264"`), or `"ffmpeg_rs"`.
+    fn name(&self) -> &str;
+
+    /// Acceleration backend.
+    fn backend_kind(&self) -> EncoderBackendKind;
 
     /// Human-readable backend identifier (e.g. `"hevc_vaapi (VA-API)"`, or
     /// `"h264_amf (AMF, GPU input)"` while captured frames go to the encoder without leaving the
@@ -152,7 +159,9 @@ pub trait VideoEncoder: Send {
     fn backend_label(&self) -> String;
 
     /// True if running on dedicated GPU hardware.
-    fn is_hardware(&self) -> bool;
+    fn is_hardware(&self) -> bool {
+        self.backend_kind().is_hardware()
+    }
 
     /// Forces the very next submitted frame to be encoded as an IDR keyframe (PLI response).
     fn request_keyframe(&mut self);
@@ -425,12 +434,36 @@ impl FfmpegVideoEncoder {
         cfg: VideoEncoderConfig,
         device: Option<GpuDevice>,
     ) -> Result<Self, VideoError> {
+        Self::open_first(cfg, device, |_| true)
+    }
+
+    /// Like [`Self::open_with_device`], but only tries hardware encoders or only software ones.
+    #[cfg(feature = "ffmpeg-rs")]
+    pub(crate) fn open_kind(
+        cfg: VideoEncoderConfig,
+        device: Option<GpuDevice>,
+        hardware: bool,
+    ) -> Result<Self, VideoError> {
+        let cfg = VideoEncoderConfig {
+            prefer_hardware: hardware,
+            ..cfg
+        };
+        Self::open_first(cfg, device, |backend| backend.is_hardware() == hardware)
+    }
+
+    /// Opens the first encoder that works and whose backend is `allowed`.
+    fn open_first(
+        cfg: VideoEncoderConfig,
+        device: Option<GpuDevice>,
+        allowed: impl Fn(EncoderBackendKind) -> bool,
+    ) -> Result<Self, VideoError> {
         init_ffmpeg_logging();
         cfg.validate()?;
         let device = device.filter(|_| crate::gpu_input_enabled());
 
         let prefer_hardware = cfg.prefer_hardware && crate::hardware_enabled();
-        let candidates = encoder_candidates(cfg.codec, cfg.chroma_444, prefer_hardware);
+        let mut candidates = encoder_candidates(cfg.codec, cfg.chroma_444, prefer_hardware);
+        candidates.retain(|candidate| allowed(candidate.backend));
         let mut last_err = None;
 
         for candidate in candidates {
@@ -817,8 +850,12 @@ impl VideoEncoder for FfmpegVideoEncoder {
         format!("{} ({}{input})", self.ffmpeg_name, self.backend)
     }
 
-    fn is_hardware(&self) -> bool {
-        self.backend.is_hardware()
+    fn name(&self) -> &str {
+        self.ffmpeg_name
+    }
+
+    fn backend_kind(&self) -> EncoderBackendKind {
+        self.backend
     }
 
     fn request_keyframe(&mut self) {
@@ -1151,6 +1188,8 @@ fn configure_backend_options(
                 ctx.set_priv_opt("preset", "ultrafast");
             }
         },
+        // Only `ffmpeg_rs` uses these.
+        EncoderBackendKind::MediaFoundation | EncoderBackendKind::Vulkan => {}
     }
 }
 

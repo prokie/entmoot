@@ -5,7 +5,11 @@
 //! `libavcodec` (`NVENC`, `VA-API`, `AMF`, `QuickSync`, plus `libsvtav1` / `libx265` / `libx264` /
 //! `libdav1d` software fallbacks), normalized to tightly packed [`PixelFormat::Nv12`] decoded
 //! frames ready for GPU `wgpu` NV12→sRGB rendering.
+//!
+//! With the feature `ffmpeg-rs`, [`open_encoder`] and [`open_decoder`] prefer the library
+//! `ffmpeg_rs`, which uses the GPU drivers without FFmpeg.
 
+mod backend;
 pub mod capture;
 #[cfg(target_os = "windows")]
 mod d3d11;
@@ -14,6 +18,8 @@ pub mod encoder;
 mod ffi;
 #[cfg(not(target_os = "windows"))]
 mod gpu_stub;
+#[cfg(feature = "ffmpeg-rs")]
+mod native;
 pub mod probe;
 mod swscale;
 
@@ -42,6 +48,7 @@ pub(crate) fn hardware_enabled() -> bool {
     std::env::var_os("ENTMOOT_VIDEO_HARDWARE").is_none_or(|value| value != "0")
 }
 
+pub use backend::{open_decoder, open_encoder};
 pub use capture::{
     CaptureConfig, CaptureError, CaptureRecv, CaptureSessionInfo, CaptureSourceKind,
     CaptureStopHandle, CaptureTargetInfo, CaptureThumbnail, CapturedFrame, LatestCaptureSlot,
@@ -52,6 +59,8 @@ pub use capture::{
 pub use decoder::{FfmpegVideoDecoder, VideoDecoder};
 pub use encoder::{EncodeStageTimes, FfmpegVideoEncoder, VideoEncoder, VideoEncoderConfig};
 pub use gpu::{GpuDevice, GpuFrame};
+#[cfg(feature = "ffmpeg-rs")]
+pub use native::{NativeVideoDecoder, NativeVideoEncoder};
 pub use probe::{
     DecoderBackendKind, EncoderBackendKind, ProbedDecoder, ProbedEncoder, VideoCapabilities,
     probe_capabilities,
@@ -125,6 +134,10 @@ pub enum VideoError {
         /// Human-readable error string from `av_strerror`.
         message: String,
     },
+    /// The `ffmpeg_rs` library reported an error.
+    #[cfg(feature = "ffmpeg-rs")]
+    #[error("ffmpeg_rs error: {0}")]
+    Native(#[from] ffmpeg_rs::Error),
     /// A call into the GPU API (Direct3D 11 on Windows) failed.
     #[error("GPU error in {context}: {message}")]
     Gpu {

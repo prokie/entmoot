@@ -63,6 +63,8 @@ ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pem"] }
 # The emoji offered for soundboard clip icons, by category, with names to search them by. Its
 # Unicode version must not pass that of the bundled emoji font (`emoji::tests` checks).
 emojis = "0.9.1"
+# Hardware video encoding and decoding without FFmpeg (feature `ffmpeg-rs`). Not on crates.io.
+ffmpeg_rs = { git = "https://github.com/prokie/ffmpeg_rs", rev = "04732141f42075279e39e99ea5761e0ce0f6ec18" }
 futures-util = "0.3"
 # `image-without-codecs`: the client core decodes images itself, off the UI thread. `svg`: the
 # app's icons.
@@ -165,6 +167,18 @@ zip = { version = "9.9.0", default-features = false, features = [
 ] }
 [profile.dev.package.rustfft]
 opt-level = 3
+
+# The feature `ffmpeg-rs` converts whole video frames on the CPU, and `ffmpeg-rs-software` also
+# decodes them there.
+[profile.dev.package.ffmpeg_rs]
+opt-level = 3
+[profile.dev.package.rav1d]
+opt-level = 3
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+# NASM 3.02 crashes when it writes debug information for some of its files. The build script ignores
+# that, and linking fails.
+debug = false
 
 # Syntax highlighting of chat code blocks runs on the UI thread; unoptimized, loading the syntax
 # set and highlighting a long block each take hundreds of milliseconds.

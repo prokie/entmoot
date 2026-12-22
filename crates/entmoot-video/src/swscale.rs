@@ -295,6 +295,9 @@ impl Drop for SwsConverter {
 /// The `SwsContext` is cached and rebuilt only when the sizes or formats change.
 pub struct Nv12Scaler {
     sws: SwsConverter,
+    /// Used instead of `sws` unless only FFmpeg is to be used.
+    #[cfg(feature = "ffmpeg-rs")]
+    native: Option<ffmpeg_rs::CpuScaler>,
     /// Scales frames that are in GPU memory; created on the first one.
     gpu: Option<Nv12Downloader>,
     /// Set once scaling on the GPU has failed: GPU frames are then read back and scaled here.
@@ -312,6 +315,8 @@ impl Nv12Scaler {
     pub fn new() -> Self {
         Self {
             sws: SwsConverter::new(),
+            #[cfg(feature = "ffmpeg-rs")]
+            native: crate::backend::native_enabled().then(ffmpeg_rs::CpuScaler::default),
             gpu: None,
             gpu_failed: false,
         }
@@ -363,6 +368,10 @@ impl Nv12Scaler {
     ) -> Result<VideoFrame, VideoError> {
         src.validate()?;
         check_nv12_size(width, height)?;
+        #[cfg(feature = "ffmpeg-rs")]
+        if let Some(scaler) = &mut self.native {
+            return crate::native::to_nv12(scaler, src, width, height);
+        }
         let dst_stride =
             c_int::try_from(width).map_err(|_| VideoError::InvalidDimensions { width, height })?;
 

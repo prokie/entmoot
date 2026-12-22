@@ -5,12 +5,11 @@ use std::fmt;
 use entmoot_proto::media::VideoCodecId;
 use tracing::debug;
 
-use crate::decoder::FfmpegVideoDecoder;
-use crate::encoder::{FfmpegVideoEncoder, VideoEncoderConfig};
-use crate::ffi::init_ffmpeg_logging;
+use crate::backend::{open_decoder, open_encoder};
+use crate::encoder::VideoEncoderConfig;
 
 /// Underlying encoder acceleration backend selected by [`probe_capabilities`] or
-/// [`FfmpegVideoEncoder::open`].
+/// [`open_encoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EncoderBackendKind {
     /// NVIDIA NVENC hardware encoder.
@@ -21,6 +20,10 @@ pub enum EncoderBackendKind {
     Amf,
     /// Intel Quick Sync Video hardware encoder.
     Qsv,
+    /// Hardware encoder of any GPU vendor, used through Windows Media Foundation.
+    MediaFoundation,
+    /// Hardware encoder used through Vulkan Video.
+    Vulkan,
     /// CPU software encoder fallback (`libsvtav1`, `libx265`, `libx264`).
     Software,
 }
@@ -39,13 +42,15 @@ impl fmt::Display for EncoderBackendKind {
             Self::Vaapi => f.write_str("VA-API"),
             Self::Amf => f.write_str("AMF"),
             Self::Qsv => f.write_str("QuickSync"),
+            Self::MediaFoundation => f.write_str("Media Foundation"),
+            Self::Vulkan => f.write_str("Vulkan Video"),
             Self::Software => f.write_str("Software"),
         }
     }
 }
 
 /// Underlying decoder acceleration backend selected by [`probe_capabilities`] or
-/// [`FfmpegVideoDecoder::open`].
+/// [`open_decoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DecoderBackendKind {
     /// NVIDIA NVDEC / CUDA hardware decoder.
@@ -56,6 +61,8 @@ pub enum DecoderBackendKind {
     D3d11va,
     /// Intel Quick Sync Video hardware decoder.
     Qsv,
+    /// Hardware decoder used through Vulkan Video.
+    Vulkan,
     /// CPU software decoder fallback (`libdav1d`, built-in HEVC/H.264).
     Software,
 }
@@ -74,6 +81,7 @@ impl fmt::Display for DecoderBackendKind {
             Self::Vaapi => f.write_str("VA-API"),
             Self::D3d11va => f.write_str("D3D11VA"),
             Self::Qsv => f.write_str("QuickSync"),
+            Self::Vulkan => f.write_str("Vulkan Video"),
             Self::Software => f.write_str("Software"),
         }
     }
@@ -86,7 +94,7 @@ pub struct ProbedEncoder {
     pub codec: VideoCodecId,
     /// Acceleration backend.
     pub backend: EncoderBackendKind,
-    /// Exact FFmpeg encoder name (e.g. `av1_nvenc`, `hevc_vaapi`, `libx264`).
+    /// Exact FFmpeg encoder name (e.g. `av1_nvenc`, `hevc_vaapi`, `libx264`), or `ffmpeg_rs`.
     pub ffmpeg_name: String,
 }
 
@@ -97,7 +105,7 @@ pub struct ProbedDecoder {
     pub codec: VideoCodecId,
     /// Acceleration backend.
     pub backend: DecoderBackendKind,
-    /// Exact FFmpeg decoder name (e.g. `av1`, `libdav1d`, `hevc`, `h264`).
+    /// Exact FFmpeg decoder name (e.g. `av1`, `libdav1d`, `hevc`, `h264`), or `ffmpeg_rs`.
     pub ffmpeg_name: String,
 }
 
@@ -157,11 +165,9 @@ impl VideoCapabilities {
     }
 }
 
-/// Probes the local system's FFmpeg installation and GPU drivers by opening lightweight test
+/// Probes the local system's video libraries and GPU drivers by opening lightweight test
 /// encoder/decoder instances for AV1, HEVC, and H.264.
 pub fn probe_capabilities() -> VideoCapabilities {
-    init_ffmpeg_logging();
-
     let mut caps = VideoCapabilities::default();
     for codec in [VideoCodecId::Av1, VideoCodecId::Hevc, VideoCodecId::H264] {
         let cfg = VideoEncoderConfig {
@@ -174,18 +180,18 @@ pub fn probe_capabilities() -> VideoCapabilities {
             chroma_444: false,
             prefer_hardware: true,
         };
-        match FfmpegVideoEncoder::open(cfg) {
+        match open_encoder(cfg, None) {
             Ok(enc) => {
                 debug!(
                     ?codec,
                     backend = %enc.backend_kind(),
-                    ffmpeg_name = enc.ffmpeg_name(),
+                    name = enc.name(),
                     "probed working video encoder"
                 );
                 caps.encoders.push(ProbedEncoder {
                     codec,
                     backend: enc.backend_kind(),
-                    ffmpeg_name: enc.ffmpeg_name().to_string(),
+                    ffmpeg_name: enc.name().to_string(),
                 });
             }
             Err(e) => {
@@ -193,18 +199,18 @@ pub fn probe_capabilities() -> VideoCapabilities {
             }
         }
 
-        match FfmpegVideoDecoder::open(codec, true) {
+        match open_decoder(codec, true) {
             Ok(dec) => {
                 debug!(
                     ?codec,
                     backend = %dec.backend_kind(),
-                    ffmpeg_name = dec.ffmpeg_name(),
+                    name = dec.name(),
                     "probed working video decoder"
                 );
                 caps.decoders.push(ProbedDecoder {
                     codec,
                     backend: dec.backend_kind(),
-                    ffmpeg_name: dec.ffmpeg_name().to_string(),
+                    ffmpeg_name: dec.name().to_string(),
                 });
             }
             Err(e) => {

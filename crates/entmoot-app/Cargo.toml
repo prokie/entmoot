@@ -9,6 +9,12 @@ repository.workspace = true
 # `entmoot-app.exe`, starting the app, which they ship as `Entmoot.exe`.
 default-run = "entmoot-app"
 
+[features]
+# Video encoding and decoding with `ffmpeg_rs`, and with FFmpeg only where that can't.
+ffmpeg-rs = ["entmoot-client-core/ffmpeg-rs"]
+# The same with the software encoder and decoders of `ffmpeg_rs`, which need NASM to build.
+ffmpeg-rs-software = ["ffmpeg-rs", "entmoot-client-core/ffmpeg-rs-software"]
+
 [dependencies]
 chrono.workspace = true
 emojis.workspace = true

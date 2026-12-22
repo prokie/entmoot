@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use entmoot_proto::media::{VideoCodecId, VideoFrameFlags, VideoFrameHeader, VideoGopHeader};
-use entmoot_video::{FfmpegVideoDecoder, VideoDecoder, VideoFrame};
+use entmoot_video::{VideoDecoder, VideoFrame, open_decoder};
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::task::JoinHandle as TokioJoinHandle;
 use tracing::{debug, info, warn};
@@ -523,7 +523,7 @@ fn run_video_decode_loop(
     shared: Arc<WatchedTrackShared>,
     prefer_hardware: bool,
 ) {
-    let mut decoder: Option<FfmpegVideoDecoder> = None;
+    let mut decoder: Option<Box<dyn VideoDecoder>> = None;
     let mut synced_gop_id: Option<u32> = None;
     let mut decoded_out: Vec<VideoFrame> = Vec::with_capacity(2);
     let mut jitter = ArrivalJitter::default();
@@ -576,7 +576,9 @@ fn run_video_decode_loop(
                 .as_ref()
                 .is_none_or(|dec| dec.codec() != gop_hdr.codec);
             if needs_open {
-                match FfmpegVideoDecoder::open(gop_hdr.codec, prefer_hardware) {
+                // Closed first: some GPUs can't decode every combination of codecs at once.
+                decoder = None;
+                match open_decoder(gop_hdr.codec, prefer_hardware) {
                     Ok(dec) => {
                         let label = dec.backend_label();
                         info!(
@@ -648,6 +650,10 @@ fn run_video_decode_loop(
                 synced_gop_id = None;
                 shared.frames_dropped.fetch_add(1, Ordering::Relaxed);
                 shared.request_recovery_pli();
+                // Another decoder may take over after an error.
+                if let Ok(mut meta) = shared.meta.write() {
+                    meta.1 = dec.backend_label();
+                }
             }
         }
     }

@@ -31,7 +31,13 @@ const LANG_NEUTRAL: u16 = 0x0000;
 fn main() {
     println!("cargo:rerun-if-changed=assets/entmoot.ico");
 
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "linux" && env::var_os("CARGO_FEATURE_FFMPEG_RS_SOFTWARE").is_some() {
+        // Hides the dav1d and OpenH264 functions of `ffmpeg_rs`, which FFmpeg would otherwise call
+        // instead of its own.
+        println!("cargo:rustc-link-arg=-Wl,--exclude-libs,ALL");
+    }
+    if target_os != "windows" {
         return;
     }
 

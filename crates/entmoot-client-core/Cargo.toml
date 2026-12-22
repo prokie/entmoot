@@ -11,6 +11,8 @@ default = ["self-update", "clipboard", "global-ptt"]
 self-update = ["dep:entmoot-updater"]
 clipboard = ["dep:arboard"]
 global-ptt = ["dep:ashpd", "dep:futures-util", "dep:x11rb", "dep:windows-sys"]
+ffmpeg-rs = ["entmoot-video/ffmpeg-rs"]
+ffmpeg-rs-software = ["entmoot-video/ffmpeg-rs-software"]
 
 [dependencies]
 arboard = { workspace = true, optional = true }

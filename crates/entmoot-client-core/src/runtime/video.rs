@@ -4,9 +4,9 @@ use entmoot_audio::{AudioAppSource, AudioBackend, SoundEffect, StreamConfig, def
 use entmoot_proto::media::VideoCodecId;
 use entmoot_proto::wire::{StartVideoStreamRequest, VideoStreamInfo, VideoStreamKind};
 use entmoot_video::{
-    CaptureConfig, CaptureError, CaptureTargetInfo, FfmpegVideoEncoder, VideoCaptureStream,
-    VideoEncoder, VideoEncoderConfig, WebcamConfig, capture_target_thumbnails,
-    list_capture_targets, list_webcam_devices, start_screen_capture, start_webcam_capture,
+    CaptureConfig, CaptureError, CaptureTargetInfo, VideoCaptureStream, VideoEncoderConfig,
+    WebcamConfig, capture_target_thumbnails, list_capture_targets, list_webcam_devices,
+    open_encoder, start_screen_capture, start_webcam_capture,
 };
 use tracing::{debug, info, warn};
 
@@ -629,11 +629,7 @@ impl ActorState {
         };
 
         let gpu = capture.gpu_device().cloned();
-        let encoder = match tokio::task::spawn_blocking(move || {
-            FfmpegVideoEncoder::open_with_device(enc_cfg, gpu)
-        })
-        .await
-        {
+        let encoder = match tokio::task::spawn_blocking(move || open_encoder(enc_cfg, gpu)).await {
             Ok(Ok(enc)) => enc,
             Ok(Err(e)) => {
                 warn!(stream = stream.noun(), ?chosen_codec, error = %e, "failed to open video encoder");
@@ -743,7 +739,7 @@ impl ActorState {
         let rt = tokio::runtime::Handle::current();
         let started = tokio::task::spawn_blocking(move || {
             let _enter = rt.enter();
-            VideoPublishEngine::start(capture, Box::new(encoder), params)
+            VideoPublishEngine::start(capture, encoder, params)
         })
         .await
         .map_err(|e| format!("video publisher startup task failed: {e}"))

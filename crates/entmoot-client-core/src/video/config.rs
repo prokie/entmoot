@@ -336,7 +336,7 @@ pub fn video_codec_from_proto(raw: i32) -> Option<VideoCodecId> {
     VideoCodec::try_from(raw).ok().map(VideoCodecId::from)
 }
 
-/// Builds a [`ClientCapabilities`] advertisement from real probed FFmpeg video capabilities.
+/// Builds a [`ClientCapabilities`] advertisement from real probed video capabilities.
 pub fn capabilities_to_proto(caps: &VideoCapabilities) -> ClientCapabilities {
     let mut encoders = Vec::new();
     for enc in &caps.encoders {

@@ -329,6 +329,12 @@ impl GpuFrame {
         &self.device
     }
 
+    /// The texture that holds the frame, and has its size.
+    #[cfg(feature = "ffmpeg-rs")]
+    pub(crate) fn texture(&self) -> &ID3D11Texture2D {
+        &self.texture
+    }
+
     /// Copies the frame into CPU memory, for encoders that can't read GPU textures.
     ///
     /// # Errors

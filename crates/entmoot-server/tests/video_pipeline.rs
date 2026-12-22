@@ -19,9 +19,8 @@ use entmoot_proto::wire::{
     ChannelKind, ClientCapabilities, StartVideoStreamRequest, VideoStreamKind, voice_room_event,
 };
 use entmoot_video::{
-    CaptureSessionInfo, CaptureStopHandle, FfmpegVideoEncoder, LatestCaptureSlot, PixelFormat,
-    ScreenCaptureStream, VideoCaptureStream, VideoEncoder, VideoEncoderConfig, VideoFrame,
-    probe_capabilities,
+    CaptureSessionInfo, CaptureStopHandle, LatestCaptureSlot, PixelFormat, ScreenCaptureStream,
+    VideoCaptureStream, VideoEncoderConfig, VideoFrame, open_encoder, probe_capabilities,
 };
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, timeout};
@@ -73,7 +72,7 @@ async fn connect_pair(
 async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audio() {
     let caps = probe_capabilities();
     let Some(probed_enc) = caps.encoders.first() else {
-        // Host FFmpeg has no working encoders; skip gracefully.
+        // This machine has no working encoders; skip gracefully.
         return;
     };
     let codec = probed_enc.codec;
@@ -95,16 +94,19 @@ async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audi
 
     let width = 320u32;
     let height = 180u32;
-    let encoder = FfmpegVideoEncoder::open(VideoEncoderConfig {
-        codec,
-        width,
-        height,
-        fps_num: 60,
-        bitrate_kbps: 2_500,
-        gop_secs: 2,
-        chroma_444: false,
-        prefer_hardware: true,
-    })
+    let encoder = open_encoder(
+        VideoEncoderConfig {
+            codec,
+            width,
+            height,
+            fps_num: 60,
+            bitrate_kbps: 2_500,
+            gop_secs: 2,
+            chroma_444: false,
+            prefer_hardware: true,
+        },
+        None,
+    )
     .unwrap();
     let actual_codec = encoder.codec();
 
@@ -147,7 +149,7 @@ async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audi
 
     let publisher = VideoPublishEngine::start(
         capture_stream,
-        Box::new(encoder),
+        encoder,
         VideoPublishStartParams {
             video_track_id: stream_info.video_track_id,
             kind: VideoStreamKind::VideoStreamScreen,
@@ -371,16 +373,19 @@ async fn end_to_end_webcam_yuyv_publish_and_screen_coexistence() {
         .await
         .unwrap();
 
-    let webcam_enc = FfmpegVideoEncoder::open(VideoEncoderConfig {
-        codec,
-        width,
-        height,
-        fps_num: 30,
-        bitrate_kbps: 1_500,
-        gop_secs: 2,
-        chroma_444: false,
-        prefer_hardware: true,
-    })
+    let webcam_enc = open_encoder(
+        VideoEncoderConfig {
+            codec,
+            width,
+            height,
+            fps_num: 30,
+            bitrate_kbps: 1_500,
+            gop_secs: 2,
+            chroma_444: false,
+            prefer_hardware: true,
+        },
+        None,
+    )
     .unwrap();
     let webcam_codec = webcam_enc.codec();
 
@@ -415,7 +420,7 @@ async fn end_to_end_webcam_yuyv_publish_and_screen_coexistence() {
 
     let cam_pub = VideoPublishEngine::start(
         cam_stream,
-        Box::new(webcam_enc),
+        webcam_enc,
         VideoPublishStartParams {
             video_track_id: webcam_info.video_track_id,
             kind: VideoStreamKind::VideoStreamWebcam,
@@ -483,7 +488,7 @@ async fn end_to_end_webcam_yuyv_publish_and_screen_coexistence() {
 async fn superseded_gop_resets_do_not_request_keyframes() {
     let caps = probe_capabilities();
     let Some(probed_enc) = caps.encoders.first() else {
-        // Host FFmpeg has no working encoders; skip gracefully.
+        // This machine has no working encoders; skip gracefully.
         return;
     };
 
@@ -501,16 +506,19 @@ async fn superseded_gop_resets_do_not_request_keyframes() {
         .unwrap();
 
     let (width, height) = (320u32, 180u32);
-    let mut encoder = FfmpegVideoEncoder::open(VideoEncoderConfig {
-        codec: probed_enc.codec,
-        width,
-        height,
-        fps_num: 60,
-        bitrate_kbps: 2_500,
-        gop_secs: 2,
-        chroma_444: false,
-        prefer_hardware: true,
-    })
+    let mut encoder = open_encoder(
+        VideoEncoderConfig {
+            codec: probed_enc.codec,
+            width,
+            height,
+            fps_num: 60,
+            bitrate_kbps: 2_500,
+            gop_secs: 2,
+            chroma_444: false,
+            prefer_hardware: true,
+        },
+        None,
+    )
     .unwrap();
     let codec = encoder.codec();
 

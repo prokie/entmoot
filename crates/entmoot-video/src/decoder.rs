@@ -24,7 +24,8 @@ use crate::{PixelFormat, VideoError, VideoFrame};
 /// make every viewer allocate frames of any size the codec allows, up to about 16k × 16k.
 const MAX_DECODED_PIXELS: i64 = 8192 * 4352;
 
-/// Abstract low-latency video decoder seam (Stage 1: FFmpeg `libavcodec`; Stage 2: Vulkan Video).
+/// Abstract low-latency video decoder seam, implemented with FFmpeg `libavcodec` and optionally with
+/// `ffmpeg_rs`. [`open_decoder`](crate::open_decoder) picks one.
 ///
 /// Implementations always emit tightly packed [`PixelFormat::Nv12`] frames so the UI's `wgpu`
 /// NV12→sRGB fragment shader handles hardware and software decodes uniformly.
@@ -32,11 +33,19 @@ pub trait VideoDecoder: Send {
     /// Bitstream codec consumed by this decoder.
     fn codec(&self) -> VideoCodecId;
 
+    /// Exact FFmpeg decoder name (e.g. `"libdav1d"`, `"hevc"`, `"h264"`), or `"ffmpeg_rs"`.
+    fn name(&self) -> &str;
+
+    /// Acceleration backend.
+    fn backend_kind(&self) -> DecoderBackendKind;
+
     /// Human-readable backend identifier (e.g. `"hevc (VA-API)"` or `"libdav1d (Software)"`).
     fn backend_label(&self) -> String;
 
     /// True if configured with a GPU hardware decoding device context.
-    fn is_hardware(&self) -> bool;
+    fn is_hardware(&self) -> bool {
+        self.backend_kind().is_hardware()
+    }
 
     /// Submits one encoded access unit (`packet`) and appends any decoded NV12 [`VideoFrame`]s to
     /// `out`.
@@ -105,6 +114,17 @@ impl FfmpegVideoDecoder {
             "opened software video decoder"
         );
         Ok(dec)
+    }
+
+    /// Like [`Self::open`], but only tries hardware decoders or only software ones.
+    #[cfg(feature = "ffmpeg-rs")]
+    pub(crate) fn open_kind(codec: VideoCodecId, hardware: bool) -> Result<Self, VideoError> {
+        init_ffmpeg_logging();
+        if hardware {
+            Self::try_open_hw(codec)
+        } else {
+            Self::open_software(codec)
+        }
     }
 
     /// Returns the selected decoder acceleration backend.
@@ -459,8 +479,12 @@ impl VideoDecoder for FfmpegVideoDecoder {
         format!("{} ({})", self.ffmpeg_name, self.backend)
     }
 
-    fn is_hardware(&self) -> bool {
-        self.backend.is_hardware()
+    fn name(&self) -> &str {
+        &self.ffmpeg_name
+    }
+
+    fn backend_kind(&self) -> DecoderBackendKind {
+        self.backend
     }
 
     fn decode(
@@ -658,7 +682,8 @@ fn hw_av1_cache(backend: DecoderBackendKind) -> Option<&'static OnceLock<bool>> 
         DecoderBackendKind::Vaapi => Some(&VAAPI),
         DecoderBackendKind::D3d11va => Some(&D3D11VA),
         DecoderBackendKind::Qsv => Some(&QSV),
-        DecoderBackendKind::Software => None,
+        // Vulkan Video is only used by `ffmpeg_rs`.
+        DecoderBackendKind::Vulkan | DecoderBackendKind::Software => None,
     }
 }
 

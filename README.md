@@ -60,6 +60,19 @@ Opus is built from source on Windows. On Linux you can do the same with `--featu
 cargo build --release
 ```
 
+### Second video library (experimental)
+
+By default, FFmpeg encodes and decodes all video. Two features of `entmoot-app` add [ffmpeg_rs](https://github.com/prokie/ffmpeg_rs), which is then used first, and FFmpeg only for what it can't do. FFmpeg is still needed for building and running.
+
+- `ffmpeg-rs`: hardware encoding and decoding.
+- `ffmpeg-rs-software`: also H.264 encoding and H.264/AV1 decoding on the CPU. Building it needs [NASM](https://nasm.us) in `PATH` and a C++ compiler.
+
+```sh
+cargo run --release -p entmoot-app --features ffmpeg-rs-software
+```
+
+To compare them, set `ENTMOOT_VIDEO_BACKEND` to `ffmpeg` or `ffmpeg-rs`, which uses only that library. Stream Stats shows which one is in use.
+
 ## Run
 
 Server (reads `entmoot.toml`, listens on UDP 4433 by default):

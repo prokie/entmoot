@@ -5,6 +5,15 @@ fn main() {
     println!("cargo:rerun-if-changed=wrapper.h");
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
 
+    if env::var_os("CARGO_FEATURE_FFMPEG_RS_SOFTWARE").is_some()
+        && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+    {
+        // `ffmpeg_rs` links its own dav1d and OpenH264 (`rav1d` has the same function names). Unless
+        // they are hidden, FFmpeg calls them instead of the versions it was built for. This only
+        // affects the tests and examples of this crate; `entmoot-app` does the same for itself.
+        println!("cargo:rustc-link-arg=-Wl,--exclude-libs,ALL");
+    }
+
     let mut include_paths: Vec<PathBuf> = Vec::new();
 
     if let Ok(ffmpeg_dir) = env::var("FFMPEG_DIR") {

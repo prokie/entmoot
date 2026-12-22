@@ -18,9 +18,8 @@ use std::time::{Duration, Instant};
 
 use entmoot_proto::media::VideoCodecId;
 use entmoot_video::{
-    CaptureConfig, CaptureRecv, EncodeStageTimes, FfmpegVideoDecoder, FfmpegVideoEncoder,
-    VideoDecoder, VideoEncoder, VideoEncoderConfig, VideoFrame, probe_capabilities,
-    start_screen_capture,
+    CaptureConfig, CaptureRecv, EncodeStageTimes, VideoEncoderConfig, VideoFrame, open_decoder,
+    open_encoder, probe_capabilities, start_screen_capture,
 };
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -89,7 +88,7 @@ async fn run_live(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         ((capture_w * max_height / capture_h) & !1, max_height & !1)
     };
-    let mut enc = FfmpegVideoEncoder::open_with_device(cfg, stream.gpu_device().cloned())?;
+    let mut enc = open_encoder(cfg, stream.gpu_device().cloned())?;
 
     let interval = Duration::from_secs(1) / cfg.fps_num;
     let early = interval / 4;
@@ -208,8 +207,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => (cfg.width, cfg.height),
     };
 
-    let mut enc = FfmpegVideoEncoder::open(cfg)?;
-    let mut dec = FfmpegVideoDecoder::open(codec, true)?;
+    let mut enc = open_encoder(cfg, None)?;
+    let mut dec = open_decoder(codec, true)?;
     dec.set_display_dimensions(cfg.width, cfg.height);
     info!(
         encoder = %enc.backend_label(),

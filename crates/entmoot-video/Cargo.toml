@@ -6,9 +6,21 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Encodes and decodes with `ffmpeg_rs` where it can, and with FFmpeg otherwise. See `src/backend.rs`.
+ffmpeg-rs = ["dep:ffmpeg_rs"]
+# Also uses the software encoder and decoders of `ffmpeg_rs`. Building them needs NASM and a C++
+# compiler.
+ffmpeg-rs-software = [
+    "ffmpeg-rs",
+    "ffmpeg_rs/software-av1",
+    "ffmpeg_rs/software-h264",
+]
+
 [dependencies]
 bytes.workspace = true
 entmoot-proto = { workspace = true, default-features = false }
+ffmpeg_rs = { workspace = true, optional = true }
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -45,6 +57,10 @@ windows = { version = "0.101.0", features = [
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 # `screen_encode_bench --live` reports CPU time (`GetProcessTimes`).
 windows = { version = "0.101.0", features = ["Win32_System_Threading"] }
+
+[[test]]
+name = "native"
+required-features = ["ffmpeg-rs"]
 
 [build-dependencies]
 bindgen.workspace = true

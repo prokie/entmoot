@@ -958,7 +958,8 @@ mod tests {
 
     use bytes::Bytes;
     use entmoot_video::{
-        CaptureSessionInfo, CaptureStopHandle, LatestCaptureSlot, VideoError, VideoFrame,
+        CaptureSessionInfo, CaptureStopHandle, EncoderBackendKind, LatestCaptureSlot, VideoError,
+        VideoFrame,
     };
 
     use super::*;
@@ -1026,8 +1027,11 @@ mod tests {
         fn backend_label(&self) -> String {
             "recording".into()
         }
-        fn is_hardware(&self) -> bool {
-            false
+        fn name(&self) -> &str {
+            "recording"
+        }
+        fn backend_kind(&self) -> EncoderBackendKind {
+            EncoderBackendKind::Software
         }
         fn request_keyframe(&mut self) {
             self.force_keyframe = true;

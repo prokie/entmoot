@@ -154,7 +154,7 @@ Negotiate per-stream codec based on sender HW encoder + viewer decode capabiliti
 
 ### Hardware Encode/Decode Abstraction (Staged to Avoid Driver Rabbit Holes)
 Isolate encoding/decoding behind an internal trait (`VideoEncoder` / `VideoDecoder`) accepting `VideoFrame` (supporting both CPU NV12/I420 and GPU handles):
-- **Stage 1 (Locked for v1)**: Use **`rsmpeg` (FFmpeg `libavcodec`)** with runtime hardware probing (`av1_nvenc`/`hevc_nvenc`/`h264_nvenc`, `*_vaapi`, `*_amf`, `*_qsv`, plus `dav1d`/`libx264` software fallback).
+- **Stage 1 (Locked for v1)**: Use **`rsmpeg` (FFmpeg `libavcodec`)** with runtime hardware probing (`av1_nvenc`/`hevc_nvenc`/`h264_nvenc`, `*_vaapi`, `*_amf`, `*_qsv`, plus `dav1d`/`libx264` software fallback). The Cargo feature `ffmpeg-rs` adds our own `ffmpeg_rs` as a second backend, which is tried first.
 - **Stage 2 (Zero-Copy GPU Perfection)**: Add direct **Vulkan Video (`gpu-video`)** + **D3D11/DMA-BUF zero-copy** backends so frames stay 100% in VRAM from capture → encode → network → decode → `wgpu` shader display.
 
 ### Zero-Decode Server Passthrough (No Server Transcoding)
