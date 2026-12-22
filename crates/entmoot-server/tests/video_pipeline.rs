@@ -176,6 +176,11 @@ async fn end_to_end_screen_share_encode_quic_sfu_decode_static_pli_and_game_audi
     sleep(Duration::from_millis(25)).await;
     capture_slot.push(synthetic_bgra_frame(width, height, 1));
     sleep(Duration::from_millis(40)).await;
+    // The first frame takes longer on a busy machine.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while publisher.control().telemetry_snapshot().frames_sent == 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(5)).await;
+    }
     assert!(
         publisher.control().telemetry_snapshot().frames_sent >= 1,
         "publisher should encode and send initial frames"
